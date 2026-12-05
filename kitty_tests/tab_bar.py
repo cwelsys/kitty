@@ -5,13 +5,14 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from kitty.fast_data_types import GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, GLFW_RELEASE, LEFT_EDGE, Color, Region, Screen
+from kitty.borders import BorderColor
+from kitty.fast_data_types import GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, GLFW_RELEASE, LEFT_EDGE, TOP_EDGE, Color, Region, Screen
 from kitty.options.utils import copy_on_select, tab_title_wrap
 from kitty.tab_bar import CellRange, DrawData, ExtraData, TabBar, TabBarData, TabExtent, WindowDropTarget, as_rgb, powerline_symbols, truncate_line, wrap_title
 from kitty.tabs import MouseEvents, TabManager
 from kitty.utils import color_as_int
 
-from .base import BaseTest
+from .base import BaseTest, parse_bytes
 
 
 def region(left: int, top: int, right: int, bottom: int) -> Region:
@@ -271,6 +272,80 @@ class TestTabBar(BaseTest):
             self.ae(clipboard.call_count, clipboard_calls)
             self.ae(boss.clipboard_buffers, buffers)
 
+    def test_tab_bar_end_strip_colors(self) -> None:
+        # The tab bar is 105 px long, holding cells of 10x20 px, leaving
+        # strips of 2 and 3 px at its ends
+        L, R = BorderColor.tab_bar_left_edge_color, BorderColor.tab_bar_right_edge_color
+        M, D = BorderColor.tab_bar_margin_color, BorderColor.tab_bar_bg
+
+        def end_strips(vertical: bool, margin_color: Color | None, margin_width: int, edges_are_default: bool) -> tuple[int, ...]:
+            self.set_options({'tab_bar_edge': LEFT_EDGE if vertical else TOP_EDGE, 'tab_bar_margin_color': margin_color})
+            if vertical:
+                central, tab_bar = region(40, 0, 400, 105), region(0, 0, 40, 105)
+            else:
+                central, tab_bar = region(0, 20, 105, 400), region(0, 0, 105, 20)
+            with (
+                patch('kitty.tab_bar.cell_size_for_window', return_value=(10, 20)),
+                patch('kitty.tab_bar.viewport_for_window', return_value=(central, tab_bar, 400, 400, 10, 20)),
+                patch('kitty.tab_bar.set_tab_bar_render_data'),
+            ):
+                tb = TabBar(1)
+                tb.margin_width = margin_width
+                tb.left_edge_is_default = tb.right_edge_is_default = edges_are_default
+                tb.layout()
+            g = tb.window_geometry
+            if vertical:
+                return tuple(r.color for r in tb.blank_rects if (r.left, r.right) == (g.left, g.right))
+            return tuple(r.color for r in tb.blank_rects if (r.top, r.bottom) == (g.top, g.bottom))
+
+        for vertical in (False, True):
+            for margin_color in (None, Color(255, 0, 0)):
+                with self.subTest(vertical=vertical, margin_color=margin_color):
+                    # Without margins the strips match the neighboring cells,
+                    # translucent like them when they have the default background
+                    self.ae(end_strips(vertical, margin_color, 0, False), (L, R))
+                    self.ae(end_strips(vertical, margin_color, 0, True), (D, D))
+            with self.subTest(vertical=vertical):
+                # Actual margins use tab_bar_margin_color when it is set
+                self.ae(end_strips(vertical, Color(255, 0, 0), 2, False), (M, M))
+                self.ae(end_strips(vertical, None, 2, False), (L, R))
+                self.ae(end_strips(vertical, Color(255, 0, 0), 2, True), (M, M))
+                self.ae(end_strips(vertical, None, 2, True), (D, D))
+
+    def test_edge_colors(self) -> None:
+        s = self.create_screen(cols=4, lines=3, options={'foreground': Color(1, 1, 1), 'background': Color(2, 2, 2)})
+        fg, bg = 0x112233, 0x445566
+
+        def edges(text: str, sgr: str = '', vertical: bool = False) -> tuple[int, int, bool, bool]:
+            s.reset()
+            # The default colors of the screen, such as those of the tab bar,
+            # are used rather than the configured ones
+            s.color_profile.default_fg = Color(0x11, 0x22, 0x33)
+            s.color_profile.default_bg = Color(0x44, 0x55, 0x66)
+            parse_bytes(s, f'\x1b[{sgr}m{text}'.encode())
+            return s.edge_colors(vertical)
+
+        self.ae(edges(''), (bg, bg, True, True))
+        # Characters covering the edge of their cell are drawn in the
+        # foreground color, which is opaque
+        self.ae(edges('█  █'), (fg, fg, False, False))
+        self.ae(edges('\ue0b0  \ue0b2'), (fg, fg, False, False))
+        # but only at the edge they cover
+        self.ae(edges('\ue0b2  \ue0b0'), (bg, bg, True, True))
+        # including multicell characters
+        self.ae(edges('  \x1b]66;w=2;█\x07'), (bg, fg, True, False))
+        # Cells with a background color or reverse video are opaque
+        self.ae(edges('x  x', '48;2;1;2;3'), (0x010203, 0x010203, False, False))
+        self.ae(edges('x  x', '7'), (fg, fg, False, False))
+        # unless the color is the same as the default background, as the cells
+        # are then drawn translucent
+        self.ae(edges('x  x', '48;2;68;85;102'), (bg, bg, True, True))
+        # For vertical screens the top and bottom edges of the first column are used
+        self.ae(edges('▀   \r\n\r\n▄', vertical=True), (fg, fg, False, False))
+        self.ae(edges('▄   \r\n\r\n▀', vertical=True), (bg, bg, True, True))
+        self.ae(edges('\ue0b0\x1b[42m   \r\n\r\n\x1b[mx', vertical=True), (bg, bg, True, True))
+        self.ae(edges('\x1b[48;2;1;2;3mx   \r\n\r\n\x1b[7mx', vertical=True), (0x010203, fg, False, False))
+
     def test_vertical_tab_bar_alignment(self) -> None:
         self.set_options(
             {
@@ -526,9 +601,14 @@ class TestTabBar(BaseTest):
         self.ae(wrap_title('日本', 4).split('\n'), ['日本'])
         # wide chars: part fits on new line after breaking
         self.ae(wrap_title('ab日本語', 4).split('\n'), ['ab日', '本語'])
+        # spacing marks widen the cell they are added to and are never wrapped away from it,
+        # even when they follow a grapheme break, as Myanmar AA does
+        self.ae(wrap_title('ab\u1000\u1031\u102c', 4).split('\n'), ['ab', '\u1000\u1031\u102c'])
+        self.ae(wrap_title('a\u0915\u093fb', 3).split('\n'), ['a\u0915\u093f', 'b'])
 
     def test_truncate_line(self) -> None:
         self.ae(truncate_line('abcdef', 4), 'abc…')
+        self.ae(truncate_line('a\u1000\u1031\u102cb', 4), 'a…')
         self.ae(truncate_line('日本語', 4), '日…')
         # the ellipsis marks dropped content, so it is added even when the text
         # itself would have fit

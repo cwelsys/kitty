@@ -401,12 +401,6 @@ wait_for_swap_to_commit(_GLFWwindow *window) {
 
 static void
 resizeFramebuffer(_GLFWwindow *window) {
-    GLFWwindow *ctx = glfwGetCurrentContext();
-    bool ctx_changed = false;
-    if (ctx != (GLFWwindow *)window && window->context.client != GLFW_NO_API) {
-        ctx_changed = true;
-        glfwMakeContextCurrent((GLFWwindow *)window);
-    }
     double scale = _glfwWaylandWindowScale(window);
     int scaled_width = (int)round(window->wl.width * scale);
     int scaled_height = (int)round(window->wl.height * scale);
@@ -418,10 +412,9 @@ resizeFramebuffer(_GLFWwindow *window) {
         window->wl.width,
         window->wl.height,
         scale);
-    wl_egl_window_resize(window->wl.native, scaled_width, scaled_height, 0, 0);
     update_regions(window);
     wait_for_swap_to_commit(window);
-    if (ctx_changed) glfwMakeContextCurrent(ctx);
+    // The GPU driver resizes its buffers in response to this
     _glfwInputFramebufferSize(window, scaled_width, scaled_height);
 }
 
@@ -728,9 +721,6 @@ create_surface(_GLFWwindow *window, const _GLFWwndconfig *wndconfig) {
     }
 
     debug("Creating window %llu at size: %dx%d and scale %d\n", window->id, wndconfig->width, wndconfig->height, scale);
-    window->wl.native = wl_egl_window_create(window->wl.surface, wndconfig->width * scale, wndconfig->height * scale);
-    if (!window->wl.native) return false;
-
     window->wl.width = wndconfig->width;
     window->wl.height = wndconfig->height;
     window->wl.user_requested_content_size.width = wndconfig->width;
@@ -1035,16 +1025,12 @@ attach_temp_buffer_during_window_creation(_GLFWwindow *window) {
 static void
 loop_till_window_fully_created(_GLFWwindow *window) {
     if (!window->wl.window_fully_created) {
-        GLFWwindow *ctx = glfwGetCurrentContext();
         debug("Waiting for compositor to send fractional scale for window %llu\n", window->id);
         monotonic_t start = monotonic();
         while (!window->wl.window_fully_created && monotonic() - start < ms_to_monotonic_t(300)) {
             if (wl_display_roundtrip(_glfw.wl.display) == -1) { window->wl.window_fully_created = true; }
         }
         window->wl.window_fully_created = true;
-        // If other OS windows were resized when this window is shown, the ctx might have been changed by
-        // user code, restore it to whatever it was at the start.
-        if (glfwGetCurrentContext() != ctx) glfwMakeContextCurrent(ctx);
     }
 }
 
@@ -1545,21 +1531,8 @@ _glfwLoadCursor(GLFWCursorShape shape, struct wl_cursor_theme *theme) {
 //////                       GLFW platform API                      //////
 //////////////////////////////////////////////////////////////////////////
 
-static bool
-attach_opengl_context_to_window(_GLFWwindow *window, const _GLFWctxconfig *ctxconfig, const _GLFWfbconfig *fbconfig) {
-    if (ctxconfig->source == GLFW_EGL_CONTEXT_API || ctxconfig->source == GLFW_NATIVE_CONTEXT_API) {
-        if (!_glfwInitEGL()) return false;
-        if (!_glfwCreateContextEGL(window, ctxconfig, fbconfig)) return false;
-    } else if (ctxconfig->source == GLFW_OSMESA_CONTEXT_API) {
-        if (!_glfwInitOSMesa()) return false;
-        if (!_glfwCreateContextOSMesa(window, ctxconfig, fbconfig)) return false;
-    }
-    return true;
-}
-
 int
-_glfwPlatformCreateWindow(
-    _GLFWwindow *window, const _GLFWwndconfig *wndconfig, const _GLFWctxconfig *ctxconfig, const _GLFWfbconfig *fbconfig, const GLFWLayerShellConfig *lsc) {
+_glfwPlatformCreateWindow(_GLFWwindow *window, const _GLFWwndconfig *wndconfig, const _GLFWfbconfig *fbconfig, const GLFWLayerShellConfig *lsc) {
     window->wl.layer_shell.config = lsc ? *lsc : (GLFWLayerShellConfig){0};
     // Compositors without xdg-decoration such as mutter need client side
     // decorations, whose titlebar height depends on desktop settings. Wait
@@ -1592,11 +1565,9 @@ _glfwPlatformCreateWindow(
     window->wl.monitorsCount = 0;
     window->wl.monitorsSize = 1;
     // looping till window fully created attaches a single pixel buffer to the window,
-    // this cannot be done once a OpenGL context is created for the window. So first loop
-    // and only then create the OpenGL context.
+    // this cannot be done once the GPU driver starts rendering to the window, which it
+    // does only after the window is created.
     if (window->wl.visible) loop_till_window_fully_created(window);
-    debug("Creating OpenGL context and attaching it to window\n");
-    if (ctxconfig->client != GLFW_NO_API && !attach_opengl_context_to_window(window, ctxconfig, fbconfig)) return false;
     return true;
 }
 
@@ -1620,12 +1591,8 @@ _glfwPlatformDestroyWindow(_GLFWwindow *window) {
     if (window->wl.org_kde_kwin_blur) org_kde_kwin_blur_release(window->wl.org_kde_kwin_blur);
     if (window->wl.ext_background_effect_surface_v1) ext_background_effect_surface_v1_destroy(window->wl.ext_background_effect_surface_v1);
 
-    if (window->context.destroy) window->context.destroy(window);
-
     csd_free_all_resources(window);
     if (window->wl.xdg.decoration) zxdg_toplevel_decoration_v1_destroy(window->wl.xdg.decoration);
-
-    if (window->wl.native) wl_egl_window_destroy(window->wl.native);
 
     if (window->wl.xdg.toplevel) xdg_toplevel_destroy(window->wl.xdg.toplevel);
 
@@ -1884,6 +1851,11 @@ _glfwPlatformHideWindow(_GLFWwindow *window) {
     window->wl.visible = false;
     commit_window_surface(window);
     debug("Window %llu unmapped\n", window->id);
+    // Some compositors, such as sway, do not send a keyboard leave event when
+    // a layer shell surface is unmapped, and a hidden window cannot have
+    // keyboard focus. The compositor sends the leave event when the window is
+    // shown again, which is then ignored, as the window no longer has focus.
+    _glfwWaylandDropKeyboardFocus(window);
 }
 
 bool
@@ -2123,8 +2095,8 @@ static void
 relativePointerHandleRelativeMotion(
     void *data,
     struct zwp_relative_pointer_v1 *pointer UNUSED,
-    uint32_t timeHi UNUSED,
-    uint32_t timeLo UNUSED,
+    uint32_t timeHi,
+    uint32_t timeLo,
     wl_fixed_t dx,
     wl_fixed_t dy,
     wl_fixed_t dxUnaccel,
@@ -2143,7 +2115,9 @@ relativePointerHandleRelativeMotion(
         ypos += wl_fixed_to_double(dy);
     }
 
-    _glfwInputCursorPos(window, xpos, ypos);
+    // The time is in microseconds, on the same clock as wl_pointer event times
+    const uint64_t time_us = ((uint64_t)timeHi << 32) | timeLo;
+    _glfwInputCursorPos(window, xpos, ypos, time_us <= UINT64_MAX / 1000u ? event_time_ns_to_monotonic(time_us * 1000u) : 0);
 }
 
 static const struct zwp_relative_pointer_v1_listener relativePointerListener = {relativePointerHandleRelativeMotion};
@@ -2631,9 +2605,29 @@ drag_leave(void *data UNUSED, struct wl_data_device *wl_data_device UNUSED) {
 }
 
 void
-_glfwPlatformEndDrop(GLFWwindow *w UNUSED, GLFWDragOperationType op UNUSED) {
+_glfwPlatformEndDrop(GLFWwindow *w, GLFWDragOperationType op) {
     _GLFWWaylandDataOffer *offer = &_glfw.wl.drop_data_offer;
-    if (offer->id) destroy_data_offer(offer);
+    // The offer may belong to a newer drop on some other window
+    if (!offer->id || offer->surface != ((_GLFWwindow *)w)->wl.surface) return;
+    // Tell the source the drop was performed successfully, without this it
+    // receives wl_data_source.cancelled instead of dnd_finished, so it
+    // cannot tell the drop succeeded. The source treats the last negotiated
+    // action as the action performed and the action cannot be changed after
+    // the drop, so only finish if that is the action actually performed,
+    // otherwise, for example, the source would delete data that was only
+    // copied. finish is also a protocol error unless a MIME type was accepted.
+    uint32_t performed = WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+    switch (op) {
+        case GLFW_DRAG_OPERATION_COPY: performed = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY; break;
+        case GLFW_DRAG_OPERATION_MOVE: performed = WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE; break;
+        default: break;
+    }
+    if (performed != WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE && offer->dnd_action == performed && offer->dropped && !offer->is_primary && offer->mime_for_drop &&
+        wl_data_offer_get_version(offer->id) >= WL_DATA_OFFER_FINISH_SINCE_VERSION) {
+        debug_input("Drop finished with action: %u\n", offer->dnd_action);
+        wl_data_offer_finish(offer->id);
+    }
+    destroy_data_offer(offer);
 }
 
 ssize_t
@@ -2681,7 +2675,7 @@ request_drop_data(_GLFWWaylandDataOffer *offer, const char *mime) {
     safe_close(pipefd[1]);
     // Flush to ensure the compositor processes the receive request
     wl_display_flush(_glfw.wl.display);
-    id_type watch_id = addWatch(&_glfw.wl.eventLoopData, "drop_data", pipefd[0], POLLIN | POLLERR | POLLHUP, true, drop_data_available, NULL);
+    id_type watch_id = addWatch(&_glfw.wl.eventLoopData, pipefd[0], POLLIN | POLLERR | POLLHUP, true, drop_data_available, NULL);
     if (!watch_id) {
         safe_close(pipefd[0]);
         return ERANGE;
@@ -2730,7 +2724,10 @@ drop(void *data UNUSED, struct wl_data_device *wl_data_device UNUSED) {
             if (reset_copy_mimes(offer)) {
                 size_t num_accepted = _glfwInputDropEvent(window, GLFW_DROP_DROP, 0, 0, offer->copy_mimes, offer->copy_mimes_count, offer->is_self_offer);
                 if (offer->copy_mimes) { // a self drop will cause this to be NULL as glfw.c calls end drop from within the drop event handler
-                    update_drop_state(offer, window, num_accepted);
+                    // Do not call update_drop_state() here, the drop has happened, so the
+                    // accepted MIME type and action are final. Changing them would make
+                    // it impossible to report a successful drop via wl_data_offer.finish.
+                    offer->copy_mimes_count = num_accepted;
                     for (size_t i = 0; i < num_accepted; i++) request_drop_data(offer, offer->copy_mimes[i]);
                 }
             }
@@ -2944,20 +2941,9 @@ _glfwPlatformGetClipboard(GLFWClipboardType clipboard_type, const char *mime_typ
     }
 }
 
-EGLenum
-_glfwPlatformGetEGLPlatform(EGLint **attribs UNUSED) {
-    if (_glfw.egl.EXT_platform_base && _glfw.egl.EXT_platform_wayland) return EGL_PLATFORM_WAYLAND_EXT;
-    else return 0;
-}
-
-EGLNativeDisplayType
-_glfwPlatformGetEGLNativeDisplay(void) {
-    return _glfw.wl.display;
-}
-
-EGLNativeWindowType
-_glfwPlatformGetEGLNativeWindow(_GLFWwindow *window) {
-    return window->wl.native;
+void
+_glfwPlatformWindowContentsPresented(_GLFWwindow *window) {
+    _glfwWaylandAfterBufferSwap(window);
 }
 
 void
@@ -3511,7 +3497,7 @@ ready_for_drag_data(int fd, int events UNUSED, void *data UNUSED) {
 
 static GLFWid
 add_drag_watch(int fd) {
-    return addWatch(&_glfw.wl.eventLoopData, "drag_source", fd, POLLOUT | POLLERR | POLLHUP, true, ready_for_drag_data, NULL);
+    return addWatch(&_glfw.wl.eventLoopData, fd, POLLOUT | POLLERR | POLLHUP, true, ready_for_drag_data, NULL);
 }
 
 int
@@ -3617,7 +3603,10 @@ drag_source_dnd_finished(void *data UNUSED, struct wl_data_source *source UNUSED
     debug_input("Drag source finished\n");
     _GLFWwindow *window = _glfwWindowForId(_glfw.drag.window_id);
     if (window) {
-        GLFWDragEvent ev = {.type = GLFW_DRAG_FINSHED, .action = _glfw.wl.drag.action};
+        // dnd_finished is only sent once the target has called
+        // wl_data_offer.finish, which it does after successfully performing
+        // the drop, and the last action event is the action it performed.
+        GLFWDragEvent ev = {.type = GLFW_DRAG_FINSHED, .action = _glfw.wl.drag.action, .action_confirmed = true};
         _glfwInputDragSourceRequest(window, &ev);
     }
     _glfwFreeDragSourceData();

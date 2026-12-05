@@ -27,23 +27,45 @@ SW = ''
 SLANG_INSTALL_DIR = '/tmp/slang'
 
 
-def do_print_crash_reports() -> None:
+def print_macos_crash_report(path: str) -> None:
+    print(os.path.basename(path), flush=True)
+    if not os.access(path, os.R_OK):
+        # Reports in /Library/Logs/DiagnosticReports are not readable by
+        # regular users
+        subprocess.call(['sudo', 'chmod', 'a+r', path])
+    sdir = os.path.dirname(os.path.abspath(__file__))
+    try:
+        subprocess.check_call([sys.executable, os.path.join(sdir, 'macos_crash_report.py'), path])
+    except subprocess.CalledProcessError as e:
+        print(f'Failed to print the crash report {path} with error: {e}', file=sys.stderr)
+
+
+def macos_crash_reports(*patterns: str) -> list[str]:
+    ans: list[str] = []
+    for base in (os.path.expanduser('~/Library/Logs/DiagnosticReports'), '/Library/Logs/DiagnosticReports'):
+        for pat in patterns:
+            ans.extend(glob.glob(os.path.join(base, pat)))
+    return sorted(ans, key=os.path.getmtime)
+
+
+def do_print_crash_reports(killed_by_signal: bool = True) -> None:
     sys.stdout.flush()
     sys.stderr.flush()
     time.sleep(2)
     print('Printing available crash reports...')
     if is_macos:
-        end_time = time.monotonic() + 90
-        while time.monotonic() < end_time:
+        if killed_by_signal:
+            # Wait for ReportCrash to generate the report for the process
+            # that was killed
+            end_time = time.monotonic() + 90
+            while time.monotonic() < end_time and not macos_crash_reports('kitty-*.ips'):
+                time.sleep(1)
             time.sleep(1)
-            items = glob.glob(os.path.join(os.path.expanduser('~/Library/Logs/DiagnosticReports'), 'kitty-*.ips'))
-            if items:
-                break
-        if items:
-            time.sleep(1)
-            print(os.path.basename(items[0]))
-            sdir = os.path.dirname(os.path.abspath(__file__))
-            subprocess.check_call([sys.executable, os.path.join(sdir, 'macos_crash_report.py'), items[0]])
+        # Also print reports for any kitten processes killed by the kernel and
+        # for any processes killed by jetsam because of memory pressure, these
+        # can cause test failures without the test runner itself crashing
+        for path in macos_crash_reports('kitty-*.ips', 'kitten-*.ips', 'JetsamEvent-*.ips'):
+            print_macos_crash_report(path)
     else:
         run('sh -c "echo bt | coredumpctl debug"')
     print(flush=True)
@@ -68,6 +90,8 @@ def run(*a: str, print_crash_reports: bool = False) -> None:
                 if print_crash_reports:
                     do_print_crash_reports()
                 raise SystemExit(f'The following process was killed by signal: {sig.name}:\n{cmd}')
+        if print_crash_reports and is_macos:
+            do_print_crash_reports(killed_by_signal=False)
         raise SystemExit(f'The following process failed with exit code: {ret}:\n{cmd}')
 
 
@@ -149,10 +173,10 @@ def install_deps() -> None:
         run('sudo apt-get update')
         run(
             'sudo apt-get install -y --fix-missing libgl1-mesa-dev libxi-dev libxrandr-dev libxinerama-dev ca-certificates'
-            ' libxcursor-dev libxcb-xkb-dev libdbus-1-dev libxkbcommon-dev libharfbuzz-dev libx11-xcb-dev zsh'
-            ' libpng-dev liblcms2-dev libfontconfig-dev libxkbcommon-x11-dev libcanberra-dev libxxhash-dev uuid-dev'
+            ' libxcursor-dev libxcb-xkb-dev libdbus-1-dev libxkbcommon-dev libharfbuzz-dev libfribidi-dev libx11-xcb-dev zsh'
+            ' libpng-dev liblcms2-dev libfontconfig-dev libxkbcommon-x11-dev libcanberra-dev libxxhash-dev uuid-dev libbrotli-dev'
             ' libsimde-dev libsystemd-dev libcairo2-dev zsh bash dash systemd-coredump gdb'
-            ' libwayland-dev wayland-protocols glslang-tools'
+            ' libwayland-dev wayland-protocols glslang-tools librsvg2-bin'
         )
         # for some reason these directories are world writable which causes zsh
         # compinit to break
@@ -185,6 +209,8 @@ def test_kitty() -> None:
         run('sudo chmod -R 777 /cores')
         if running_under_sanitizer:
             os.environ['MallocNanoZone'] = '0'
+            # See the comment for ASAN_OPTIONS in kitty_tests/main.py
+            os.environ['ASAN_OPTIONS'] = 'detect_leaks=0:use_userspace_mutexes=1'
     set_slangc()
     run('./test.py', print_crash_reports=True)
 
@@ -295,19 +321,7 @@ IGNORED_DEPENDENCY_CVES = [
     'CVE-2026-115559',  # fixed only in unreleased python
     'CVE-2026-115791',  # fixed only in unreleased python
     'CVE-2026-19552',  # fixed only in unreleased python
-    # openssl, all fixed only in unreleased versions
-    'CVE-2026-95692',
-    'CVE-2026-107496',
-    'CVE-2026-95691',
-    'CVE-2026-88823',
-    'CVE-2026-88822',
-    'CVE-2026-124709',
-    'CVE-2026-107494',
-    'CVE-2026-121482',
-    'CVE-2026-95690',
-    'CVE-2026-84786',
-    'CVE-2026-107493',
-    'CVE-2026-35190',
+    'CVE-2026-107784',  # fixed only in unreleased python
     # github.com/nwaples/rardecode/v2
     'CVE-2025-11579',  # rardecode is version 2.2.1, not vulnerable
 ]

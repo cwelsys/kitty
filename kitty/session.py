@@ -50,6 +50,10 @@ def get_os_window_sizing_data(opts: Options, session: Optional['Session'] = None
 ResizeSpec = tuple[str, int]
 
 
+def resolve_session_cwd(path: str, session_base_dir: str) -> str:
+    return os.path.abspath(os.path.join(session_base_dir, os.path.expanduser(path)))
+
+
 class WindowSpec:
     def __init__(
         self, launch_spec: Union['LaunchSpec', 'SpecialWindowInstance'], serialized_id: int = 0, run_command_at_shell_startup: Sequence[str] | str = ()
@@ -78,6 +82,7 @@ class Tab:
         self.enabled_layouts = opts.enabled_layouts
         self.layout = (self.enabled_layouts or ['tall'])[0]
         self.layout_state: dict[str, Any] | None = None
+        # Always absolute with variables expanded, see set_cwd()
         self.cwd: str | None = None
         self.next_title: str | None = None
 
@@ -129,8 +134,8 @@ class Session:
     def set_layout_state(self, val: str) -> None:
         self.tabs[-1].layout_state = json.loads(val)
 
-    def add_window(self, cmd: None | str | list[str], expand: Callable[[str], str] = lambda x: x) -> None:
-        from .launch import parse_launch_args
+    def add_window(self, cmd: None | str | list[str], expand: Callable[[str], str] = lambda x: x, session_base_dir: str = '') -> None:
+        from .launch import hold_after_ssh_cwd_values, parse_launch_args
 
         needs_expandvars = False
         if isinstance(cmd, str):
@@ -152,7 +157,17 @@ class Session:
         t = self.tabs[-1]
         if t.next_title and not spec.opts.window_title:
             spec.opts.window_title = t.next_title
+        if spec.opts.cwd:
+            from .window import CwdRequestType
+
+            # Relative paths are resolved with respect to the session file, as
+            # for cd. The result is not expanded again, see Tab._startup().
+            if spec.opts.cwd not in CwdRequestType.__members__:
+                spec.opts.cwd = resolve_session_cwd(spec.opts.cwd, session_base_dir)
         spec.opts.cwd = spec.opts.cwd or t.cwd
+        # Older saved sessions wrote this source-window option alongside a concrete working directory.
+        if serialize_data['id'] and spec.opts.hold_after_ssh and spec.opts.cwd not in hold_after_ssh_cwd_values:
+            spec.opts.hold_after_ssh = False
         t.windows.append(WindowSpec(spec, serialized_id=serialize_data['id'], run_command_at_shell_startup=serialize_data.get('cmd_at_shell_startup', ())))
         t.next_title = None
         if t.pending_resize_spec is not None:
@@ -194,13 +209,8 @@ class Session:
             self.tabs[-1].layout = self.tabs[-1].enabled_layouts[0]
 
     def set_cwd(self, val: str, session_base_dir: str) -> None:
-        if val:
-            val = os.path.expanduser(val)
-            if not os.path.isabs(val):
-                val = os.path.abspath(os.path.join(session_base_dir, val))
-            self.tabs[-1].cwd = val
-        elif session_base_dir:
-            self.tabs[-1].cwd = session_base_dir
+        if val or session_base_dir:
+            self.tabs[-1].cwd = resolve_session_cwd(val, session_base_dir)
 
 
 SESSION_FILE_EXTENSIONS = {'session', 'kitty-session', 'kitty_session'}
@@ -219,8 +229,13 @@ def is_safe_for_session_line(text: str) -> bool:
     return session_line_break_pat.search(text) is None and text == text.strip()
 
 
+def escape_session_value(text: str) -> str:
+    """Escape literal dollar signs for one pass through expandvars()."""
+    return text.replace('$', '$$')
+
+
 def sanitize_for_session_line(text: str) -> str:
-    return session_line_break_pat.sub(' ', text).strip()
+    return escape_session_value(session_line_break_pat.sub(' ', text).strip())
 
 
 def session_launch_line(args: Sequence[str]) -> str:
@@ -303,7 +318,7 @@ def parse_session(
             elif cmd == 'layout':
                 ans.set_layout(rest)
             elif cmd == 'launch':
-                ans.add_window(rest, expand)
+                ans.add_window(rest, expand, session_base_dir)
             elif cmd == 'focus':
                 ans.focus()
             elif cmd == 'focus_tab':
@@ -424,7 +439,7 @@ def create_sessions(
 
 
 def window_for_session_name(boss: BossType, session_name: str, allow_fallback: bool = True) -> WindowType | None:
-    windows = [w for w in boss.all_windows if w.created_in_session_name == session_name]
+    windows = [w for w in boss.all_windows if w.effective_session_name == session_name]
     if allow_fallback and not windows:
         tabs = (t for t in boss.all_tabs if t.created_in_session_name == session_name)
         windows = [t.active_window for t in tabs if t.active_window]
@@ -554,7 +569,7 @@ def close_session_with_confirm(boss: BossType, cmdline: Sequence[str]) -> None:
             return
     else:
         name = path_or_name
-    windows = tuple(w for w in boss.all_windows if w.created_in_session_name == name)
+    windows = tuple(w for w in boss.all_windows if w.effective_session_name == name)
     if not windows:
         return
     msg, num_active_windows = boss.close_windows_with_confirmation_msg(windows, boss.active_window)

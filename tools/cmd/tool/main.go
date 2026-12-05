@@ -7,6 +7,7 @@ import (
 
 	"github.com/kovidgoyal/kitty/kittens/ask"
 	"github.com/kovidgoyal/kitty/kittens/broadcast"
+	"github.com/kovidgoyal/kitty/kittens/choose_app"
 	"github.com/kovidgoyal/kitty/kittens/choose_files"
 	"github.com/kovidgoyal/kitty/kittens/choose_fonts"
 	"github.com/kovidgoyal/kitty/kittens/clipboard"
@@ -37,6 +38,7 @@ import (
 	"github.com/kovidgoyal/kitty/tools/cmd/pytest"
 	"github.com/kovidgoyal/kitty/tools/cmd/run_shell"
 	"github.com/kovidgoyal/kitty/tools/cmd/show_error"
+	"github.com/kovidgoyal/kitty/tools/cmd/svg2vg"
 	"github.com/kovidgoyal/kitty/tools/cmd/update_self"
 	"github.com/kovidgoyal/kitty/tools/tui"
 	"github.com/kovidgoyal/kitty/tools/utils/images"
@@ -111,6 +113,8 @@ func KittyToolEntryPoints(root *cli.Command) {
 	choose_fonts.EntryPoint(root)
 	// choose-files
 	choose_files.EntryPoint(root)
+	// choose-app
+	choose_app.EntryPoint(root)
 	// command-palette
 	command_palette.EntryPoint(root)
 	// query-terminal
@@ -150,6 +154,8 @@ func KittyToolEntryPoints(root *cli.Command) {
 	images.ConvertEntryPoint(root)
 	// __atexit__
 	atexit.EntryPoint(root)
+	// __svg2vg__
+	svg2vg.EntryPoint(root)
 	// __width_test__
 	cli.WcswidthKittenEntryPoint(root)
 	// __generate_man_pages__

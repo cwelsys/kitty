@@ -294,10 +294,10 @@ create_unix_socket(void) {
 
 extern char **environ;
 
+// The caller must clear cleanup_entries.si.path1 and path2 before calling this, as they
+// may refer to the socket and lock files of the instance we are talking to.
 static void
 talk_to_instance(int s, struct sockaddr_un *server_addr, int argc, char *argv[], const CLIOptions *opts) {
-    cleanup_entries.si.path2[0] = 0;
-    cleanup_entries.si.path1[0] = 0;
     membuf session_data = {0};
     char *session_path = NULL;
     if (opts->session && opts->session[0]) {
@@ -428,6 +428,15 @@ single_instance_main(int argc, char *argv[], const CLIOptions *opts) {
     cleanup_entries.si.close_fd1 = true;
     if (!bind_unix_socket(s, addr_buf, &server_addr, &cleanup_entries.si)) {
         if (errno == EADDRINUSE) {
+            cleanup_entries.si.path1[0] = 0;
+            cleanup_entries.si.path2[0] = 0;
+            const char *snapshot = getenv("KITTY_RESTORE_LOGOUT_SNAPSHOT");
+            if (snapshot && *snapshot) {
+                // Restore the saved instance even when another process owns its group.
+                do_cleanup(&cleanup_entries.si);
+                zero_at_ptr(&cleanup_entries.si);
+                return;
+            }
             talk_to_instance(s, &server_addr, argc, argv, opts);
             do_exit(0);
         } else fail_on_errno("Failed to bind single instance socket");

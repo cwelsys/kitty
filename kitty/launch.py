@@ -6,6 +6,7 @@ import os
 import shutil
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from contextlib import suppress
+from copy import copy
 from typing import Any, Literal, NamedTuple, TypedDict
 
 from .boss import Boss
@@ -18,7 +19,18 @@ from .fast_data_types import COLOR_LAYER_WINDOW, add_timer, get_boss, get_option
 from .launch_wrapper import LaunchRequest
 from .options.utils import env as parse_env
 from .tabs import Tab, TabManager
-from .types import DockSpec, LayerShellConfig, OverlayType, dock_edges, parse_dock_spec, run_once
+from .types import (
+    DockSpec,
+    FloatSpec,
+    LayerShellConfig,
+    OverlayType,
+    dock_edges,
+    float_anchors,
+    float_border_styles,
+    parse_dock_spec,
+    parse_float_spec,
+    run_once,
+)
 from .utils import get_editor, log_error, resolve_custom_file, which
 from .window import CwdRequest, CwdRequestType, Watchers, Window
 from .window_list import WindowGroup
@@ -60,6 +72,18 @@ This option was added to kitty in version 0.26.0
 """
 
 
+dock_launch_types = 'window-dock', 'tab-dock', 'os-window-dock'
+float_launch_types = 'float-window', 'float-tab', 'float-os-window'
+overlay_launch_types = 'overlay', 'overlay-main'
+hold_after_ssh_cwd_values = 'current', 'last_reported', 'oldest'
+launch_types = (
+    ('window', 'window-dock', 'float-window', 'tab', 'tab-dock', 'float-tab')
+    + ('os-window-dock', 'float-os-window', 'os-window', 'os-panel')
+    + overlay_launch_types
+    + ('background', 'clipboard', 'primary')
+)
+
+
 @run_once
 def options_spec() -> str:
     from .rc.set_spacing import SPACING_SETTINGS_DOC
@@ -87,7 +111,7 @@ of the active window in the tab is used as the tab title. The special value
 --type
 type=choices
 default=window
-choices=window,window-dock,tab,tab-dock,os-window-dock,os-window,os-panel,overlay,overlay-main,background,clipboard,primary
+choices={','.join(launch_types)}
 Where to launch the child process:
 
 :code:`window`
@@ -96,8 +120,8 @@ Where to launch the child process:
 :code:`window-dock`
     A new :term:`kitty window <window>` docked to an edge of the active window
     in the current tab. It is shown whenever that window is shown and is closed
-    when that window is closed. Use :option:`launch --dock-edge` and
-    :option:`launch --dock-size` to control where it is placed. See :ref:`docks`.
+    when that window is closed. Use :option:`launch --dock-spec` to control
+    where it is placed. See :ref:`docks`.
 
 :code:`tab-dock`
     A new :term:`kitty window <window>` docked to an edge of the current tab,
@@ -109,6 +133,22 @@ Where to launch the child process:
     :term:`OS window <os_window>`, below the tab bar. It is shown in every tab of the OS
     window, outside the docks of the tab, and is closed when the OS window is
     closed. See :ref:`docks`.
+
+:code:`float-window`
+    A new :term:`kitty window <window>` floating over the active window in the
+    current tab. It is shown whenever that window is shown and is closed when
+    that window is closed. Use :option:`launch --float-spec` to control where
+    it is placed. See :ref:`floats`.
+
+:code:`float-tab`
+    A new :term:`kitty window <window>` floating over the current tab. It is
+    closed when the last window in the tab that is not docked or floating is
+    closed. See :ref:`floats`.
+
+:code:`float-os-window`
+    A new :term:`kitty window <window>` floating over the current
+    :term:`OS window <os_window>`, below the tab bar. It is shown in every tab
+    of the OS window and is closed when the OS window is closed. See :ref:`floats`.
 
 :code:`tab`
     A new :term:`tab` in the current OS window. Not available when the
@@ -147,32 +187,156 @@ Where to launch the child process:
 #placeholder_for_formatting#
 
 
+--dock-spec
+type=list
+The placement of a :code:`window-dock`, :code:`tab-dock` or
+:code:`os-window-dock` window, as settings of the form :code:`key=value`,
+separated by spaces. Can be specified multiple times, later settings override
+earlier ones. For example::
+
+    --dock-spec "edge=left size=25% focusable=no"
+
+The available settings are:
+
+:code:`edge`
+    The edge at which to place the window, one of: {', '.join(f':code:`{e}`' for e in dock_edges)}.
+    When there are multiple docks at an edge, later docks are placed inside
+    earlier ones. Defaults to :code:`bottom`.
+
+:code:`size`
+    For docks at the top or bottom edge this is a number of rows, for docks at
+    the left or right edge a number of columns. The space for the window's
+    margin, border and padding is added to it. Alternately, add a :code:`%`
+    suffix to specify the size as a percentage of the window, tab or OS window
+    being docked to, including the window's decorations, for example:
+    :code:`25%`. Defaults to :code:`1`.
+
+:code:`focusable`
+    Whether the window can get keyboard focus, :code:`yes` or :code:`no`. Use
+    :code:`no` for docks that only display information, such as status bars.
+    Defaults to :code:`yes`.
+
+
 --dock-edge
 type=choices
 default=bottom
 choices={','.join(dock_edges)}
-The edge at which to place a :code:`window-dock`, :code:`tab-dock` or
-:code:`os-window-dock` window.
-When there are multiple docks at an edge, later docks are placed inside earlier
-ones.
+!
 
 
 --dock-size
 default=1
-The size of a :code:`window-dock`, :code:`tab-dock` or :code:`os-window-dock`
-window. For docks at the
-top or bottom edge this is a number of rows, for docks at the left or right edge
-a number of columns. The space for the window's margin, border and padding is
-added to it. Alternately, add a :code:`%` suffix to specify the size as a
-percentage of the window, tab or OS window being docked to, including the window's
-decorations, for example: :code:`25%`.
+!
 
 
 --dock-skip-focus
 type=bool-set
-Prevent a :code:`window-dock`, :code:`tab-dock` or :code:`os-window-dock` window from ever getting
-keyboard focus. Useful for docks that only display information, such as status
-bars.
+!
+
+
+--float-spec
+type=list
+The placement and appearance of a :code:`float-window`, :code:`float-tab` or
+:code:`float-os-window` window, as settings of the form :code:`key=value`,
+separated by spaces. Can be specified multiple times, later settings override
+earlier ones. For example::
+
+    --float-spec "size=80x24 anchor=top-right offset=-2,1 title-bar=yes"
+
+The available settings are:
+
+:code:`size`
+    The size of the window, of the form :code:`WIDTHxHEIGHT`. Each of the width
+    and height is either a number of cells, to which the space for the
+    window's margin, border and padding is added, or, with a :code:`%` suffix,
+    a percentage of the window, tab or OS window being floated over, including
+    the window's decorations. For example: :code:`80x24` or :code:`60%x40%`.
+    The window is made smaller if there is not enough space for it. Defaults
+    to :code:`50%x50%`.
+
+:code:`anchor`
+    Where to place the window within the window, tab or OS window being
+    floated over, before applying the offset. One of: {', '.join(f':code:`{a}`' for a in float_anchors)}.
+    Defaults to :code:`center`.
+
+:code:`offset`
+    The offset, in cells, of the window from where the anchor places it, of
+    the form :code:`X,Y`. Positive values move the window right and down,
+    negative values left and up. The offsets can be fractional, for example:
+    :code:`2.5,-1`. The window is kept within the area it floats
+    over. Defaults to :code:`0,0`.
+
+:code:`opacity`
+    The opacity of the background of the window, a number from zero to one.
+    The background is blended with the windows below it.
+    Defaults to :code:`1`.
+
+:code:`focusable`
+    Whether the window can get keyboard focus, :code:`yes` or :code:`no`.
+    Defaults to :code:`yes`.
+
+:code:`title-bar`
+    Whether to show a :opt:`window title bar <window_title_bar>` in the window,
+    regardless of :opt:`window_title_bar_min_windows`, :code:`yes` or
+    :code:`no`. The window can be moved by dragging its title bar with the
+    mouse. Defaults to :code:`no`.
+
+:code:`hidden`
+    Whether to create the window hidden, :code:`yes` or :code:`no`. Hidden
+    windows are not shown, but the program running in them keeps running. Use
+    the :ac:`toggle_floating_window` action to show them. Defaults to
+    :code:`no`.
+
+:code:`border-style`
+    The style of the border, one of: {', '.join(f':code:`{x}`' for x in float_border_styles)}.
+    No space is reserved for the border with :code:`none`. The :code:`double`
+    style needs a border width of at least three pixels. Defaults to :code:`solid`.
+
+:code:`border-width`
+    The width of the border, in pixels (:code:`px`) or points (:code:`pt`),
+    points if no unit is specified. Defaults to :opt:`window_border_width`.
+
+:code:`border-radius`
+    The radius of the corners of the border, in pixels or points, as for
+    :code:`border-width`, zero for square corners. The padding of the window
+    follows the curve of the border and is made large enough that the text of
+    the window stays inside it. Defaults to :opt:`window_border_radius`.
+
+:code:`border-color`
+    The color of the border when the window does not have the keyboard focus.
+    Defaults to :opt:`inactive_border_color`.
+
+:code:`border-active-color`
+    The color of the border when the window has the keyboard focus. Defaults to
+    :opt:`active_border_color`. The border uses :opt:`bell_border_color`
+    when the window needs attention.
+
+:code:`shadow`
+    The size of the blur of a shadow drawn around the window, over the windows
+    below it, in pixels or points, as for :code:`border-width`, or :code:`none`
+    for no shadow. Defaults to :code:`none`.
+
+:code:`shadow-color`
+    The color of the shadow, optionally followed by :code:`@` and its opacity,
+    a number from zero to one, for example: :code:`#000000@0.5`. Defaults to
+    :code:`#000000@0.4`.
+
+:code:`shadow-offset`
+    The offset of the shadow from the window, in pixels, of the form
+    :code:`X,Y`. Positive values move it right and down. Defaults to
+    :code:`0,0`.
+
+:code:`modal`
+    Whether the window is modal, :code:`yes` or :code:`no`. A modal window
+    takes the keyboard focus, even with :option:`launch --keep-focus`, and
+    keeps it, getting all keyboard and mouse input to its OS window while its
+    tab is active, until it is closed. Only shortcuts and mouse actions that
+    act on the window itself work, such as copying, pasting, scrolling,
+    changing the font size and :ac:`close_window`; everything else makes its
+    border flash. A hidden modal window is not modal until it is shown again.
+    Modal windows must be focusable, cannot be made modal or non-modal after
+    they are created and are not saved in :ref:`sessions <sessions>`.
+    Defaults to :code:`no`.
 
 
 --keep-focus --dont-take-focus
@@ -517,6 +681,9 @@ type=list
 Options to control the creation of desktop panels. Takes the same settings
 as the :doc:`panel kitten </kittens/panel>`, except for :option:`--override <kitty +kitten panel --override>`
 and :option:`--config <kitty +kitten panel --config>`. Can be specified multiple times.
+The ``app-id`` and ``name``
+settings (not available on macOS), when specified, take precedence over :option:`--os-window-class <launch --os-window-class>`
+and :option:`--os-window-name <launch --os-window-name>`.
 For example, to create a desktop panel at the bottom of the screen two lines high::
 
     launch --type os-panel --os-panel lines=2 --os-panel edge=bottom sh -c "echo; echo; echo hello; sleep 5s"
@@ -554,15 +721,27 @@ def get_env(opts: LaunchCLIOptions, active_child: Child | None = None, base_env:
     return env
 
 
-def layer_shell_config_from_panel_opts(panel_opts: Iterable[str]) -> LayerShellConfig:
+class OSPanelSettings(NamedTuple):
+    layer_shell_config: LayerShellConfig
+    # Only set when explicitly specified in the panel settings
+    wclass: str | None
+    wname: str | None
+
+
+def os_panel_settings_from_panel_opts(panel_opts: Iterable[str]) -> OSPanelSettings:
     from kittens.panel.main import layer_shell_config, parse_panel_args
 
     args = [('' if x.startswith('--') else '--') + x for x in panel_opts]
+    seen: dict[str, object] = {}
     try:
-        opts, _ = parse_panel_args(args)
+        opts, _ = parse_panel_args(args, track_seen_options=seen)
     except SystemExit as e:
         raise ValueError(str(e))
-    return layer_shell_config(opts)
+    return OSPanelSettings(layer_shell_config(opts), opts.cls if 'cls' in seen else None, opts.name if 'name' in seen else None)
+
+
+def layer_shell_config_from_panel_opts(panel_opts: Iterable[str]) -> LayerShellConfig:
+    return os_panel_settings_from_panel_opts(panel_opts).layer_shell_config
 
 
 def parse_os_window_position(position: str | None) -> tuple[int | None, int | None]:
@@ -577,7 +756,8 @@ def tab_for_window(boss: Boss, opts: LaunchCLIOptions, target_tab: Tab | None, n
     def create_tab(tm: TabManager | None = None) -> Tab:
         if tm is None:
             if opts.type == 'os-panel':
-                oswid = boss.add_os_panel(layer_shell_config_from_panel_opts(opts.os_panel), opts.os_window_class, opts.os_window_name)
+                ps = os_panel_settings_from_panel_opts(opts.os_panel)
+                oswid = boss.add_os_panel(ps.layer_shell_config, ps.wclass or opts.os_window_class, ps.wname or opts.os_window_name)
             else:
                 x, y = (None, None) if is_wayland() else parse_os_window_position(opts.os_window_position)
                 oswid = boss.add_os_window(
@@ -699,10 +879,12 @@ class LaunchKwds(TypedDict):
     overlay_for: int | None
     dock: DockSpec | None
     os_window_dock: bool
+    floating: FloatSpec | None
     stdin: bytes | None
     hold: bool
     bias: float | None
     hold_after_ssh: bool
+    expand_cwd: bool
 
 
 def apply_colors(window: Window, spec: Sequence[str]) -> None:
@@ -739,8 +921,13 @@ class ForceWindowLaunch:
 
 force_window_launch = ForceWindowLaunch()
 non_window_launch_types = 'background', 'clipboard', 'primary'
-dock_launch_types = 'window-dock', 'tab-dock', 'os-window-dock'
 auto_persist_excluded_types = non_window_launch_types + ('overlay', 'overlay-main') + dock_launch_types
+
+
+def dock_spec_from_opts(opts: LaunchCLIOptions) -> DockSpec:
+    # --dock-edge, --dock-size and --dock-skip-focus are deprecated aliases for settings in --dock-spec
+    legacy = [f'edge={opts.dock_edge}', f'size={"".join(opts.dock_size.split())}'] + (['focusable=no'] if opts.dock_skip_focus else [])
+    return parse_dock_spec(*legacy, *opts.dock_spec)
 
 
 def parse_remote_control_passwords(allow_remote_control: bool, passwords: Sequence[str]) -> dict[str, Sequence[str]] | None:
@@ -776,6 +963,12 @@ def find_existing(boss: Boss, opts: LaunchCLIOptions, rc_from_window: Window | N
     return next(boss.match_windows(q, rc_from_window), None)
 
 
+def tab_containing(window: Window) -> Tab | None:
+    """The tab the window is in, None if it has been closed or detached from its tab"""
+    tab = window.tabref()
+    return tab if tab is not None and window in tab else None
+
+
 def _launch(
     boss: Boss,
     opts: LaunchCLIOptions,
@@ -789,6 +982,9 @@ def _launch(
     startup_command_via_shell_integration: Sequence[str] | str = (),
     restored_scrollback: bytes = b'',
     use_launch_wrapper: bool = True,
+    expand_cwd: bool = True,
+    *,
+    overlay_target: Window | None = None,
 ) -> Window | None:
     source_window = boss.active_window_for_cwd
     if opts.source_window:
@@ -844,10 +1040,12 @@ def _launch(
         'overlay_for': None,
         'dock': None,
         'os_window_dock': False,
+        'floating': None,
         'stdin': None,
         'hold': False,
         'bias': None,
         'hold_after_ssh': False,
+        'expand_cwd': expand_cwd,
     }
     spacing = {}
     if opts.spacing:
@@ -872,7 +1070,7 @@ def _launch(
         else:
             kw['cwd'] = opts.cwd
     if opts.hold_after_ssh:
-        if opts.cwd not in ('current', 'last_reported', 'oldest'):
+        if opts.cwd not in hold_after_ssh_cwd_values:
             raise ValueError('--hold-after-ssh can only be supplied if --cwd=current or similar is also supplied')
         kw['hold_after_ssh'] = True
 
@@ -942,16 +1140,21 @@ def _launch(
     if explicit_persist and opts.type in non_window_launch_types:
         log_error(f'kitty: ignoring --persist for --type={opts.type}, which creates no window')
         explicit_persist = False
-    want_persist = not opts.no_persist and (explicit_persist or opts.type not in auto_persist_excluded_types)
-    if force_window_launch and opts.type not in non_window_launch_types and opts.type not in dock_launch_types:
+    want_persist = not opts.no_persist and (explicit_persist or (get_options().persist_windows and opts.type not in auto_persist_excluded_types))
+    if force_window_launch and opts.type not in non_window_launch_types and opts.type not in dock_launch_types and opts.type not in float_launch_types:
         opts.type = 'window'
     if next_to and opts.type in non_window_launch_types:
         next_to = None
-    base_for_overlay = next_to
-    if target_tab and (not base_for_overlay or base_for_overlay not in target_tab):
-        base_for_overlay = target_tab.active_window
-    if opts.type in ('overlay', 'overlay-main') and base_for_overlay:
-        kw['overlay_for'] = base_for_overlay.id
+    if opts.type in overlay_launch_types:
+        if overlay_target is not None and (overlay_tab := tab_containing(overlay_target)) is not None:
+            base_for_overlay: Window | None = overlay_target
+            target_tab = overlay_tab
+        else:
+            base_for_overlay = next_to
+            if target_tab and (not base_for_overlay or base_for_overlay not in target_tab):
+                base_for_overlay = target_tab.active_window
+        if base_for_overlay:
+            kw['overlay_for'] = base_for_overlay.id
     if opts.type == 'background':
         cmd = kw['cmd']
         if not cmd:
@@ -994,20 +1197,22 @@ def _launch(
         kw['hold'] = opts.hold
         dock_owner: WindowGroup | None = None
         if opts.type in dock_launch_types:
-            kw['dock'] = parse_dock_spec(opts.dock_edge, opts.dock_size, not opts.dock_skip_focus)
+            kw['dock'] = dock_spec_from_opts(opts)
+        elif opts.type in float_launch_types:
+            kw['floating'] = parse_float_spec(*opts.float_spec)
         if force_target_tab and target_tab is not None:
             tab = target_tab
         else:
             tab = tab_for_window(boss, opts, target_tab, next_to, add_to_session)
-        if opts.type == 'window-dock':
+        if opts.type in ('window-dock', 'float-window'):
             owner_window = tab.windows.main_window_for(next_to) if next_to is not None and next_to in tab else None
             owner_window = owner_window or tab.windows.active_main_window
             if owner_window is None or (dock_owner := tab.windows.group_for_window(owner_window)) is None:
-                raise ValueError('A window-dock can only be created in a tab that has a window to dock it to')
-        elif opts.type == 'os-window-dock':
+                raise ValueError(f'A {opts.type} can only be created in a tab that has a window to attach it to')
+        elif opts.type in ('os-window-dock', 'float-os-window'):
             if (tm := tab.tab_manager_ref()) is None:
-                raise ValueError('An os-window-dock can only be created in a tab that belongs to an OS window')
-            # The OS window docks are in the active tab, the tab is None only
+                raise ValueError(f'An {opts.type} can only be created in a tab that belongs to an OS window')
+            # The OS window docks and floats are in the active tab, the tab is None only
             # while the first tab of a session is being created
             tab = tm.active_tab or tab
             tm.host_os_window_docks_in(tab)
@@ -1050,7 +1255,13 @@ def _launch(
             apply_colors(new_window, opts.color)
         if opts.keep_focus:
             if active:
-                boss.set_active_window(active, switch_os_window_if_needed=True, for_keep_focus=True)
+                # A new OS window might not be focused yet, as the window
+                # manager can focus it after it is created, for instance, on
+                # X11, so always switch back to the OS window of the active
+                # window, rather than only when it is not focused.
+                boss.set_active_window(
+                    active, switch_os_window_if_needed=True, for_keep_focus=True, force_os_window_switch=new_window.os_window_id != active.os_window_id
+                )
             if not Window.initial_ignore_focus_changes_context_manager_in_operation:
                 new_window.ignore_focus_changes = False
         if opts.logo:
@@ -1067,6 +1278,16 @@ def _launch(
     return None
 
 
+def is_modal_launch(opts: LaunchCLIOptions) -> bool:
+    "True if opts create a modal floating window. Invalid float settings are reported when the window is created."
+    if opts.type not in float_launch_types:
+        return False
+    try:
+        return parse_float_spec(*opts.float_spec).modal
+    except ValueError:
+        return False
+
+
 def launch(
     boss: Boss,
     opts: LaunchCLIOptions,
@@ -1080,7 +1301,14 @@ def launch(
     startup_command_via_shell_integration: Sequence[str] | str = (),
     restored_scrollback: bytes = b'',
     use_launch_wrapper: bool = True,
+    expand_cwd: bool = True,
+    *,
+    overlay_target: Window | None = None,
 ) -> Window | None:
+    if opts.keep_focus and is_modal_launch(opts):
+        # A modal window always takes the focus, it keeps it until it is closed
+        opts = copy(opts)
+        opts.keep_focus = False
     active = boss.active_window
     if opts.keep_focus and active:
         orig, active.ignore_focus_changes = active.ignore_focus_changes, True
@@ -1098,6 +1326,8 @@ def launch(
             startup_command_via_shell_integration,
             restored_scrollback,
             use_launch_wrapper,
+            expand_cwd,
+            overlay_target=overlay_target,
         )
     finally:
         if opts.keep_focus and active:

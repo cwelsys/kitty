@@ -79,22 +79,23 @@ compareElements(const void *fp, const void *sp, void *user UNUSED) {
     return kCFCompareEqualTo;
 }
 
+// Frees the elements in the specified array and releases the array
+//
+static void
+freeElements(CFMutableArrayRef elements) {
+    for (CFIndex i = 0; i < CFArrayGetCount(elements); i++) free((void *)CFArrayGetValueAtIndex(elements, i));
+    CFRelease(elements);
+}
+
 // Removes the specified joystick
 //
 static void
 closeJoystick(_GLFWjoystick *js) {
-    int i;
-
     if (!js->present) return;
 
-    for (i = 0; i < CFArrayGetCount(js->ns.axes); i++) free((void *)CFArrayGetValueAtIndex(js->ns.axes, i));
-    CFRelease(js->ns.axes);
-
-    for (i = 0; i < CFArrayGetCount(js->ns.buttons); i++) free((void *)CFArrayGetValueAtIndex(js->ns.buttons, i));
-    CFRelease(js->ns.buttons);
-
-    for (i = 0; i < CFArrayGetCount(js->ns.hats); i++) free((void *)CFArrayGetValueAtIndex(js->ns.hats, i));
-    CFRelease(js->ns.hats);
+    freeElements(js->ns.axes);
+    freeElements(js->ns.buttons);
+    freeElements(js->ns.hats);
 
     _glfwFreeJoystick(js);
     _glfwInputJoystick(js, GLFW_DISCONNECTED);
@@ -226,6 +227,13 @@ matchCallback(void *context UNUSED, IOReturn result UNUSED, void *sender UNUSED,
     CFArraySortValues(hats, CFRangeMake(0, CFArrayGetCount(hats)), compareElements, NULL);
 
     js = _glfwAllocJoystick(name, guid, (int)CFArrayGetCount(axes), (int)CFArrayGetCount(buttons), (int)CFArrayGetCount(hats));
+    if (!js) {
+        // All joystick slots are in use
+        freeElements(axes);
+        freeElements(buttons);
+        freeElements(hats);
+        return;
+    }
 
     js->ns.device = device;
     js->ns.axes = axes;
@@ -256,6 +264,7 @@ removeCallback(void *context UNUSED, IOReturn result UNUSED, void *sender UNUSED
 
 bool
 _glfwPlatformInitJoysticks(void) {
+    GLFW_GUARD_BEGIN;
     CFMutableArrayRef matching;
     const long usages[] = {kHIDUsage_GD_Joystick, kHIDUsage_GD_GamePad, kHIDUsage_GD_MultiAxisController};
 
@@ -299,10 +308,12 @@ _glfwPlatformInitJoysticks(void) {
     // joysticks
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false);
     return true;
+    GLFW_GUARD_END(false);
 }
 
 void
 _glfwPlatformTerminateJoysticks(void) {
+    GLFW_GUARD_BEGIN;
     int jid;
 
     for (jid = 0; jid <= GLFW_JOYSTICK_LAST; jid++) closeJoystick(_glfw.joysticks + jid);
@@ -311,11 +322,13 @@ _glfwPlatformTerminateJoysticks(void) {
         CFRelease(_glfw.ns.hidManager);
         _glfw.ns.hidManager = NULL;
     }
+    GLFW_GUARD_END();
 }
 
 
 int
 _glfwPlatformPollJoystick(_GLFWjoystick *js, int mode) {
+    GLFW_GUARD_BEGIN;
     if (mode & _GLFW_POLL_AXES) {
         CFIndex i;
 
@@ -367,6 +380,7 @@ _glfwPlatformPollJoystick(_GLFWjoystick *js, int mode) {
     }
 
     return js->present;
+    GLFW_GUARD_END(false);
 }
 
 void

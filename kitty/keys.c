@@ -152,12 +152,11 @@ prepare_ime_position_update_event(OSWindow *osw, Window *w, Screen *screen, GLFW
     if (screen_is_overlay_active(screen)) {
         // Anchor to the start of the pre-edit text rather than its end, so the
         // IME candidate window does not jump horizontally as the pre-edit grows.
-        left += screen_overlay_line_start(screen) * cell_width;
         top += MIN(screen->overlay_line.ynum + screen->scrolled_by, screen->lines - 1) * cell_height;
     } else {
-        left += screen->cursor->x * cell_width;
         top += screen->cursor->y * cell_height;
     }
+    left += screen_ime_anchor_x(screen) * cell_width;
     ev->cursor.left = left;
     ev->cursor.top = top;
     ev->cursor.width = cell_width;
@@ -284,7 +283,15 @@ on_key_input(const GLFWkeyevent *ev) {
         return;
     }
     send_pending_click_to_window(w, -1);
+    // Dispatching pending clicks can run Python callbacks that add or remove
+    // windows (e.g. a hyperlink click opening an overlay), which can
+    // reallocate the windows array and leave w dangling, so look it up again.
+    if (!global_state.callback_os_window || !global_state.callback_os_window->num_tabs || !(w = active_window())) {
+        debug("no active window after dispatching pending clicks, ignoring\n");
+        return;
+    }
     if (OPT(mouse_hide.hide_wait) < 0 && !is_no_action_key(key, native_key)) hide_mouse(global_state.callback_os_window);
+    if (action == GLFW_PRESS || (!key && !native_key && text[0])) w->last_user_input_at = monotonic();
     Screen *screen = w->render_data.screen;
     id_type active_window_id = w->id;
 
@@ -454,12 +461,15 @@ pyinject_key(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
                     found = true;
                 }
             }
-            if (!found && !global_state.num_os_windows) {
-                PyErr_SetString(PyExc_Exception, "No OS Windows available to inject key presses into");
-                return NULL;
+            if (!found) {
+                if (!global_state.num_os_windows) {
+                    PyErr_SetString(PyExc_Exception, "No OS Windows available to inject key presses into");
+                    return NULL;
+                }
+                // No OS window is focused, use the first one
+                global_state.callback_os_window = global_state.os_windows;
+                found = true;
             }
-            global_state.callback_os_window = global_state.os_windows;
-            found = true;
         }
     }
     GLFWkeyevent ev = {.key = key, .shifted_key = shifted_key, .alternate_key = alternate_key, .text = text, .action = action, .mods = mods};

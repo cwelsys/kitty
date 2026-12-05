@@ -537,9 +537,15 @@ class TestKeys(BaseTest):
         af = self.assertFalse
 
         class Window:
+            is_modal_popup = False
+
             def __init__(self, id=1):
                 self.key_seqs = []
                 self.id = id
+                self.flashes = 0
+
+            def flash_border(self):
+                self.flashes += 1
 
             def send_key_sequence(self, *s):
                 self.key_seqs.extend(s)
@@ -678,6 +684,66 @@ class TestKeys(BaseTest):
         self.ae(tm('m', 'a'), [True, True])
         self.ae(tm.actions, ['push_keyboard_mode mw', 'new_window'])
         af(tm.ignore_os_keyboard_processing)
+
+        # a modal popup blocks the shortcuts for anything other than copy,
+        # paste, font size changes, scrolling and closing it, the popup flashes its border
+        popup = Window(3)
+        popup.is_modal_popup = True
+        tm = TM(
+            'map alt+1>2 new_window',
+            'map --new-mode mw kitty_mod+f7',
+            'map --mode mw a new_window',
+            'map alt+w close_os_window',
+            'map alt+q quit',
+            active_window=popup,
+        )
+        self.ae(tm('ctrl+shift+t', 'ctrl+shift+enter', 'ctrl+shift+right'), [True, True, True])
+        af(tm.actions)
+        self.ae(popup.flashes, 3)
+        self.ae(tm('ctrl+shift+c', 'ctrl+shift+v', 'ctrl+shift+equal', 'ctrl+shift+up', 'ctrl+shift+page_up', 'ctrl+shift+w'), [True] * 6)
+        self.ae(
+            [a.split()[0] for a in tm.actions],
+            ['copy_to_clipboard', 'paste_from_clipboard', 'change_font_size', 'scroll_line_up', 'scroll_page_up', 'close_window'],
+        )
+        self.ae(popup.flashes, 3)
+        # closing the OS window and quitting are not blocked, they are refused when they need a confirmation
+        tm.actions.clear()
+        self.ae(tm('alt+w', 'alt+q'), [True, True])
+        self.ae(tm.actions, ['close_os_window', 'quit'])
+        self.ae(popup.flashes, 3)
+        tm.actions.clear()
+        # multi-key sequences cannot be started
+        self.ae(tm('alt+1', '2'), [True, False])
+        af(tm.actions)
+        af(tm.keyboard_mode_stack)
+        # other keys go to the popup
+        self.ae(tm('a', 'shift'), [False, False])
+        # as do actions that act on the window with the focus, the popup, such as for line editing
+        tm = TM(
+            'map alt+left send_key ctrl+left',
+            'map alt+u send_text all \\x15',
+            'map alt+1>2 new_window',
+            'map --new-mode mw kitty_mod+f7',
+            'map --mode mw a new_window',
+            active_window=popup,
+        )
+        self.ae(tm('alt+left', 'alt+u'), [True, True])
+        self.ae(tm.actions, ['send_key ctrl+left', 'send_text all \\x15'])
+        # the keys of a sequence started before the popup got the focus go to it
+        popup.is_modal_popup = False
+        self.ae(tm('alt+1'), [True])
+        popup.is_modal_popup = True
+        self.ae(tm('b'), [False])
+        self.ae(len(popup.key_seqs), 1)
+        af(tm.keyboard_mode_stack)
+        # keyboard modes entered before the popup got the focus are ended
+        popup.is_modal_popup = False
+        self.ae(tm('ctrl+shift+f7'), [True])
+        self.assertTrue(tm.keyboard_mode_stack)
+        popup.is_modal_popup = True
+        self.ae(tm('a'), [False])
+        af(tm.actions)
+        af(tm.keyboard_mode_stack)
 
     def test_copy_or_noop_passthrough(self):
         from kitty.boss import Boss

@@ -22,7 +22,7 @@ from contextlib import suppress
 from enum import Enum
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple, Union, cast
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Union, cast
 
 src_base = os.path.dirname(os.path.abspath(__file__))
 glfw_base = os.path.join(src_base, 'glfw')
@@ -68,16 +68,14 @@ is_netbsd = 'netbsd' in _plat
 is_linux = 'linux' in _plat
 is_dragonflybsd = 'dragonfly' in _plat
 is_bsd = is_freebsd or is_netbsd or is_dragonflybsd or is_openbsd
+# See the comment for ASAN_OPTIONS in kitty_tests/main.py for why use_userspace_mutexes is needed on macOS
+ASAN_OPTIONS = 'detect_leaks=0' + (':use_userspace_mutexes=1' if is_macos else '')
 is_windows = sys.platform == 'win32'
 is_arm = platform.processor() == 'arm' or platform.machine() in ('arm64', 'aarch64')
 c_std = '' if is_openbsd else '-std=c11'
 PKGCONFIG = os.environ.get('PKGCONFIG_EXE', 'pkg-config')
 link_targets: List[str] = []
 macos_universal_arches = ('arm64', 'x86_64') if is_arm else ('x86_64', 'arm64')
-
-
-def null_func() -> None:
-    return None
 
 
 class CompileKey(NamedTuple):
@@ -89,7 +87,7 @@ class Command(NamedTuple):
     desc: str
     cmd: Sequence[str]
     is_newer_func: Callable[[], bool]
-    on_success: Callable[[], None] = null_func
+    on_success: Optional[Callable[[], None]] = None
     key: Optional[CompileKey] = None
     keyfile: Optional[str] = None
 
@@ -223,14 +221,11 @@ class CompilationDatabase:
         keyfile: Optional[str] = None,
         is_post_link: bool = False,
     ) -> None:
-        def no_op() -> None:
-            pass
-
         if is_post_link:
             queue = self.post_link_commands
         else:
             queue = self.link_commands if keyfile is None else self.compile_commands
-        queue.append(Command(desc, cmd, is_newer_func, on_success or no_op, key, keyfile))
+        queue.append(Command(desc, cmd, is_newer_func, on_success, key, keyfile))
 
     def build_all(self) -> None:
 
@@ -264,7 +259,6 @@ class CompilationDatabase:
         return database.get(command.key) != command.cmd
 
     def __enter__(self) -> 'CompilationDatabase':
-        self.all_keys: Set[CompileKey] = set()
         self.dbpath = os.path.abspath(os.path.join(build_dir, 'compile_commands.json'))
         self.linkdbpath = os.path.join(os.path.dirname(self.dbpath), 'link_commands.json')
         try:
@@ -283,9 +277,6 @@ class CompilationDatabase:
         return self
 
     def __exit__(self, *a: object) -> None:
-        cdb = self.db
-        for key in set(cdb) - self.all_keys:
-            del cdb[key]
         compilation_database = [
             {'file': c.key.src, 'arguments': c.cmd, 'directory': src_base, 'output': c.key.dest} for c in self.compile_commands if c.key is not None
         ]
@@ -555,6 +546,8 @@ def test_compile(
     ldflags: Iterable[str] = (),
     get_output_arch: bool = False,
 ) -> Union[bool, BinaryArch]:
+    if not cc:
+        raise SystemExit('test_compile() called with no C compiler, the build environment has not been initialized')
     src = src or 'int main(void) { return 0; }'
     with tempfile.TemporaryDirectory(prefix='kitty-test-compile-') as tdir:
         with open(os.path.join(tdir, f'source.{source_ext}'), 'w', encoding='utf-8') as srcf:
@@ -693,7 +686,7 @@ def init_env(
                 raise SystemExit(f'Cannot have quotes in library paths: {val}')
             library_paths.setdefault(which, []).append(f'{name}="{val}"')
 
-    add_lpath('glfw/egl_context.c', '_GLFW_EGL_LIBRARY', egl_library)
+    add_lpath('gpu/opengl/egl.c', '_GLFW_EGL_LIBRARY', egl_library)
     add_lpath('kitty/desktop.c', '_KITTY_STARTUP_NOTIFICATION_LIBRARY', startup_notification_library)
     add_lpath('kitty/desktop.c', '_KITTY_CANBERRA_LIBRARY', canberra_library)
     add_lpath('kitty/systemd.c', '_KITTY_SYSTEMD_LIBRARY', systemd_library)
@@ -768,6 +761,7 @@ def kitty_env(args: Options) -> Env:
 
     xxhash = xxhash_flags()
     at_least_version('harfbuzz', 1, 5)
+    at_least_version('fribidi', 1)
     cflags.extend(pkg_config('libpng', '--cflags-only-I'))
     cflags.extend(pkg_config('lcms2', '--cflags-only-I'))
     cflags.extend(xxhash[0])
@@ -806,13 +800,16 @@ def kitty_env(args: Options) -> Env:
         cflags.extend(pkg_config('cairo-fc', '--cflags-only-I'))
         platform_libs = []
         platform_libs.extend(pkg_config('cairo-fc', '--libs'))
+        cflags.extend(pkg_config('libbrotlidec', '--cflags-only-I'))
+        platform_libs.extend(pkg_config('libbrotlidec', '--libs'))
     cflags.extend(pkg_config('harfbuzz', '--cflags-only-I'))
     platform_libs.extend(pkg_config('harfbuzz', '--libs'))
+    cflags.extend(pkg_config('fribidi', '--cflags-only-I'))
+    platform_libs.extend(pkg_config('fribidi', '--libs'))
     pylib = get_python_flags(args, cflags)
-    gl_libs = ['-framework', 'OpenGL'] if is_macos else pkg_config('gl', '--libs')
     libpng = pkg_config('libpng', '--libs')
     lcms2 = pkg_config('lcms2', '--libs')
-    ans.ldpaths += pylib + platform_libs + gl_libs + libpng + lcms2 + libcrypto_ldflags + xxhash[1]
+    ans.ldpaths += pylib + platform_libs + libpng + lcms2 + libcrypto_ldflags + xxhash[1]
     if is_macos:
         ans.ldpaths.extend('-framework Cocoa'.split())
     elif not is_openbsd:
@@ -978,7 +975,7 @@ def get_source_specific_cflags(env: Env, src: str) -> List[str]:
     elif src == 'kitty/simd-string-512.c':
         # uses native AVX-512 intrinsics, only compiled on x86-64, selected at runtime only when the CPU supports these features
         if env.binary_arch.isa is ISA.AMD64:
-            ans.extend(('-mavx512f', '-mavx512bw', '-mavx512vl', '-mavx512vbmi2'))
+            ans.extend(('-mavx512f', '-mavx512bw', '-mavx512vl'))
             # We have manual vzeroupper so prevent compiler from emitting it causing duplicates
             if env.compiler_type is CompilerType.clang:
                 ans.append('-mllvm')
@@ -1189,6 +1186,7 @@ def find_c_files() -> Tuple[List[str], List[str]]:
             ans.append(os.path.join('kitty', x))
         elif ext == '.h':
             headers.append(os.path.join('kitty', x))
+    headers.extend(gpu_api_headers())
     ans.append('kitty/vt-parser-dump.c')
 
     # ringbuf
@@ -1247,7 +1245,7 @@ def glfw_init_env(
 
     elif module == 'cocoa':
         ans.cppflags.append('-DGL_SILENCE_DEPRECATION')
-        for f_ in 'Cocoa IOKit CoreFoundation CoreVideo UniformTypeIdentifiers'.split():
+        for f_ in 'Cocoa IOKit CoreFoundation QuartzCore UniformTypeIdentifiers'.split():
             ans.ldpaths.extend(('-framework', f_))
 
     elif module == 'wayland':
@@ -1300,6 +1298,119 @@ def build_wayland_protocols(
                 items.append(Command(f'Generating {emphasis(os.path.basename(dest))} ...', [env.wayland_scanner, q, src, dest], lambda: True))
     if items:
         parallel_run(items)
+
+
+def gpu_api_headers() -> List[str]:
+    return ['gpu/api.h', 'gpu/opengl/version.h', 'gpu/vulkan/version.h', 'gpu/metal/version.h']
+
+
+@lru_cache(maxsize=2)
+def vulkan_headers_available() -> bool:
+    # The Vulkan driver needs only the Vulkan headers to build, libvulkan is loaded at runtime
+    cflags = env.cflags + pkg_config('x11', '--cflags-only-I', fatal=False)
+    src = '\n'.join(
+        (
+            '#define VK_NO_PROTOTYPES',
+            '#define VK_USE_PLATFORM_XLIB_KHR',
+            '#define VK_USE_PLATFORM_WAYLAND_KHR',
+            '#include <vulkan/vulkan.h>',
+            'int main(void) { return VK_API_VERSION_1_3 ? 0 : 1; }',
+        )
+    )
+    return bool(test_compile(env.cc, *cflags, src=src, link_also=False))
+
+
+def gpu_drivers_to_build() -> List[str]:
+    # The GPU drivers built for this platform. OpenGL is built on all
+    # platforms, Metal on macOS and Vulkan on other platforms, when its headers
+    # are available.
+    ans = ['opengl']
+    if is_macos:
+        ans.insert(0, 'metal')
+    else:
+        if vulkan_headers_available():
+            ans.insert(0, 'vulkan')
+        else:
+            print(error('The Vulkan headers were not found, the Vulkan GPU driver will not be built'), file=sys.stderr)
+    return ans
+
+
+def gpu_shader_targets_to_build() -> List[str]:
+    # The shader targets the built-in shaders are compiled for, those of the GPU drivers being built
+    return [t for driver in gpu_drivers_to_build() for t in gpu_driver_shader_targets(driver)]
+
+
+def gpu_driver_init_env(env: Env, driver: str = 'opengl') -> Env:
+    ans = env.copy()
+    ans.cflags.append('-fPIC')
+    if driver == 'opengl':
+        if is_macos:
+            # Apple deprecated OpenGL in Mojave (10.14) silence the endless
+            # warnings about it
+            ans.cppflags.append('-DGL_SILENCE_DEPRECATION')
+            for f_ in ('OpenGL', 'Cocoa'):
+                ans.ldpaths.extend(('-framework', f_))
+        else:
+            # The X11 headers are needed for GLX. All libraries, libGL, libEGL,
+            # libX11, etc. are loaded at runtime, so as to work on both X11
+            # and Wayland without any link time dependencies.
+            for dep in ('x11', 'xrender'):
+                ans.cflags.extend(pkg_config(dep, '--cflags-only-I'))
+            ans.ldpaths.append('-ldl')
+    elif driver == 'vulkan':
+        # The X11 headers are needed for the Xlib surface functions. libvulkan
+        # and libX11 are loaded at runtime.
+        ans.cflags.extend(pkg_config('x11', '--cflags-only-I'))
+        ans.ldpaths.append('-ldl')
+    elif driver == 'metal':
+        for f_ in ('Metal', 'QuartzCore', 'CoreGraphics', 'Cocoa'):
+            ans.ldpaths.extend(('-framework', f_))
+    return ans
+
+
+def gpu_driver_shader_targets(driver: str = 'opengl') -> List[str]:
+    # The shader targets consumed by a GPU driver, the built-in shaders are
+    # compiled for these. Must match what the driver returns from its
+    # shader_target() function.
+    if driver == 'opengl':
+        with open('gpu/opengl/version.h') as f:
+            m = re.search(r'^#define GLSL_VERSION (\d+)', f.read(), flags=re.MULTILINE)
+        if m is None:
+            raise SystemExit('Could not find GLSL_VERSION in gpu/opengl/version.h')
+        return [f'glsl-{m.group(1)}']
+    if driver == 'vulkan':
+        with open('gpu/vulkan/version.h') as f:
+            m = re.search(r'^#define SPIRV_VERSION (\d+)', f.read(), flags=re.MULTILINE)
+        if m is None:
+            raise SystemExit('Could not find SPIRV_VERSION in gpu/vulkan/version.h')
+        return [f'spirv-{m.group(1)}']
+    if driver == 'metal':
+        with open('gpu/metal/version.h') as f:
+            m = re.search(r'^#define MSL_VERSION (\d+)', f.read(), flags=re.MULTILINE)
+        if m is None:
+            raise SystemExit('Could not find MSL_VERSION in gpu/metal/version.h')
+        return [f'msl-{m.group(1)}']
+    raise KeyError(f'Unknown GPU driver: {driver}')
+
+
+def gpu_driver_sources(driver: str) -> List[str]:
+    if driver == 'opengl':
+        common = ['driver.c', 'gl-wrapper.c']
+        platform = ['nsgl.m'] if is_macos else ['egl.c', 'glx.c']
+        return [f'gpu/{driver}/{x}' for x in common + platform]
+    if driver == 'vulkan':
+        return [f'gpu/{driver}/{x}' for x in ('driver.c', 'memory.c', 'commands.c', 'textures.c', 'pipelines.c', 'surfaces.c')]
+    if driver == 'metal':
+        return [f'gpu/{driver}/{x}' for x in ('driver.m', 'commands.m', 'buffers.m', 'textures.m', 'pipelines.m', 'surfaces.m')]
+    raise KeyError(f'Unknown GPU driver: {driver}')
+
+
+def compile_gpu_drivers(compilation_database: CompilationDatabase, build_dsym: bool = False) -> None:
+    for driver in gpu_drivers_to_build():
+        denv = gpu_driver_init_env(env, driver)
+        sources = gpu_driver_sources(driver)
+        headers = sorted(set(glob.glob(f'gpu/{driver}/*.h') + gpu_api_headers()))
+        compile_c_extension(denv, f'kitty/{driver}', compilation_database, sources, headers, desc_prefix=f'[{driver}] ', build_dsym=build_dsym)
 
 
 def compile_glfw(compilation_database: CompilationDatabase, build_dsym: bool = False) -> None:
@@ -1444,13 +1555,14 @@ def build_shaders(args: Options, kitty_exe: str, shaders_dest: str = '') -> None
 
 def generate_shaders(kitty_exe: str) -> None:
     env = os.environ.copy()
-    env['ASAN_OPTIONS'] = 'detect_leaks=0'
+    env['ASAN_OPTIONS'] = ASAN_OPTIONS
     cp = subprocess.run(
         [
             kitty_exe,
             '+launch',
             os.path.join(src_base, 'kitty/shaders/slang.py'),
             'verbose' if verbose else '',
+            '--targets=' + ','.join(gpu_shader_targets_to_build()),
             'build/shaders',
             'shaders',
         ],
@@ -1478,6 +1590,7 @@ def build(args: Options, native_optimizations: bool = True, call_init: bool = Tr
         build_dsym=args.build_dsym,
     )
     compile_glfw(args.compilation_database, args.build_dsym)
+    compile_gpu_drivers(args.compilation_database, args.build_dsym)
     compile_kittens(args)
     add_builtin_fonts(args)
 
@@ -1495,7 +1608,7 @@ def update_go_generated_files(args: Options, kitty_exe: str) -> None:
         print('Updating Go generated files...', flush=True)
 
     env = os.environ.copy()
-    env['ASAN_OPTIONS'] = 'detect_leaks=0'
+    env['ASAN_OPTIONS'] = ASAN_OPTIONS
     cp = subprocess.run([kitty_exe, '+launch', os.path.join(src_base, 'gen/go_code.py')], stdout=subprocess.DEVNULL, env=env)
     if cp.returncode != 0:
         if os.environ.get('CI') == 'true' and cp.returncode < 0 and shutil.which('coredumpctl'):
@@ -1513,6 +1626,15 @@ def parse_go_version(x: str) -> Tuple[int, int, int]:
     while len(ans) < 3:
         ans.append(0)
     return ans[0], ans[1], ans[2]
+
+
+def go_experiments_env(env: dict[str, str]) -> dict[str, str]:
+    # The simd experiment is needed for the simd package used by tools/simdstring
+    experiments = [x for x in env.get('GOEXPERIMENT', '').split(',') if x]
+    if 'simd' not in experiments and 'nosimd' not in experiments:
+        experiments.append('simd')
+    env['GOEXPERIMENT'] = ','.join(experiments)
+    return env
 
 
 @lru_cache(2)
@@ -1580,7 +1702,7 @@ def build_static_kittens(
         c = cmd + ['-o', dest, src]
         if args.verbose:
             print(shlex.join(c))
-        e = os.environ.copy()
+        e = go_experiments_env(os.environ.copy())
         # https://github.com/kovidgoyal/kitty/issues/6051#issuecomment-1441369828
         e.pop('PWD', None)
         if for_platform:
@@ -1621,27 +1743,134 @@ def build_static_binaries(args: Options, launcher_dir: str) -> None:
             build_static_kittens(args, launcher_dir, args.dir_for_static_binaries, for_platform=(os_, arch))
 
 
-def read_bool_options(path: str = 'kitty/cli.py') -> Tuple[str, ...]:
-    with open(os.path.join(src_base, path)) as f:
-        raw = f.read()
-    m = re.search(r"^\s*OPTIONS = r?'''(.+?)'''", raw, flags=re.MULTILINE | re.DOTALL)
-    assert m is not None
-    ans: List[str] = []
-    in_option: List[str] = []
-    prev_line_was_blank = False
-    for line in m.group(1).splitlines():
-        if in_option:
-            is_blank = not line.strip()
-            if is_blank:
-                if prev_line_was_blank:
-                    in_option = []
-            prev_line_was_blank = is_blank
-            if line.startswith('type=bool-'):
-                ans.extend(x.lstrip('-') for x in in_option)
-        else:
-            if line.startswith('-'):
-                in_option = line.strip().split()
-    return tuple(ans)
+def cxx_compiler(cc: Sequence[str]) -> List[str]:
+    "The C++ compiler from the CXX environment variable or matching the C compiler"
+    if q := os.environ.get('CXX'):
+        return shlex.split(q)
+    # The compiler is the last item, the others are wrappers such as ccache
+    base = os.path.basename(cc[-1])
+    for c, cxx in (('clang', 'clang++'), ('gcc', 'g++'), ('cc', 'c++')):
+        if c in base:
+            exe = os.path.join(os.path.dirname(cc[-1]), base.replace(c, cxx, 1))
+            if shutil.which(exe):
+                return list(cc[:-1]) + [exe]
+            break
+    raise SystemExit(f'Could not find the C++ compiler for the C compiler: {shlex.join(cc)}. Set the CXX environment variable to the C++ compiler.')
+
+
+def slang_include_dir(candidates: Sequence[str]) -> Optional[str]:
+    """
+    The directory containing the shader-slang headers. Some distros, such as
+    Arch, install them in <includedir>/shader-slang to avoid conflicting with
+    the slang.h of S-Lang, without updating the include directory in
+    slang-compiler.pc. Returns an empty string if the headers are in a
+    standard system include directory, as passing such directories to the
+    compiler breaks #include_next in the C++ standard library headers, and None
+    if the headers are not found.
+    """
+    for base in candidates:
+        for inc in (os.path.join(base, 'shader-slang'), base):
+            if os.path.exists(os.path.join(inc, 'slang-com-ptr.h')):
+                inc = os.path.normpath(inc)
+                return '' if inc in ('/usr/include', '/usr/local/include') else inc
+    return None
+
+
+class SlangFlags(NamedTuple):
+    cflags: List[str]
+    libs: List[str]
+    libdir: str
+
+
+@lru_cache(maxsize=2)
+def slang_compiler_flags() -> SlangFlags:
+    """
+    The flags to build against the shader-slang compiler library. Note that the
+    pkg-config package named slang is S-Lang, an unrelated library with a header
+    also named slang.h.
+    """
+    with suppress(subprocess.CalledProcessError, FileNotFoundError):
+        cflags = pkg_config('slang-compiler', '--cflags-only-I', fatal=False)
+        libs = pkg_config('slang-compiler', '--libs', fatal=False)
+        libdir = pkg_config('slang-compiler', '--variable=libdir', fatal=False)
+        # pkg-config omits system include directories
+        incdirs = [x[2:] for x in cflags if x.startswith('-I')] or ['/usr/include', '/usr/local/include']
+        if (inc := slang_include_dir(incdirs)) is None:
+            raise SystemExit(f'Could not find the shader-slang headers in the include directories from pkg-config: {incdirs}')
+        cflags = [f'-I{inc}'] if inc else []
+        return SlangFlags(cflags, libs, os.path.normpath(libdir[0]) if libdir else '')
+    # Use the location of the slangc compiler
+    slangc = os.environ.get('SLANGC') or shutil.which('slangc') or ''
+    if slangc:
+        prefix = os.path.dirname(os.path.dirname(os.path.realpath(slangc)))
+        if (inc := slang_include_dir([os.path.join(prefix, 'include')])) is not None:
+            for libdir in (os.path.join(prefix, 'lib64'), os.path.join(prefix, 'lib')):
+                # Older versions of shader-slang name the library libslang
+                for name in ('slang-compiler', 'slang'):
+                    if glob.glob(os.path.join(libdir, f'lib{name}.*')):
+                        return SlangFlags([f'-I{inc}'] if inc else [], [f'-L{libdir}', f'-l{name}'], libdir)
+    raise SystemExit(
+        'Could not find the shader-slang compiler library and headers. Either install shader-slang such that'
+        ' pkg-config can find slang-compiler or set the SLANGC environment variable to the path to slangc from shader-slang.'
+    )
+
+
+def is_system_lib_dir(path: str) -> bool:
+    return path.startswith(('/usr/lib', '/lib')) or path == '/usr/local/lib'
+
+
+def kitty_slangc_dir(launcher_dir: str, bundle_type: str, libdir_name: str) -> str:
+    "The directory kitty-slangc is placed in, see kitty_slangc_exe() in kitty/constants.py"
+    if bundle_type.startswith('linux-'):
+        return os.path.join(launcher_dir, '..', libdir_name.strip('/'), 'kitty')
+    return launcher_dir
+
+
+def build_kitty_slangc(args: Options, launcher_dir: str, bundle_type: str) -> str:
+    "Build kitty-slangc, which compiles shaders using the shader-slang library, see kitty/launcher/slangc.cpp"
+    slang = slang_compiler_flags()
+    cxx = cxx_compiler(env.cc)
+    cflags = ['-std=c++17', '-Wall', '-Wextra']
+    if not args.ignore_compiler_warnings:
+        cflags.extend(('-pedantic-errors', '-Werror'))
+    # use -isystem so that warnings from slang headers are ignored
+    cflags.extend('-isystem' + x[2:] for x in slang.cflags if x.startswith('-I'))
+    ldflags = shlex.split(os.environ.get('LDFLAGS', '')) + [f'-L{x}' for x in args.extra_library_dirs]
+    # Never built with the sanitizers, as the dlopen() interceptor of the gcc
+    # ASAN runtime breaks the loading of its downstream compiler libraries by
+    # slang, since their search path depends on the caller of dlopen().
+    cflags.append('-g3' if args.debug or args.profile or args.sanitize else '-O2')
+    for path in args.extra_include_dirs:
+        cflags.append(f'-I{path}')
+    cflags += shlex.split(os.environ.get('CPPFLAGS', '')) + shlex.split(os.environ.get('CXXFLAGS', ''))
+    if args.building_arch:
+        set_arches(cflags, args.building_arch)
+        set_arches(ldflags, args.building_arch)
+    if bundle_type == 'linux-freeze':
+        # The libraries are in the parent directory of <libdir>/kitty
+        ldflags += ['-Wl,--disable-new-dtags', '-Wl,-rpath,$ORIGIN/..']
+    elif bundle_type != 'macos-freeze' and slang.libdir and not is_system_lib_dir(slang.libdir):
+        # The macOS freeze process changes the paths to the libraries itself
+        ldflags.append(f'-Wl,-rpath,{slang.libdir}')
+    src = 'kitty/launcher/slangc.cpp'
+    obj = os.path.join(build_dir, src.replace('/', '-').replace('.cpp', '.o'))
+    os.makedirs(build_dir, exist_ok=True)
+    cmd = cxx + cflags + ['-c', src, '-o', obj]
+    args.compilation_database.add_command(
+        f'Compiling {emphasis(src)} ...', cmd, partial(newer, obj, src), key=CompileKey(src, os.path.basename(obj)), keyfile=src
+    )
+    dest_dir = kitty_slangc_dir(launcher_dir, bundle_type, args.libdir_name)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, 'kitty-slangc')
+    link_targets.append(os.path.abspath(dest))
+    cmd = cxx + ldflags + [obj] + slang.libs + ['-o', dest]
+    args.compilation_database.add_command(f'Linking {emphasis("kitty-slangc")} ...', cmd, partial(newer, dest, obj), key=LinkKey(dest))
+    if args.build_dsym and is_macos:
+        dsym = f'{dest}.dSYM/Contents/Resources/DWARF/{os.path.basename(dest)}'
+        args.compilation_database.add_command(
+            f'Linking dSYM {emphasis("kitty-slangc")} ...', ['dsymutil', dest], partial(newer, dsym, dest), key=LinkKey(dsym), is_post_link=True
+        )
+    return dest
 
 
 def build_launcher(args: Options, launcher_dir: str = '.', bundle_type: str = 'source') -> str:
@@ -1723,6 +1952,8 @@ def build_launcher(args: Options, launcher_dir: str = '.', bundle_type: str = 's
         desc = f'Linking dSYM {emphasis("launcher")} ...'
         dsym = f'{dest}.dSYM/Contents/Resources/DWARF/{os.path.basename(dest)}'
         args.compilation_database.add_command(desc, ['dsymutil', dest], partial(newer, dsym, dest), key=LinkKey(dsym), is_post_link=True)
+    # Needed before the shaders can be compiled, see build_shaders()
+    build_kitty_slangc(args, launcher_dir, bundle_type)
     args.compilation_database.build_all()
     return kitty_exe
 
@@ -2014,7 +2245,7 @@ def macos_info_plist(for_quake: str = '') -> bytes:
         NSHumanReadableCopyright=time.strftime('Copyright %Y, Kovid Goyal'),
         CFBundleGetInfoString='kitty - The fast, feature-rich, GPU based terminal emulator. https://sw.kovidgoyal.net/kitty/',
         # Operating System Version
-        LSMinimumSystemVersion='12.0.0',
+        LSMinimumSystemVersion='14.0.0',
         # Categorization
         CFBundlePackageType='APPL',
         CFBundleSignature='????',
@@ -2115,6 +2346,7 @@ def create_minimal_macos_bundle(args: Options, launcher_dir: str, relocate: bool
     if relocate:
         shutil.copy2(os.path.join(launcher_dir, 'kitty'), bin_dir)
         shutil.copy2(os.path.join(launcher_dir, 'kitten'), bin_dir)
+        shutil.copy2(os.path.join(launcher_dir, 'kitty-slangc'), bin_dir)
     else:
         build_launcher(args, bin_dir)
         build_static_kittens(args, launcher_dir=bin_dir)
@@ -2183,10 +2415,11 @@ def package(args: Options, bundle_type: str, do_build_all: bool = True) -> None:
     shutil.copy2('logo/beam-cursor@2x.png', os.path.join(libdir, 'logo'))
     shutil.copytree('shell-integration', os.path.join(libdir, 'shell-integration'), dirs_exist_ok=True)
     shutil.copytree('fonts', os.path.join(libdir, 'fonts'), dirs_exist_ok=True)
-    allowed_extensions = frozenset('py slang pipeline glsl so'.split())
+    allowed_extensions = frozenset('py pyi slang pipeline glsl so'.split())
 
     def src_ignore(parent: str, entries: Iterable[str]) -> List[str]:
-        return [x for x in entries if '.' in x and x.rpartition('.')[2] not in allowed_extensions]
+        # kitty-slangc from building in the source tree
+        return [x for x in entries if ('.' in x and x.rpartition('.')[2] not in allowed_extensions) or x == 'kitty-slangc']
 
     shutil.copytree('kitty', os.path.join(libdir, 'kitty'), ignore=src_ignore)
     shutil.copytree('kittens', os.path.join(libdir, 'kittens'), ignore=src_ignore)
@@ -2215,7 +2448,7 @@ def package(args: Options, bundle_type: str, do_build_all: bool = True) -> None:
     compile_python(libdir)
 
     def should_be_executable(path: str) -> bool:
-        if path.endswith('.so'):
+        if path.endswith('.so') or os.path.basename(path) == 'kitty-slangc':
             return True
         q = path.split(os.sep)[-2:]
         if len(q) == 2 and q[0] == 'ssh' and q[1] in ('kitty', 'kitten'):
@@ -2560,6 +2793,8 @@ def do_build(args: Options) -> None:
             bundle_type = ('macos' if is_macos else 'linux') + '-freeze'
             build_launcher(args, launcher_dir=os.path.join(args.prefix, 'bin'), bundle_type=bundle_type)
         elif args.action == 'build-frozen-tools':
+            # The env is needed to detect which GPU drivers, and hence shader targets, to build
+            init_env_from_args(args, False)
             build_static_kittens(args, launcher_dir=args.prefix, for_freeze=True)
         elif args.action == 'linux-package':
             build(args, native_optimizations=False)

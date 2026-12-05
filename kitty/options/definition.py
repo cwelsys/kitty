@@ -25,6 +25,8 @@ definition.add_deprecation('deprecated_macos_show_window_title_in_menubar_alias'
 definition.add_deprecation('deprecated_send_text', 'send_text')
 definition.add_deprecation('deprecated_adjust_line_height', 'adjust_line_height', 'adjust_column_width', 'adjust_baseline')
 definition.add_deprecation('deprecated_scrollback_indicator_opacity', 'scrollback_indicator_opacity')
+definition.add_deprecation('deprecated_input_delay', 'input_delay')
+definition.add_deprecation('deprecated_render_options', 'sync_to_monitor', 'repaint_delay')
 
 agr = definition.add_group
 egr = definition.end_group
@@ -69,7 +71,8 @@ opt(
     option_type='to_bool',
     ctype='bool',
     long_text="""
-kitty does not support BIDI (bidirectional text), however, for RTL scripts,
+By default kitty lays out BIDI (bidirectional text) only when a program asks it
+to, see :ref:`bidi_support`. Otherwise, for RTL scripts,
 words are automatically displayed in RTL. That is to say, in an RTL script, the
 words "HELLO WORLD" display in kitty as "WORLD HELLO", and if you try to select
 a substring of an RTL-shaped string, you will get the character that would be
@@ -82,7 +85,7 @@ option is provided to turn it off. Furthermore, this option can be used with the
 command line program :link:`GNU FriBidi
 <https://github.com/fribidi/fribidi#executable>` to get BIDI support, because it
 will force kitty to always treat the text as LTR, which FriBidi expects for
-terminals.
+terminals. It also turns off the layout that programs can ask kitty for.
 """,
 )
 
@@ -374,8 +377,9 @@ opt(
     long_text="""
 The color of text under the cursor. If you want it rendered with the
 background color of the cell underneath instead, use the special keyword:
-`background`. Note that if :opt:`cursor` is set to :code:`none` then this option
-is ignored. Note that some themes set this value, so if you want to override it,
+`background`. Text with the DIM/FAINT attribute is not dimmed under
+a block cursor, to keep it legible. Note that if :opt:`cursor` is set to
+:code:`none` then this option is ignored. Note that some themes set this value, so if you want to override it,
 place your value after the lines where the theme file is included.
 """,
 )
@@ -431,8 +435,8 @@ opt(
     ctype='!cursor_blink_interval',
     long_text="""
 The interval to blink the cursor (in seconds). Set to zero to disable blinking.
-Negative values mean use system default. Note that the minimum interval will be
-limited to :opt:`repaint_delay`. You can also animate the cursor blink by specifying
+Negative values mean use system default. Note that how often the screen is actually
+redrawn is controlled by :opt:`render_interval`. You can also animate the cursor blink by specifying
 an :term:`easing function`. For example, setting this to option to :code:`0.5 ease-in-out`
 will cause the cursor blink to be animated over a second, in the first half of the second
 it will go from opaque to transparent and then back again over the next half. You can specify
@@ -511,6 +515,16 @@ number of cells the cursor must move in each dimension before the trail is
 started. When the cursor moves less than the threshold in both dimensions,
 the trail is skipped, reducing unnecessary cursor trail animation. The
 threshold does not apply when the cursor moves to a different window.
+
+Add the word :code:`prompt` at the end, for example,
+:code:`cursor_trail_start_threshold 2 prompt`, to show the trail only for
+cursor movement at the shell prompt. Then, when :ref:`shell_integration` is
+active, there is no trail for cursor movement in the output of commands or for
+the jump to the next prompt after a command finishes. Note that this means no
+trail for programs that run in the main screen without shell integration of
+their own, such as REPLs or :program:`ssh` to a computer without shell
+integration. Full screen programs such as editors and moving to a different
+window are not affected.
 """,
 )
 
@@ -728,6 +742,10 @@ as the scrollbar .
     a horizontal progress bar on the bottom edge
 :code:`hidden`
     dont show the progress bar
+
+To draw progress bars with a shader instead, use :opt:`custom_shaders`, for example:
+:code:`custom_shaders progress-bar`. Custom shaders that react to progress replace
+the builtin progress bar regardless of this setting.
 """,
 )
 
@@ -788,7 +806,7 @@ opt(
     long_text="""
 Multiplier for the number of lines scrolled by the mouse wheel. Note that this
 is only used for low precision scrolling devices, not for high precision
-scrolling devices on platforms such as macOS and Wayland. Use negative numbers
+scrolling devices on platforms such as macOS, Wayland and X11 (XInput2). Use negative numbers
 to change scroll direction. See also :opt:`wheel_scroll_min_lines`.
 """,
 )
@@ -814,8 +832,8 @@ opt(
     ctype='double',
     long_text="""
 Multiplier for the number of lines scrolled by a touchpad. Note that this is
-only used for high precision scrolling devices on platforms such as macOS and
-Wayland. Use negative numbers to change scroll direction.
+only used for high precision scrolling devices on platforms such as macOS,
+Wayland and X11 (XInput2). Use negative numbers to change scroll direction.
 """,
 )
 
@@ -841,7 +859,7 @@ opt(
     long_text="""
 The amount of friction to apply to slow down momentum (inertial) scrolling. A number
 from 0 to 1, with 0 meaning no momentum scrolling and 1 meaning infinite scrolling.
-Note that this setting only applies on platforms such as Wayland, that do not provide
+Note that this setting only applies on platforms such as Wayland and X11, that do not provide
 native momentum scrolling. On macOS, the native OS based momentum scrolling is used.
 Also, momentum scrolling only applies to "finger" based devices such as touchpads
 and touchscreens. Changes to this setting only take effect after a kitty restart.
@@ -1317,8 +1335,22 @@ opening of URLs with a plain click::
 See all the mappable actions including mouse actions :doc:`here </actions>`.
 
 .. note::
-    Once a selection is started, releasing the button that started it will
-    automatically end it and no release event will be dispatched.
+    When a button press starts a selection, releasing the button first ends the
+    selection and then triggers the :code:`release` mapping, as long as the
+    modifiers are still the ones that were held when the button was pressed.
+    If the button was released quickly enough to be a click, the :code:`click`
+    mapping is triggered as well, after the :opt:`click_interval` delay. So,
+    to open links and move the cursor at the shell prompt without that delay,
+    replace the default click mapping with a release mapping::
+
+        mouse_map left click ungrabbed
+        mouse_map left release ungrabbed mouse_handle_click selection link prompt
+
+    Thanks to the :code:`selection` check, nothing happens when the button is
+    released after selecting some text. Unlike with the click mapping, the
+    action is also performed when the button is held down for a long time
+    before being released, and on the first click of a double click.
+
 """,
 )
 
@@ -1525,48 +1557,86 @@ egr()  # }}}
 agr('performance', 'Performance tuning')
 
 opt(
-    'repaint_delay',
-    '10',
-    option_type='positive_int',
-    ctype='time-ms',
+    'render_interval',
+    'monitor',
+    option_type='render_interval',
+    ctype='!render_interval',
     long_text="""
-Delay between screen updates (in milliseconds). Decreasing it, increases
-frames-per-second (FPS) at the cost of more CPU usage. The default value yields
-~100 FPS which is more than sufficient for most uses. Note that to actually
-achieve 100 FPS, you have to either set :opt:`sync_to_monitor` to :code:`no` or
-use a monitor with a high refresh rate. Also, to minimize latency when there is
-pending input to be processed, this option is ignored.
+Controls how often kitty redraws the screen. kitty only ever redraws when
+something has changed, this option controls the pacing of redraws when
+the screen is changing rapidly, for example, when scrolling or when a lot of
+output is being printed.
+
+The default value of :code:`monitor` syncs redraws to the refresh rate of the
+monitor the window is on. Redraws happen at most once per refresh of the
+monitor, as signalled by the windowing system, which prevents
+:link:`screen tearing <https://en.wikipedia.org/wiki/Screen_tearing>` and
+wasted work. On X11, this requires the X server to support the Present
+extension, without it, kitty falls back to syncing using buffer swaps, which
+block, and redraws at most 100 times a second. Note that on X11 with the
+proprietary NVIDIA driver, a :link:`driver bug
+<https://forums.developer.nvidia.com/t/390898>` combined with a :link:`KWin bug
+<https://bugs.kde.org/show_bug.cgi?id=529729>` can make the whole KDE desktop
+very slow while kitty is redrawing. To work around it, either set this option
+to a number, such as :code:`10`, or run KWin with the environment variable
+:code:`KWIN_X11_FORCE_SOFTWARE_VSYNC` set to :code:`1`.
+
+You can additionally specify a minimum interval between frames in milliseconds,
+for example, :code:`monitor 16` will sync to the monitor but never redraw more
+than about 60 times a second, even on monitors with a higher refresh rate. Use
+this to reduce energy usage on high refresh rate monitors.
+
+Alternately, you can specify just a number which is the minimum interval
+between redraws in milliseconds, for example, :code:`8` for at most ~120 redraws
+per second. In this mode kitty does not sync to the monitor, it redraws as soon as
+something changes, as long as at least the specified interval has elapsed since
+the previous redraw. This can slightly reduce latency at the cost of more
+energy usage and, on X11 without a compositor, screen tearing. On Wayland, the
+compositor never displays more frames than the monitor refresh rate, so extra
+frames are wasted work, the only benefit is slightly lower latency.
+
+In both modes, kitty stops redrawing windows that the windowing system reports
+as hidden. On Wayland, when not syncing to the monitor, kitty stops redrawing
+a quarter of a second after the compositor stops sending it frame events.
+
+The first redraw after a period of no changes always happens immediately in
+both modes, so the interval does not add latency to typing.
+
+This option replaces the removed options :code:`sync_to_monitor` and
+:code:`repaint_delay`. If they are present in your config and this option is
+not, they are converted to an equivalent value of this option:
+:code:`sync_to_monitor no` becomes the value of :code:`repaint_delay` (default 10)
+and :code:`repaint_delay N` with :code:`sync_to_monitor yes` becomes :code:`monitor N`.
+If this option is present anywhere in your config, including in included files
+and command line overrides, the removed options are ignored, with a warning.
 """,
 )
 
 opt(
-    'input_delay',
-    '3',
-    option_type='positive_int',
-    ctype='time-ms',
+    'gpu_driver',
+    'metal vulkan opengl software',
+    option_type='gpu_driver',
     long_text="""
-Delay before input from the program running in the terminal is processed (in
-milliseconds). Note that decreasing it will increase responsiveness, but also
-increase CPU usage and might cause flicker in full screen programs that redraw
-the entire screen on each loop, because kitty is so fast that partial screen
-updates will be drawn. This setting is ignored when the input buffer is almost
-full. It is also ignored when less than 1 KB of input is pending, such as when
-the program echoes typed characters, but at most once per delay period, so
-continuous streams of small writes are still coalesced.
-""",
-)
+The GPU drivers kitty uses to render, as a space or comma separated list, in
+order of preference. kitty uses the first driver in the list that works on your
+system, skipping drivers that are not available on your platform or were not
+included in the build of kitty. The available drivers are: :code:`metal`
+(macOS), :code:`vulkan` (Linux and BSD) and :code:`opengl` (all platforms).
 
-opt(
-    'sync_to_monitor',
-    'yes',
-    option_type='to_bool',
-    ctype='bool',
-    long_text="""
-Sync screen updates to the refresh rate of the monitor. This prevents
-:link:`screen tearing <https://en.wikipedia.org/wiki/Screen_tearing>` when
-scrolling. However, it limits the rendering speed to the refresh rate of your
-monitor. With a very high speed mouse/high keyboard repeat rate, you may notice
-some slight input latency. If so, set this to :code:`no`.
+The special value :code:`software` renders on the CPU, without a GPU, using
+the software renderers of the Mesa graphics library, lavapipe for Vulkan and
+llvmpipe for OpenGL, which must be installed. This is useful in virtual
+machines and on systems without a GPU or with broken GPU drivers, but is
+slow. It is available only on Linux and BSD. The other drivers skip
+software renderers, so that a working GPU is always preferred, unless they
+are last in the list. Remove :code:`software` from the list to never use
+software rendering, or put it first to always use it. When software rendering
+is used, kitty shows a message saying so for a few seconds in every new OS
+window.
+
+Use :option:`kitty --debug-rendering` to see which driver is used and why
+others were rejected. Changing this option by reloading the config is not
+supported.
 """,
 )
 egr()  # }}}
@@ -2561,12 +2631,14 @@ use :code:`{sup.index}`. All data available is:
 :code:`secure_input_symbol`
     A key symbol when secure input is enabled on macOS and the tab is the active tab, empty otherwise.
 :code:`tab.active_wd`
-    The working directory of the currently active window in the tab
-    (expensive, requires syscall). Use :code:`tab.active_oldest_wd` to get
+    The working directory of the currently active window in the tab, or of
+    the window whose title is used, when that is a different window, see
+    :ref:`floats` (expensive, requires syscall). Use :code:`tab.active_oldest_wd` to get
     the directory of the oldest foreground process rather than the newest.
 :code:`tab.active_exe`
     The name of the executable running in the foreground of the currently
-    active window in the tab (expensive, requires syscall). Use
+    active window in the tab, or of the window whose title is used, see
+    :code:`tab.active_wd` (expensive, requires syscall). Use
     :code:`tab.active_oldest_exe` for the oldest foreground process.
 :code:`max_title_length`
     The maximum title length available.
@@ -2670,9 +2742,10 @@ opt(
     long_text="""
 Color for the tab bar margin area. Defaults to using the terminal background
 color for margins above and below the tab bar. For side margins the default
-color is chosen to match the background color of the neighboring tab, unless
-the window is translucent, in which case the default background is used as it
-looks better.
+color is chosen to match the neighboring cells of the tab bar. When
+:opt:`tab_bar_margin_width` is zero there are no side margins, and the space
+left over at the ends of the tab bar, when the window size is not a multiple of
+the cell size, always matches the neighboring cells.
 """,
 )
 
@@ -3792,6 +3865,36 @@ Choose between Wayland and X11 backends. By default, an appropriate backend
 based on the system state is chosen automatically. Set it to :code:`x11` or
 :code:`wayland` to force the choice. Changing this option by reloading the
 config is not supported.
+""",
+)
+
+opt(
+    'ime_preedit_style',
+    'italic underline=dashed',
+    option_type='ime_preedit_style',
+    ctype='!ime_preedit_style',
+    long_text="""
+The style used to draw pre-edit text, the text being composed with an input
+method (IME) before it is committed, for example when typing CJK text or
+using macOS dictation. The value is a space separated list of styles from:
+:code:`bold`, :code:`dim`, :code:`italic`, :code:`reverse`,
+:code:`strikethrough` and :code:`underline=style`. The underline style can be
+one of: :code:`none`, :code:`straight`, :code:`double`, :code:`curly`,
+:code:`dotted`, :code:`dashed`, a plain :code:`underline` meaning
+:code:`straight`. The color of the underline is the
+:opt:`selection_background` color (or the foreground color, if that is
+:code:`none`), unless set with :code:`underline_color=color`, which has no
+effect without an underline. The styles are added to the formatting of the
+text at the cursor, with :code:`reverse` inverting it and :code:`underline=none`
+removing its underline. Use :code:`none` on its own to keep the formatting of
+the text at the cursor unchanged. For example, as italics are generally not
+used in CJK text, CJK users might prefer::
+
+    ime_preedit_style underline=dashed
+
+And to get the reverse video of older kitty versions::
+
+    ime_preedit_style reverse
 """,
 )
 

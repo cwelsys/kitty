@@ -3,6 +3,21 @@
 // Distributed under terms of the GPLv3 license.
 
 
+// Internals, not part of the documented API
+// Must match CUSTOM_SHADER_WINDOW_TEXELS and CUSTOM_SHADER_WINDOWS_PER_ROW in state.h
+static const uint KITTY_WINDOW_TEXELS = 16;
+static const uint KITTY_WINDOWS_PER_ROW = 64;
+
+// Reads a texel of a combined texture sampler, see texel_fetch() in
+// kitty/shaders/utils.slang for why this is needed.
+uint
+kitty_fetch_texel(Sampler2D<uint> s, int2 pos) {
+    __target_switch {
+    case metal: __intrinsic_asm "$0.read(uint2($2))$z";
+    default: return s[pos];
+    }
+}
+
 public struct KittyCustomShaderData {
     public float4 src_rect, dest_rect; // used by the vertex shader internally
 
@@ -120,6 +135,9 @@ public struct KittyCustomShaderData {
     // Seconds since a command last started or finished in the active window,
     // negative if none has. Use with the command-start and command-finish events.
     public float active_window_command_state_age;
+    // The number of visible windows in the active tab, available via
+    // KittyTextures.windows. Zero in shaders that do not use KittyTextures.windows.
+    public uint num_windows;
 
     // Seconds since kitty was started, wrapped to [0, period_seconds). Unlike
     // timestamp, this keeps sub-millisecond precision however long kitty runs,
@@ -135,18 +153,20 @@ public struct KittyCustomShaderData {
 // A texture kitty renders into, addressed in the same UV co-ordinate space as
 // KittyTextures.pos. kitty renders into textures that are at least as large as
 // the largest OS Window viewport, so the pixels for the current OS Window
-// occupy only the lower-left corner of the texture after the window is made
-// smaller. Sampling via the Sample() method below hides that detail, so
-// shaders never need to know the size of the underlying texture.
+// occupy only the top-left corner of the texture after the window is made
+// smaller. Also, texture co-ordinates have their origin at the top-left,
+// unlike UV co-ordinates. Sampling via the Sample() method below hides these
+// details, so shaders never need to know about the underlying texture.
 public struct KittyTexture {
-    // The underlying texture. Use this only if you need raw texture UV,
-    // remember to multiply your co-ordinates by scale below when you do.
+    // The underlying texture. Use this only if you need raw texture
+    // co-ordinates, which have their origin at the top-left, remember to
+    // multiply your co-ordinates by scale below when you do.
     public Sampler2D tex;
     // The fraction of tex occupied by the OS Window viewport. Always in (0, 1].
     public float2 scale;
-    // The largest usable co-ordinate for Sample() below. Half a texel less than
-    // one, so that sampling the top/right edge does not blend in texels from
-    // outside the viewport.
+    // The largest usable texture co-ordinate, before multiplying by scale,
+    // for Sample() below. Half a texel less than one, so that sampling the
+    // right/bottom edge does not blend in texels from outside the viewport.
     public float2 max_pos;
 
     // Sample this texture at pos, which is in the same UV co-ordinate space as
@@ -154,7 +174,199 @@ public struct KittyTexture {
     // Co-ordinates outside that range are clamped to the edge of the viewport.
     public float4
     Sample(float2 pos) {
-        return tex.Sample(clamp(pos, float2(0.f), max_pos) * scale);
+        return tex.Sample(clamp(float2(pos.x, 1.f - pos.y), float2(0.f), max_pos) * scale);
+    }
+}
+
+// The values of KittyWindow.progress_state
+public static const uint KITTY_PROGRESS_UNSET = 0;
+public static const uint KITTY_PROGRESS_SET = 1;
+public static const uint KITTY_PROGRESS_ERROR = 2;
+public static const uint KITTY_PROGRESS_INDETERMINATE = 3;
+public static const uint KITTY_PROGRESS_PAUSED = 4;
+
+// A visible window in the active tab
+public struct KittyWindow {
+    // Geometry of the window contents in UV co-ordinates (origin bottom-left).
+    // .xy = lower-left corner, .zw = width and height. Same as
+    // KittyCustomShaderData.active_window_geometry for the active window.
+    public float4 geometry;
+    // Extents beyond the contents, including a visible title bar, margin,
+    // border, padding and cell-size compensation.
+    // .xy = left/bottom, .zw = right/top, in viewport UV units. Same as
+    // KittyCustomShaderData.active_window_padding for the active window.
+    public float4 padding;
+    // The state of the progress bar set by the program running in the window
+    // with OSC 9;4, one of the KITTY_PROGRESS_* constants above.
+    public uint progress_state;
+    // The progress in [0, 1]. Meaningful only for KITTY_PROGRESS_SET and
+    // KITTY_PROGRESS_PAUSED, zero otherwise.
+    public float progress;
+    // The values of progress_state and progress before they last changed, so
+    // that shaders can animate from them to the current values, using progress_age.
+    public uint previous_progress_state;
+    public float previous_progress;
+    // Seconds since progress_state or progress last changed, negative if they never have.
+    public float progress_age;
+    public bool is_active;           // true for the active window
+    public bool is_alternate_screen; // true if the window is showing the alternate screen
+    public bool is_command_running;  // true while a command is running, requires shell integration
+    public bool is_last_bell_window; // true if the most recent bell was in this window
+    public bool is_floating;         // true for floating windows, which are drawn over the other windows
+    // The area covered by the window, in UV co-ordinates, as for geometry. For
+    // floating windows, this extends up to the outer edge of their border, their
+    // margin is transparent. For other windows it is the area including padding.
+    public float4 frame;
+
+    // Whether pos (UV co-ordinates) is inside the contents of this window, or,
+    // if include_padding is true, inside the area including the padding, which,
+    // for floating windows, does not include their transparent margin.
+    public bool
+    contains(float2 pos, bool include_padding = false) {
+        float2 lo = geometry.xy, hi = geometry.xy + geometry.zw;
+        if (include_padding) {
+            if (is_floating) {
+                lo = frame.xy;
+                hi = frame.xy + frame.zw;
+            } else {
+                lo -= padding.xy;
+                hi += padding.zw;
+            }
+        }
+        return all(pos >= lo) && all(pos < hi);
+    }
+}
+
+// The visible windows in the active tab, in the order they are drawn, bottom to
+// top: the windows that are not floating first and then the floating windows,
+// which can overlap the windows below them. Loop over them with:
+//   for (uint i = 0; i < t.windows.count; i++) { KittyWindow w = t.windows.get(i); ... }
+// or use window_at() to find the window at a position.
+public struct KittyWindows {
+    // The number of windows, the same as KittyCustomShaderData.num_windows
+    public uint count;
+    // The texture describing the windows. Use get() rather than reading it directly.
+    public Sampler2D<uint> data;
+    // Copies of KittyCustomShaderData.viewport_size_pixels, timestamp_seconds and timestamp_fraction
+    public uint2 viewport_size_pixels;
+    public uint timestamp_seconds;
+    public float timestamp_fraction;
+
+    uint
+    texel(uint idx, uint offset) {
+        uint x = (idx % KITTY_WINDOWS_PER_ROW) * KITTY_WINDOW_TEXELS + offset;
+        return kitty_fetch_texel(data, int2(int(x), int(idx / KITTY_WINDOWS_PER_ROW)));
+    }
+
+    // The geometry of window idx, as KittyWindow.geometry. Cheaper than get()
+    // when only the geometry is needed, for example, when searching for a window.
+    public float4
+    geometry(uint idx) {
+        // left, top, right, bottom in pixels, with the origin at the top left
+        float4 edges = float4(texel(idx, 0), texel(idx, 1), texel(idx, 2), texel(idx, 3));
+        float2 size = max(float2(viewport_size_pixels), float2(1.f));
+        return float4(edges.x / size.x, 1.f - edges.w / size.y, (edges.z - edges.x) / size.x, (edges.w - edges.y) / size.y);
+    }
+
+    // The area covered by window idx, as KittyWindow.frame
+    public float4
+    frame(uint idx) {
+        float4 edges = float4(texel(idx, 12), texel(idx, 13), texel(idx, 14), texel(idx, 15));
+        float2 size = max(float2(viewport_size_pixels), float2(1.f));
+        return float4(edges.x / size.x, 1.f - edges.w / size.y, (edges.z - edges.x) / size.x, (edges.w - edges.y) / size.y);
+    }
+
+    // The padding of window idx, as KittyWindow.padding
+    public float4
+    padding(uint idx) {
+        float2 size = max(float2(viewport_size_pixels), float2(1.f));
+        return float4(texel(idx, 4), texel(idx, 5), texel(idx, 6), texel(idx, 7)) / float4(size, size);
+    }
+
+    // The window at index idx, which must be less than count
+    public KittyWindow
+    get(uint idx) {
+        KittyWindow w;
+        w.geometry = geometry(idx);
+        w.padding = padding(idx);
+        w.frame = frame(idx);
+        uint flags = texel(idx, 8);
+        w.progress_state = flags & 7u;
+        w.previous_progress_state = (flags >> 7) & 7u;
+        w.is_active = (flags & (1u << 3)) != 0u;
+        w.is_alternate_screen = (flags & (1u << 4)) != 0u;
+        w.is_command_running = (flags & (1u << 5)) != 0u;
+        w.is_last_bell_window = (flags & (1u << 6)) != 0u;
+        w.is_floating = (flags & (1u << 10)) != 0u;
+        uint percents = texel(idx, 9);
+        w.progress = float(percents & 0xffu) / 100.f;
+        w.previous_progress = float((percents >> 8) & 0xffu) / 100.f;
+        uint changed_seconds = texel(idx, 10);
+        if (changed_seconds == 0xffffffffu) w.progress_age = -1.f;
+        // Subtract as integers first to stay exact however long kitty runs
+        else w.progress_age = max(0.f, float(int(timestamp_seconds - changed_seconds)) + (timestamp_fraction - float(texel(idx, 11)) * 1e-9f));
+        return w;
+    }
+
+    // Whether window idx is a floating window, as KittyWindow.is_floating
+    public bool
+    is_floating(uint idx) {
+        return (texel(idx, 8) & (1u << 10)) != 0u;
+    }
+
+    // Whether window idx is the active window, as KittyWindow.is_active
+    public bool
+    is_active(uint idx) {
+        return (texel(idx, 8) & (1u << 3)) != 0u;
+    }
+
+    // Whether pos (UV co-ordinates) is inside window idx, as KittyWindow.contains()
+    public bool
+    contains(uint idx, float2 pos, bool include_padding = false) {
+        float4 g = include_padding && is_floating(idx) ? frame(idx) : geometry(idx);
+        float2 lo = g.xy, hi = g.xy + g.zw;
+        if (include_padding && !is_floating(idx)) {
+            float4 p = padding(idx);
+            lo -= p.xy;
+            hi += p.zw;
+        }
+        return all(pos >= lo) && all(pos < hi);
+    }
+
+    // Whether pos (UV co-ordinates) is covered by a floating window drawn over the
+    // active window, up to the outer edge of its border, its margin is transparent. Effects belonging to the active
+    // window, such as cursor trails, should not be drawn at such positions, so that
+    // they look like they are below those floating windows, like the active window.
+    // The windows are treated as rectangles, ignoring rounded corners.
+    public bool
+    covers_active_window(float2 pos) {
+        // Floating windows are drawn after all other windows, so the windows
+        // above the active window are the floating windows after it
+        bool after_active = false;
+        for (uint i = 0; i < count; i++) {
+            if (after_active) {
+                if (is_floating(i) && contains(i, pos, true)) return true;
+            } else if (is_active(i)) after_active = true;
+        }
+        return false;
+    }
+
+    // The index of the window containing pos (UV co-ordinates), or -1 if there
+    // is none. With include_padding, the area around the window contents, as
+    // described by KittyWindow.padding, counts too, for floating windows, up to
+    // the outer edge of their border. Floating windows, including the area around
+    // their contents up to the outer edge of their border, hide the windows below
+    // them, so the topmost window at pos is returned, their margin is transparent. This checks every window,
+    // so it is best called once per pixel, using get() on the result.
+    public int
+    window_at(float2 pos, bool include_padding = false) {
+        for (uint j = count; j > 0; j--) {
+            uint i = j - 1;
+            if (contains(i, pos, include_padding)) return int(i);
+            // The area around the contents of a floating window, up to the outer edge of its border, hides the windows below it too
+            if (!include_padding && is_floating(i) && contains(i, pos, true)) return -1;
+        }
+        return -1;
     }
 }
 
@@ -169,6 +381,8 @@ public struct KittyTextures {
     public KittyTexture a;
     public KittyTexture b;
     public KittyTexture persist;
+    // The visible windows in the active tab
+    public KittyWindows windows;
 
     public float2 pos; // the position of this pixel in the viewport (UV coordinates, [0,1] range, origin at bottom-left)
 

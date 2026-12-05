@@ -183,6 +183,17 @@ def stringify() -> None:
 
 # }}}
 
+
+def make_simdstring() -> None:
+    from .simdstring import OUTPUT_PATH, generate_simdstring_amd64
+    from .utf8_decode_tables import GO_OUTPUT_PATH, generate
+
+    with replace_if_needed(OUTPUT_PATH) as buf:
+        print(generate_simdstring_amd64(), file=buf)
+    with replace_if_needed(GO_OUTPUT_PATH) as buf:
+        print('\n'.join(generate(go=True)), file=buf)
+
+
 # {{{ Bitfields
 
 
@@ -587,7 +598,7 @@ def kitten_clis() -> None:
             print('})')
             gopts, ac = go_options_for_kitten(kitten)
             for opt in gopts:
-                print(opt.as_option('ans'))
+                print(opt.as_option('ans', group=opt.group))
                 od.append(opt.struct_declaration())
                 ser.append('\n'.join(opt.as_string_for_commandline()))
             if ac is not None:
@@ -1001,12 +1012,7 @@ def generate_ssh_kitten_data() -> None:
             write_compressed_data(buf.getvalue(), d)
 
 
-def start_simdgen() -> 'subprocess.Popen[bytes]':
-    return subprocess.Popen(['go', 'run', 'generate.go'], cwd='tools/simdstring', stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-
 def main(args: list[str] = sys.argv) -> None:
-    simdgen_process = start_simdgen()
     with replace_if_needed('constants_generated.go') as f:
         f.write(generate_constants())
     with replace_if_needed('tools/utils/style/color-names_generated.go') as f:
@@ -1029,13 +1035,8 @@ def main(args: list[str] = sys.argv) -> None:
     kitten_clis()
     stringify()
     make_bitfields()
+    make_simdstring()
     print(json.dumps(changed, indent=2))
-    stdout, stderr = simdgen_process.communicate()
-    if simdgen_process.wait() != 0:
-        print('Failed to generate SIMD ASM', file=sys.stderr)
-        sys.stdout.buffer.write(stdout)
-        sys.stderr.buffer.write(stderr)
-        raise SystemExit(simdgen_process.returncode)
 
 
 if __name__ == '__main__':

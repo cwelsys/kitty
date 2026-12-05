@@ -1,9 +1,10 @@
-initialize_command: make debug
+initialize_command: make
 copy_resource: fonts
 copy_resource: bypy/b/linux/64/pkg/slang
 add_to_path: bypy/b/linux/64/pkg/slang/bin
 prepend_to_path: kitty/launcher
 pre_commit: ./autoformat
+pydep: sphinx-design
 
 # System Instructions & Project Context
 
@@ -15,6 +16,7 @@ This is a multi-language repository. Adhere strictly to the idiomatic styling, p
 - **Error Handling**: Implement explicit error handling. Avoid silent failures or empty catch blocks.
 - **Dependency Minimization**: Use existing project utilities and native standard libraries before suggesting new external packages.
 - **Local Context**: Search the codebase for existing patterns before writing boilerplate structure from scratch.
+- **Fast tests**: When writing tests keep them robust, focused and fast, overall runtime of the full test suite is very important.
 
 ## Project Execution Workflows
 You must always use the following custom scripts to build, verify, and test changes. Do not use generic toolchains such as `go test` or `pytest` or `./setup.py test`.
@@ -22,8 +24,11 @@ You must always use the following custom scripts to build, verify, and test chan
 ### 🛠️ Build Commands
 Execute the following command to compile all modules and check for syntax or type errors. Do not try to build go code using `go build` or similar generic commands.
 ```bash
-make debug
+make
 ```
+
+When creating a work tree always copy the ./fonts directory, otherwise building
+in the work tree will fail. If you need to create a debug build, use `make debug`.
 
 ### Lint commands
 
@@ -86,5 +91,8 @@ Before declaring a task complete, you must follow this exact verification lifecy
 4. If errors occur, analyze the stdout logs completely before writing a fix. Do not guess.
 5. If your changes involve rendering changes to kitty manually verify
    them by running kitty and using the remote control API as described above.
-6. If the change you have made is user facing, update the docs/changelog.rst
+6. If the change you have made is user facing, and you are on master, update the docs/changelog.rst
    file with a brief description of your changes
+7. If you changed docs or added new options/cli flags or similar run:
+    make FAIL_WARN=1 docs
+    to make sure docs are not broken

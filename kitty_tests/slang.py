@@ -6,34 +6,50 @@ import importlib.resources as ir
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from kitty.constants import slangc
+from kitty.constants import gpu_driver_path, is_macos, kitty_slangc_exe, shaders_dir
+from kitty.fast_data_types import gpu_shader_target, load_gpu_driver
+from kitty.shaders import slangc
 from kitty.shaders.slang import (
+    METAL_FIXUP_MARKER,
+    MSL_PUSH_CONSTANTS_NAME,
+    PUSH_CONSTANTS_MAX_SIZE,
     EntryPoint,
+    GLSLMetadata,
     LoadShaderPrograms,
+    ShaderTarget,
     SlangFile,
     SlangShaderQuery,
     Stage,
     apply_pipeline_specializations,
-    build_custom_shader_pipeline_glsl,
+    build_custom_shader_pipeline,
     build_import_graph,
     cell_variant,
     cell_variations,
     clear_caches,
     custom_shader,
     defines_pointer_map,
+    fixup_metal_code,
     get_custom_pipeline_src,
+    get_custom_shader_src,
+    metal_compiler_available,
+    msl_validation_command,
     parse_pipeline_definition,
     parse_slang_declarations,
     parse_slang_text,
     parse_var_directive,
     pipeline_definition,
     pointer_map_shaders,
+    program_metadata,
     slangc_version,
+    spirv_validation_command,
     text_contrast_is_identity,
     topological_layers,
     topological_sort,
@@ -45,7 +61,191 @@ from .base import BaseTest
 _SUPPORT_SHADER_NAMES = frozenset(('types', 'pipeline'))
 
 
+def skip_if_no_slangc(self: BaseTest) -> None:
+    if not os.access(exe := kitty_slangc_exe(), os.X_OK):
+        self.skipTest(f'The slang shader compiler {exe} does not exist')
+
+
+def driver_shader_target() -> ShaderTarget:
+    # The shader target of the GPU driver, loading the driver does not need a window
+    if not gpu_shader_target():
+        load_gpu_driver(gpu_driver_path())
+    return ShaderTarget.parse(gpu_shader_target())
+
+
 class TestSlang(BaseTest):
+    def test_program_params(self):
+        # The uniform parameters of every built-in program are in a single
+        # push constant block shared by all stages, see PUSH_CONSTANTS_MAX_SIZE
+        target = driver_shader_target()
+        tdir = os.path.join(shaders_dir, target.id)
+        names = [x for x in os.listdir(tdir) if x.endswith('.json')]
+        self.assertTrue(names, f'No compiled shaders in {tdir}')
+        for name in names:
+            with open(os.path.join(tdir, name)) as f:
+                m = json.load(f)
+            push = [b for b in m['param_blocks'] if b['slot'] < 0]
+            self.assertLessEqual(len(push), 1, name)
+            for b in push:
+                self.assertFalse(b['name'], name)
+                self.assertLessEqual(b['size'], PUSH_CONSTANTS_MAX_SIZE, name)
+            for b in m['param_blocks']:
+                self.assertNotIn('stage', b, name)
+        if target.family == 'glsl':
+            # OpenGL window framebuffers have their origin at the bottom left,
+            # vertex shaders flip y when kitty_flip_y is -1, see fixup_opengl_code()
+            for name in os.listdir(tdir):
+                if name.endswith('.vert.glsl'):
+                    with open(os.path.join(tdir, name)) as f:
+                        src = f.read()
+                    self.assertIn('uniform float kitty_flip_y;', src, name)
+                    self.assertIn('gl_Position.y *= kitty_flip_y;', src, name)
+        if 'trail.json' in names:
+            with open(os.path.join(tdir, 'trail.json')) as f:
+                m = json.load(f)
+            (push,) = (b for b in m['param_blocks'] if b['slot'] < 0)
+            self.assertEqual({'x_coords', 'y_coords', 'cursor_edge_x', 'cursor_edge_y', 'trail_color', 'trail_opacity'}, {f['name'] for f in push['fields']})
+
+        def field(name: str, offset: int) -> dict:
+            t = {'kind': 'vector', 'elementCount': 4, 'elementType': {'kind': 'scalar', 'scalarType': 'float32'}}
+            return {'name': name, 'type': t, 'binding': {'kind': 'uniform', 'offset': offset, 'size': 16}}
+
+        def push_block(size: int) -> dict:
+            fields = [field(f'f{i}', 16 * i) for i in range(size // 16)]
+            return {
+                'name': 'uniforms',
+                'binding': {'kind': 'pushConstantBuffer', 'index': 0},
+                'type': {
+                    'kind': 'constantBuffer',
+                    'elementVarLayout': {
+                        'type': {'kind': 'struct', 'name': 'Params', 'fields': fields},
+                        'binding': {'kind': 'uniform', 'offset': 0, 'size': size},
+                    },
+                },
+            }
+
+        refl = {'parameters': [push_block(32)], 'entryPoints': [{'name': 'vertex_main', 'stage': 'vertex', 'parameters': []}]}
+        m = program_metadata(target, [refl, refl], GLSLMetadata())
+        self.assertEqual(1, len(m['param_blocks']))
+        self.assertEqual(['f0', 'f1'], [f['name'] for f in m['param_blocks'][0]['fields']])
+        # Too large for push constants
+        with self.assertRaises(ValueError):
+            program_metadata(target, [{'parameters': [push_block(PUSH_CONSTANTS_MAX_SIZE + 16)], 'entryPoints': []}], GLSLMetadata())
+        # Uniform parameters of entry points are not allowed
+        refl = {'parameters': [], 'entryPoints': [{'name': 'vertex_main', 'stage': 'vertex', 'parameters': [field('x', 0)]}]}
+        with self.assertRaises(ValueError):
+            program_metadata(target, [refl], GLSLMetadata())
+
+    def test_msl_target(self):
+        # Metal has y=1 at the top in NDC, the vertex entry point negates it, see fixup_metal_code()
+        msl = """
+struct Params_0
+{
+    float4 rect_0;
+};
+
+struct vertex_main_Result_0
+{
+    float2 texcoord_0 [[user(TEXCOORD)]];
+    float4 position_0 [[position]];
+};
+
+[[vertex]] vertex_main_Result_0 vertex_main(uint vertex_id_0 [[vertex_id]], Params_0 constant* uniforms_0 [[buffer(0)]])
+{
+    vertex_main_Result_0 r_0;
+    if (vertex_id_0 == 0U) { r_0.position_0 = float4(0); return r_0; }
+    r_0.position_0 = float4(1);
+    return r_0;
+}
+
+[[fragment]] float4 fragment_main(float2 texcoord_0 [[stage_in]]) { return float4(texcoord_0, 0, 1); }
+"""
+        eps = {'vertex': 'vertex_main', 'fragment': 'fragment_main'}
+        fixed = fixup_metal_code(msl, eps, 'test')
+        self.assertIn(METAL_FIXUP_MARKER, fixed)
+        self.assertIn('r.position_0.y = -r.position_0.y;', fixed)
+        self.assertEqual(2, fixed.count('return kitty_flip_y(r_0);'))
+        self.assertIn('return float4(texcoord_0, 0, 1);', fixed)
+        self.ae(fixed, fixup_metal_code(fixed, eps, 'test'))
+        with self.assertRaises(ValueError):
+            fixup_metal_code(msl, {'vertex': 'missing', 'fragment': 'fragment_main'}, 'test')
+
+        # Slang assigns Metal argument table indices itself, they are passed
+        # as native names, while the slots remain those of SHADER_BINDING_SLOTS
+        target = ShaderTarget.parse('msl-31')
+        self.assertTrue(target.is_msl and target.is_single_module)
+        scalar = {'kind': 'scalar', 'scalarType': 'float32'}
+
+        def cbuffer(var: str, tname: str, index: int, fields: list[dict]) -> dict:
+            return {
+                'name': var,
+                'binding': {'kind': 'constantBuffer', 'index': index},
+                'type': {
+                    'kind': 'constantBuffer',
+                    'elementVarLayout': {
+                        'type': {'kind': 'struct', 'name': tname, 'fields': fields},
+                        'binding': {'kind': 'uniform', 'offset': 0, 'size': 4 * len(fields)},
+                    },
+                },
+            }
+
+        def field(name: str, offset: int, scalar_type: str = 'float32') -> dict:
+            return {'name': name, 'type': {'kind': 'scalar', 'scalarType': scalar_type}, 'binding': {'kind': 'uniform', 'offset': offset, 'size': 4}}
+
+        texture = {
+            'name': 'sprites',
+            'bindings': [{'kind': 'shaderResource', 'index': 1}, {'kind': 'samplerState', 'index': 2}],
+            'type': {'kind': 'resource', 'baseShape': 'texture2D', 'combined': True, 'resultType': scalar},
+        }
+        refl = {
+            'parameters': [
+                cbuffer('uniforms', 'Params', 0, [field('a', 0), field('b', 4)]),
+                cbuffer('crd', 'CellRenderData', 3, [field('x', 0)]),
+                cbuffer('glt', 'GammaLUT', 2, [field('gamma_lut', 0)]),
+                texture,
+            ],
+            'entryPoints': [{'name': 'vertex_main', 'stage': 'vertex', 'parameters': []}, {'name': 'fragment_main', 'stage': 'fragment', 'parameters': []}],
+        }
+        m = program_metadata(target, [refl], GLSLMetadata())
+        self.ae(m['target'], 'msl-31')
+        self.ae(m['entry_points'], {'vertex': 'vertex_main', 'fragment': 'fragment_main'})
+        self.ae(m['textures'], {'sprites': 0})
+        self.ae(m['blocks']['CellRenderData']['slot'], 6)
+        self.ae(
+            m['native_names'],
+            {MSL_PUSH_CONSTANTS_NAME: 'buffer(0)', 'CellRenderData': 'buffer(3)', 'GammaLUT': 'buffer(2)', 'sprites': 'texture(1) sampler(2)'},
+        )
+        self.ae([(b['name'], b['slot']) for b in m['param_blocks']], [('GammaLUT', 8), ('', -1)])
+        # Metal bools are a single byte, see check_msl_bools()
+        refl['parameters'][0] = cbuffer('uniforms', 'Params', 0, [field('a', 0, 'bool'), field('b', 4, 'bool')])
+        with self.assertRaises(ValueError):
+            program_metadata(target, [refl], GLSLMetadata())
+        refl['parameters'][0] = cbuffer('uniforms', 'Params', 0, [field('a', 0, 'bool'), field('b', 4)])
+        program_metadata(target, [refl], GLSLMetadata())
+
+        # The built-in shaders compiled for MSL, if they were built
+        tdir = os.path.join(shaders_dir, target.id)
+        if not os.path.isdir(tdir):
+            return
+        names = [x for x in os.listdir(tdir) if x.endswith('.json')]
+        self.assertTrue(names, f'No compiled shaders in {tdir}')
+        for name in names:
+            with open(os.path.join(tdir, name)) as f:
+                m = json.load(f)
+            with open(os.path.join(tdir, name.replace('.json', '.metal'))) as f:
+                code = f.read()
+            self.assertIn(METAL_FIXUP_MARKER, code, name)
+            nn = m['native_names']
+            if any(b['slot'] < 0 for b in m['param_blocks']):
+                self.assertRegex(nn[MSL_PUSH_CONSTANTS_NAME], r'^buffer\(\d+\)$', name)
+            for tex in m['textures']:
+                self.assertRegex(nn[tex], r'^texture\(\d+\) sampler\(\d+\)$', name)
+            for block in list(m['blocks']) + [b['name'] for b in m['param_blocks'] if b['slot'] >= 0]:
+                # Vertex buffers use the highest buffer indices, see VERTEX_BUFFER_INDEX in gpu/metal/internal.h
+                self.assertLess(int(nn[block][len('buffer(') : -1]), 15, name)
+            for ep in m['entry_points'].values():
+                self.assertIn(f' {ep}(', code, name)
+
     def test_animation_step_parsing(self):
         def step(val):
             return parse_pipeline_definition(['startgroup', f'animation_step {val}', 'shaders focus-highlight', 'endgroup'], 'test')['groups'][0][
@@ -167,6 +367,34 @@ class TestSlang(BaseTest):
             (True, False, False, False, True),  # and over a simultaneous start
         ]
         self.ae(simulate_custom_shader_animation(p, ticks), expected)
+
+    def test_custom_shader_progress_events_and_windows(self):
+        import re
+
+        from kitty.fast_data_types import CUSTOM_SHADER_WINDOW_TEXELS, CUSTOM_SHADER_WINDOWS_PER_ROW, simulate_custom_shader_animation
+
+        # The layout of the windows texture must be the same in C and the shaders
+        src = get_custom_shader_src('types').decode()
+
+        def slang_constant(name: str) -> int:
+            m = re.search(rf'static const uint {name} = (\d+);', src)
+            assert m is not None, f'{name} not found in types.slang'
+            return int(m.group(1))
+
+        self.ae(slang_constant('KITTY_WINDOW_TEXELS'), CUSTOM_SHADER_WINDOW_TEXELS)
+        self.ae(slang_constant('KITTY_WINDOWS_PER_ROW'), CUSTOM_SHADER_WINDOWS_PER_ROW)
+        # The texels used by KittyWindows.get() must fit in a window's texels
+        used = [int(x) for x in re.findall(r'texel\(idx, (\d+)\)', src)]
+        self.assertTrue(used)
+        self.assertLess(max(used), CUSTOM_SHADER_WINDOW_TEXELS)
+
+        p = parse_pipeline_definition(
+            ['startgroup', 'animation_start progress-start', 'animation_stop progress-stop', 'animation_step 0', 'shaders progress-bar', 'endgroup'], 'test'
+        )
+        self.ae(p['groups'][0]['animation_start'], ('progress-start',))
+        self.ae(p['groups'][0]['animation_end_events'], ('progress-stop',))
+        ticks: list[tuple[str, ...]] = [(), ('progress-start',), (), ('progress-stop',), ()]
+        self.ae(simulate_custom_shader_animation(p, ticks), [(False,), (True,), (True,), (False,), (False,)])
 
     def test_custom_shader_focus_changes_between_frames(self):
         # https://github.com/kovidgoyal/kitty/issues/10871 focus changes that
@@ -300,7 +528,8 @@ class TestSlang(BaseTest):
         self.ae(pipeline['groups'][0]['animation_step'], 0)
         with (
             patch('kitty.shaders.slang.parse_pipeline', return_value=pipeline),
-            patch('kitty.shaders.slang.build_custom_shader_pipeline_glsl', return_value=('vertex', 'fragment', {})),
+            patch('kitty.shaders.slang.build_custom_shader_pipeline', return_value=('vertex', 'fragment', {})),
+            patch('kitty.shaders.slang.current_shader_target', return_value=driver_shader_target()),
             patch('kitty.shaders.slang.compile_program') as compile_program,
         ):
             for shaders in (('test',), (), ('test',)):
@@ -698,15 +927,78 @@ float f() { static const float SCAN = 2; return SCAN; }
 """,
         )
 
+    def test_slangc_server(self):
+        skip_if_no_slangc(self)
+        exe = kitty_slangc_exe()
+        src = b"""
+#language slang 2026
+[shader("vertex")]
+float4 main(uint vertex_id : SV_VertexID) : SV_Position { return float4(vertex_id, 1, 0, 1); }
+"""
+        glsl = '-lang slang -entry main -stage vertex -target glsl -o out.glsl -- -'.split()
+        pool = slangc.Pool()
+        with pool.keep_alive(), tempfile.TemporaryDirectory() as tdir:
+            # The output is the same as from running the compiler once, relative paths use cwd
+            cp = pool.run(glsl, input=src, cwd=tdir)
+            self.ae(cp.returncode, 0, cp.stderr.decode())
+            with open(os.path.join(tdir, 'out.glsl'), 'rb') as f:
+                server_output = f.read()
+            subprocess.run([exe] + glsl, input=src, cwd=tdir, check=True)
+            with open(os.path.join(tdir, 'out.glsl'), 'rb') as f:
+                self.ae(server_output, f.read())
+            # The input of each request is used, even when reusing a server
+            self.ae(len(pool.idle), 1)
+            for name in ('first', 'second'):
+                cp = pool.run(['-lang', 'slang', '-E', '--', '-'], input=f'float {name}_fn() {{ return 1; }}'.encode())
+                self.ae(cp.returncode, 0, cp.stderr.decode())
+                self.assertIn(f'{name}_fn', cp.stdout.decode())
+            cp = pool.run(['-lang', 'slang', '-E', '--', '-'])
+            self.ae((cp.returncode, cp.stdout.strip()), (0, b''))
+            # Errors are reported as slangc does
+            cp = pool.run(glsl, input=b'garbage(', cwd=tdir)
+            self.ae(cp.returncode, 255)
+            self.assertIn('error', cp.stderr.decode())
+            self.ae(cp.args, [exe] + glsl)
+            # Requests run concurrently on several servers
+            results = dict(pool.run_many([slangc.Request(['-lang', 'slang', '-E', '--', '-'], input=f'float f{i}();'.encode()) for i in range(3)], 2))
+            self.ae(sorted(results), [0, 1, 2])
+            for i, cp in results.items():
+                self.assertIn(f'f{i}', cp.stdout.decode())
+            self.ae(len(pool.idle), 2)
+            # Stopping early, with other servers completing at the same time, does not hang
+            gen = pool.run_many([slangc.Request(['-lang', 'slang', '-E', '--', '-'])] * 4, 3)
+            next(gen)
+            gen.close()
+            self.ae(len(pool.idle), 3)
+            # Crashes are reported and the crashed server is not reused
+            s = pool.checkout()
+            cp = s.crash()
+            self.assertTrue(s.dead)
+            self.ae(cp.returncode, -signal.SIGKILL)
+            self.assertIn('SIGKILL', cp.stderr.decode())
+            pool.checkin(s)
+            self.ae(len(pool.idle), 2)
+            self.ae(pool.run(['-lang', 'slang', '-E', '--', '-'], input=src).returncode, 0)
+        # Servers are closed outside keep_alive()
+        self.assertFalse(pool.idle)
+        # Missing or broken compilers are reported
+        self.assertRaises(slangc.SlangcNotAvailable, slangc.Pool('/does/not/exist').run, glsl)
+        if false := shutil.which('false'):
+            self.assertRaises(slangc.SlangcNotAvailable, slangc.Pool(false).run, glsl)
+
     def test_shader_query(self):
-        if not shutil.which(slangc()[0]):
-            self.skipTest(f'slangc ({slangc()[0]}) not found in PATH')
+        skip_if_no_slangc(self)
 
         def q(src: str) -> SlangShaderQuery:
             return SlangShaderQuery(src.encode(), 'test')
 
         def has_pm(src: str) -> bool:
             return defines_pointer_map(q(src))
+
+        with slangc.keep_alive():  # use a single compiler server
+            self.check_shader_query(has_pm)
+
+    def check_shader_query(self, has_pm: Callable[[str], bool]) -> None:
 
         self.assertTrue(has_pm(custom_shader('crt')[2].decode()))
         self.assertFalse(has_pm(custom_shader('sample')[2].decode()))
@@ -776,9 +1068,8 @@ float f() { static const float SCAN = 2; return SCAN; }
         self.assertEqual(p['groups'][0]['shaders'], ('sample',))
         self.assertEqual(p['groups'][1]['shaders'], ('sample',))
 
-    def test_build_custom_shader_pipeline_glsl(self):
-        if not shutil.which(slangc()[0]):
-            self.skipTest(f'slangc ({slangc()[0]}) not found in PATH')
+    def test_build_custom_shader_pipeline(self):
+        skip_if_no_slangc(self)
 
         with tempfile.TemporaryDirectory() as cache_dir:
             # Clear the lru_cache so the temp cache_dir is actually used
@@ -792,9 +1083,9 @@ float f() { static const float SCAN = 2; return SCAN; }
                 'test',
             )
             try:
-                vert_src, frag_src, metadata = build_custom_shader_pipeline_glsl(p, cache_dir=cache_dir)
+                vert_src, frag_src, metadata = build_custom_shader_pipeline(p, driver_shader_target(), cache_dir=cache_dir)
                 invocation_tracker = set()
-                build_custom_shader_pipeline_glsl(p, cache_dir=cache_dir, invocation_tracker=invocation_tracker)
+                build_custom_shader_pipeline(p, driver_shader_target(), cache_dir=cache_dir, invocation_tracker=invocation_tracker)
             finally:
                 clear_caches()
 
@@ -825,7 +1116,7 @@ float f() { static const float SCAN = 2; return SCAN; }
                 'test',
             )
             try:
-                _, pm_frag_src, pm_metadata = build_custom_shader_pipeline_glsl(p, cache_dir=cache_dir)
+                _, pm_frag_src, pm_metadata = build_custom_shader_pipeline(p, driver_shader_target(), cache_dir=cache_dir)
             finally:
                 clear_caches()
         self.assertTrue(pm_metadata['has_pointer_map'])
@@ -863,6 +1154,11 @@ float f() { static const float SCAN = 2; return SCAN; }
         return h.hexdigest()
 
     def test_all_custom_shaders_compile(self) -> None:
+        if sys.platform == 'linux' and 'arm64' in os.environ.get('BYPY_ARCH', ''):
+            # The Linux ARM build runs under emulation where slangc is
+            # extremely slow and the generated code is architecture
+            # independent, so it is already tested by the other builds
+            self.skipTest('Running under emulation')
         if __file__ and os.path.isdir((local := os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.cache'))):
             cache_base = local
         else:
@@ -871,8 +1167,7 @@ float f() { static const float SCAN = 2; return SCAN; }
         os.makedirs(cache_base, exist_ok=True)
 
         _CACHE_FILE = os.path.join(cache_base, 'custom-shaders-test.json')
-        if not shutil.which(slangc()[0]):
-            self.skipTest(f'slangc ({slangc()[0]}) not found in PATH')
+        skip_if_no_slangc(self)
 
         current_hash = self._content_hash()
 
@@ -890,33 +1185,99 @@ float f() { static const float SCAN = 2; return SCAN; }
             if entry.name.endswith('.slang') and entry.name[: -len('.slang')] not in _SUPPORT_SHADER_NAMES
         )
 
-        with tempfile.TemporaryDirectory() as cache_dir:
-            failures: list[str] = []
-            clear_caches()
-            for name in shader_names:
-                pipeline = parse_pipeline_definition(
-                    ['startgroup', f'shaders {name}', 'endgroup'],
-                    name,
-                )
-                try:
-                    vert_src, frag_src, _ = build_custom_shader_pipeline_glsl(pipeline, cache_dir=cache_dir)
-                except Exception as e:
-                    failures.append(f'{name}: {e}')
-                    continue
-                if not vert_src:
-                    failures.append(f'{name}: empty vertex GLSL')
-                if not frag_src:
-                    failures.append(f'{name}: empty fragment GLSL')
-            clear_caches()
-            # Builtin pipelines can override constants with var and chain
-            # shaders, so compile them as well
-            pipeline_names = sorted(entry.name[: -len('.pipeline')] for entry in pkg.iterdir() if entry.name.endswith('.pipeline'))
-            for name in pipeline_names:
-                try:
+        # Compile for the targets of the GPU drivers that matter on this
+        # platform: Metal on macOS and OpenGL and Vulkan elsewhere. The
+        # built-in shaders are compiled for the targets of all built drivers,
+        # so use those to get the correct versions.
+        families = ('msl',) if is_macos else ('glsl', 'spirv')
+        targets = sorted(
+            (
+                ShaderTarget.parse(x)
+                for x in os.listdir(shaders_dir)
+                if x.partition('-')[0] in families and os.path.isfile(os.path.join(shaders_dir, x, 'cell.json'))
+            ),
+            key=lambda t: t.id,
+        )
+        if not targets:
+            self.fail(f'The built-in shaders have not been compiled for any of the shader targets: {families} in {shaders_dir}')
+        failures: list[str] = []
+
+        def check(name: str, target: ShaderTarget, vert_src: str | bytes, frag_src: str | bytes, tdir: str) -> None:
+            if not vert_src:
+                failures.append(f'{name}: empty vertex shader for {target.id}')
+            if not frag_src:
+                failures.append(f'{name}: empty fragment shader for {target.id}')
+            if target.is_spirv and isinstance(vert_src, bytes) and shutil.which('spirv-val'):
+                path = os.path.join(tdir, 'check.spv')
+                with open(path, 'wb') as f:
+                    f.write(vert_src)
+                cp = subprocess.run(spirv_validation_command(target, path), capture_output=True)
+                if cp.returncode != 0:
+                    failures.append(f'{name}: invalid SPIR-V: {cp.stderr.decode()}{cp.stdout.decode()}')
+            if target.is_msl and isinstance(vert_src, str):
+                if METAL_FIXUP_MARKER not in vert_src:
+                    failures.append(f'{name}: the MSL code was not fixed up')
+                if metal_compiler_available():
+                    path = os.path.join(tdir, 'check.metal')
+                    with open(path, 'w') as f:
+                        f.write(vert_src)
+                    cp = subprocess.run(msl_validation_command(target, path), capture_output=True)
+                    if cp.returncode != 0:
+                        failures.append(f'{name}: invalid MSL: {cp.stderr.decode()}{cp.stdout.decode()}')
+
+        # Builtin pipelines can override constants with var and chain
+        # shaders, so compile them as well
+        pipeline_names = sorted(entry.name[: -len('.pipeline')] for entry in pkg.iterdir() if entry.name.endswith('.pipeline'))
+        jobs = [(name, False) for name in shader_names] + [(name, True) for name in pipeline_names]
+
+        def compile_job(name: str, is_pipeline: bool, cache_dir: str) -> None:
+            label = f'{name}.pipeline' if is_pipeline else name
+            try:
+                if is_pipeline:
                     pipeline = parse_pipeline_definition(get_custom_pipeline_src(name).decode().splitlines(), name)
-                    build_custom_shader_pipeline_glsl(pipeline, cache_dir=cache_dir)
+                else:
+                    pipeline = parse_pipeline_definition(['startgroup', f'shaders {name}', 'endgroup'], name)
+            except Exception as e:
+                failures.append(f'{label}: {e}')
+                return
+            # The slang modules are target independent, so sharing the cache
+            # dir between targets means they are only built once
+            for target in targets:
+                try:
+                    vert_src, frag_src, _ = build_custom_shader_pipeline(pipeline, target, cache_dir=cache_dir)
                 except Exception as e:
-                    failures.append(f'{name}.pipeline: {e}')
+                    failures.append(f'{label} for {target.id}: {e}')
+                    continue
+                check(label, target, vert_src, frag_src, cache_dir)
+
+        # Each job uses its own cache dir, as building is serialized per cache
+        # dir. Compilation happens in kitty-slangc servers so threads are fine.
+        # The first job is run alone and its cache dir used to seed the others,
+        # so that the shared types module is built only once. This matters
+        # when running under emulation, where slangc is very slow.
+        clear_caches()
+        try:
+            # Reuse compiler servers across jobs
+            with slangc.keep_alive(), tempfile.TemporaryDirectory() as tdir:
+                seed = os.path.join(tdir, 'seed')
+                compile_job(*jobs[0], seed)
+
+                def run_job(i: int) -> None:
+                    cache_dir = os.path.join(tdir, str(i))
+                    shutil.copytree(seed, cache_dir)
+                    compile_job(*jobs[i], cache_dir)
+
+                # On CI, the machines are small and other tests run in
+                # parallel, so limit concurrency to avoid exhausting memory,
+                # which on macOS causes the kernel to SIGKILL processes
+                # spawned by other tests.
+                max_workers = os.cpu_count() or 1
+                if self.is_ci:
+                    max_workers = max(1, max_workers // 2)
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    for future in [executor.submit(run_job, i) for i in range(1, len(jobs))]:
+                        future.result()
+        finally:
             clear_caches()
 
         if failures:

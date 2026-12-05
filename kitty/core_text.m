@@ -9,6 +9,8 @@
 #include "cleanup.h"
 #include "fonts.h"
 #include "unicode-data.h"
+#include "font-select.h"
+#include "cocoa_window.h"
 #include <structmember.h>
 #include <stdint.h>
 #include <math.h>
@@ -31,6 +33,16 @@ cleanup_cfrelease(void *__p) {
 }
 #define RAII_CoreFoundation(type, name, initializer) __attribute__((cleanup(cleanup_cfrelease))) type name = initializer
 
+// Direct mapped cache of glyph ids, indexed by the low bits of the codepoint, as
+// glyph_id_for_codepoint() is called for every rendered cell and
+// CTFontGetGlyphsForCharacters() is slow. Size must be a power of two.
+#define GLYPH_CACHE_SIZE 256u
+#define GLYPH_CACHE_EMPTY UINT32_MAX
+typedef struct {
+    char_type ch;
+    CGGlyph glyph;
+} GlyphCacheEntry;
+
 typedef struct {
     PyObject_HEAD
 
@@ -40,6 +52,7 @@ typedef struct {
     hb_font_t *hb_font;
     PyObject *family_name, *full_name, *postscript_name, *path, *name_lookup_table;
     FontFeatures font_features;
+    GlyphCacheEntry glyph_cache[GLYPH_CACHE_SIZE];
 } CTFace;
 PyTypeObject CTFace_Type;
 static CTFontRef system_ui_font = nil;
@@ -81,6 +94,7 @@ init_face(CTFace *self, CTFontRef font) {
     if (self->ct_font) CFRelease(self->ct_font);
     self->ct_font = font;
     CFRetain(font);
+    for (size_t i = 0; i < arraysz(self->glyph_cache); i++) self->glyph_cache[i].ch = GLYPH_CACHE_EMPTY;
     self->units_per_em = CTFontGetUnitsPerEm(self->ct_font);
     self->ascent = CTFontGetAscent(self->ct_font);
     self->descent = CTFontGetDescent(self->ct_font);
@@ -143,19 +157,31 @@ dealloc(CTFace *self) {
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
-static const char *
-tag_to_string(uint32_t tag, uint8_t bytes[5]) {
-    bytes[0] = (tag >> 24) & 0xff;
-    bytes[1] = (tag >> 16) & 0xff;
-    bytes[2] = (tag >> 8) & 0xff;
-    bytes[3] = (tag) & 0xff;
-    bytes[4] = 0;
-    return (const char *)bytes;
+// OpenType tags are supposed to be printable ASCII but fonts in the wild can
+// contain arbitrary bytes, which are not valid UTF-8. Use Latin-1 so that any
+// tag converts to a four character string and back losslessly.
+static PyObject *
+tag_to_python(uint32_t tag) {
+    const char b[4] = {(char)(tag >> 24), (char)(tag >> 16), (char)(tag >> 8), (char)tag};
+    return PyUnicode_DecodeLatin1(b, sizeof(b), NULL);
 }
 
-static uint32_t
-string_to_tag(const uint8_t *bytes) {
-    return (((uint32_t)bytes[0]) << 24) | (((uint32_t)bytes[1]) << 16) | (((uint32_t)bytes[2]) << 8) | bytes[3];
+static bool
+tag_from_python(PyObject *s, uint32_t *tag) {
+    if (!PyUnicode_Check(s) || PyUnicode_GET_LENGTH(s) != 4) {
+        PyErr_Format(PyExc_ValueError, "%R is not a valid OpenType tag", s);
+        return false;
+    }
+    *tag = 0;
+    for (Py_ssize_t i = 0; i < 4; i++) {
+        const Py_UCS4 ch = PyUnicode_READ_CHAR(s, i);
+        if (ch > 0xff) {
+            PyErr_Format(PyExc_ValueError, "%R is not a valid OpenType tag", s);
+            return false;
+        }
+        *tag = (*tag << 8) | ch;
+    }
+    return true;
 }
 
 FontFeatures *
@@ -169,12 +195,12 @@ add_variation_pair(const void *key_, const void *value_, void *ctx) {
     CFNumberRef key = key_, value = value_;
     uint32_t tag;
     double val;
+    if (PyErr_Occurred()) return;
     if (!CFNumberGetValue(key, kCFNumberSInt32Type, &tag)) return;
     if (!CFNumberGetValue(value, kCFNumberDoubleType, &val)) return;
-    uint8_t tag_string[5];
-    tag_to_string(tag, tag_string);
+    RAII_PyObject(pykey, tag_to_python(tag));
     RAII_PyObject(pyval, PyFloat_FromDouble(val));
-    if (pyval) PyDict_SetItemString(ans, (const char *)tag_string, pyval);
+    if (pykey && pyval) PyDict_SetItem(ans, pykey, pyval);
 }
 
 static PyObject *
@@ -301,8 +327,10 @@ font_descriptor_from_python(PyObject *src, bool use_path) {
         PyObject *key, *value;
         Py_ssize_t pos = 0;
         while (PyDict_Next(t, &pos, &key, &value)) {
-            double val = PyFloat_AS_DOUBLE(value);
-            uint32_t tag = string_to_tag((const uint8_t *)PyUnicode_AsUTF8(key));
+            const double val = PyFloat_AsDouble(value);
+            if (val == -1 && PyErr_Occurred()) return NULL;
+            uint32_t tag;
+            if (!tag_from_python(key, &tag)) return NULL;
             RAII_CoreFoundation(CFNumberRef, cf_tag, CFNumberCreate(NULL, kCFNumberSInt32Type, &tag));
             RAII_CoreFoundation(CFNumberRef, cf_val, CFNumberCreate(NULL, kCFNumberDoubleType, &val));
             CFDictionaryAddValue(axis_map, cf_tag, cf_val);
@@ -393,7 +421,8 @@ nerd_font(CGFloat sz) {
             bool is_nerd_font = cf_string_equals(name, CFSTR("SymbolsNFM"));
             CFRelease(name);
             if (is_nerd_font) {
-                _nerd_font_descriptor = CTFontDescriptorCreateCopyWithAttributes(descriptor, CTFontDescriptorCopyAttributes(descriptor));
+                RAII_CoreFoundation(CFDictionaryRef, attributes, CTFontDescriptorCopyAttributes(descriptor));
+                _nerd_font_descriptor = CTFontDescriptorCreateCopyWithAttributes(descriptor, attributes);
                 break;
             }
         }
@@ -509,6 +538,7 @@ lc_as_fallback(const ListOfChars *lc) {
 
 PyObject *
 create_fallback_face(PyObject *base_face, const ListOfChars *lc, bool bold, bool italic, bool emoji_presentation, FONTS_DATA_HANDLE fg) {
+    COCOA_GUARD_BEGIN;
     CTFace *self = (CTFace *)base_face;
     RAII_CoreFoundation(CTFontRef, new_font, NULL);
     RAII_CoreFoundation(CFStringRef, str, lc_as_fallback(lc));
@@ -544,12 +574,18 @@ create_fallback_face(PyObject *base_face, const ListOfChars *lc, bool bold, bool
         }
     }
     return ans;
+    COCOA_PY_GUARD_END(NULL);
 }
 
 unsigned int
 glyph_id_for_codepoint(const PyObject *s, char_type ch) {
-    const CTFace *self = (CTFace *)s;
-    return glyph_id_for_codepoint_ctfont(self->ct_font, ch);
+    CTFace *self = (CTFace *)s;
+    GlyphCacheEntry *e = self->glyph_cache + (ch & (GLYPH_CACHE_SIZE - 1));
+    if (e->ch != ch) {
+        e->glyph = glyph_id_for_codepoint_ctfont(self->ct_font, ch);
+        e->ch = ch;
+    }
+    return e->glyph;
 }
 
 bool
@@ -826,6 +862,7 @@ static struct RenderBuffers buffers = {0};
 
 static void
 finalize(void) {
+    fs_finalize_selection();
     free(ft_buffer.buf);
     ft_buffer.buf = NULL;
     ft_buffer.capacity = 0;
@@ -845,7 +882,7 @@ finalize(void) {
 
 
 static void
-render_color_glyph(CTFontRef font, uint8_t *buf, int glyph_id, unsigned int width, unsigned int height, unsigned int baseline) {
+render_color_glyph(CTFontRef font, uint8_t *buf, int glyph_id, unsigned int width, unsigned int height, CGFloat x, CGFloat y) {
     CGColorSpaceRef color_space = CGColorSpaceCreateDeviceRGB();
     if (color_space == NULL) fatal("Out of memory");
     CGContextRef ctx = CGBitmapContextCreate(buf, width, height, 8, 4 * width, color_space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrderDefault);
@@ -857,13 +894,14 @@ render_color_glyph(CTFontRef font, uint8_t *buf, int glyph_id, unsigned int widt
     CGContextSetTextDrawingMode(ctx, kCGTextFill);
     CGGlyph glyph = glyph_id;
     CGContextSetTextMatrix(ctx, transform);
-    CGContextSetTextPosition(ctx, -buffers.boxes[0].origin.x, MAX(2, height - baseline));
+    // x and y are the position of the glyph origin, in the coordinates of the canvas, whose origin is its bottom left corner
+    CGContextSetTextPosition(ctx, x, y);
     CGPoint p = CGPointMake(0, 0);
     CTFontDrawGlyphs(font, &glyph, &p, 1, ctx);
     CGContextRelease(ctx);
     CGColorSpaceRelease(color_space);
-    for (size_t r = 0; r < width; r++) {
-        for (size_t c = 0; c < height; c++, buf += 4) {
+    for (size_t r = 0; r < height; r++) {
+        for (size_t c = 0; c < width; c++, buf += 4) {
             uint32_t px = (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
             *((pixel *)buf) = px;
         }
@@ -957,36 +995,79 @@ destroy_hb_buffer(hb_buffer_t **x) {
 
 static PyObject *
 render_codepoint(CTFace *self, PyObject *args) {
+    COCOA_GUARD_BEGIN;
     unsigned long cp, fg = 0xffffff;
     if (!PyArg_ParseTuple(args, "k|k", &cp, &fg)) return NULL;
-    const int num_chars = 1;
-    ensure_render_space(0, 0, num_chars);
-    buffers.glyphs[0] = glyph_id_for_codepoint_ctfont(self->ct_font, cp);
-    CGSize local_advances[num_chars];
-    CTFontGetAdvancesForGlyphs(self->ct_font, kCTFontOrientationDefault, buffers.glyphs, local_advances, num_chars);
-    CGRect bounding_box = CTFontGetBoundingRectsForGlyphs(self->ct_font, kCTFontOrientationDefault, buffers.glyphs, buffers.boxes, num_chars);
-    StringCanvas ans = {.width = (size_t)(bounding_box.size.width + 1), .height = (size_t)(1 + bounding_box.size.height)};
-    size_t baseline = ans.height;
-    ensure_render_space(ans.width, ans.height, num_chars);
-    PyObject *pbuf = PyBytes_FromStringAndSize(NULL, ans.width * ans.height * sizeof(pixel));
-    if (!pbuf) return NULL;
-    memset(PyBytes_AS_STRING(pbuf), 0, PyBytes_GET_SIZE(pbuf));
-    const unsigned long canvas_width = ans.width, canvas_height = ans.height;
-    if (CTFontSupportsColorGlyphs(self->ct_font)) {
-        render_color_glyph(self->ct_font, (uint8_t *)PyBytes_AS_STRING(pbuf), buffers.glyphs[0], ans.width, ans.height, baseline);
+    CTFontRef font = self->ct_font;
+    CGGlyph glyph = (CGGlyph)glyph_id_for_codepoint_ctfont(font, (char_type)cp);
+    const CGRect box = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationDefault, &glyph, NULL, 1);
+    // The bitmap of a glyph is the size of its ink. Antialiasing and
+    // macos_thicken_font spread the ink beyond the bounding rect of the
+    // glyph, so render it with a margin and then trim the bitmap to the ink.
+    // The stroke of macos_thicken_font uses miter joins, which extend up to
+    // miterLimit (10 by default) * lineWidth / 2 beyond the outline at sharp corners.
+    const CGFloat margin = 2 + ceil(5 * OPT(macos_thicken_font));
+    const CGFloat left = floor(box.origin.x) - margin, bottom = floor(box.origin.y) - margin;
+    const size_t width = (size_t)(ceil(box.origin.x + box.size.width) + margin - left);
+    const size_t height = (size_t)(ceil(box.origin.y + box.size.height) + margin - bottom);
+    const bool colored = CTFontSupportsColorGlyphs(font);
+    pixel *color_buf = NULL;
+    if (colored) {
+        color_buf = calloc(width * height, sizeof(pixel));
+        if (!color_buf) return PyErr_NoMemory();
+        render_color_glyph(font, (uint8_t *)color_buf, glyph, (unsigned)width, (unsigned)height, -left, -bottom);
     } else {
-        render_glyphs(self->ct_font, NULL, ans.width, ans.height, baseline, num_chars);
-        uint8_t r = (fg >> 16) & 0xff, g = (fg >> 8) & 0xff, b = fg & 0xff;
-        const uint8_t *last_pixel = (uint8_t *)PyBytes_AS_STRING(pbuf) + PyBytes_GET_SIZE(pbuf) - sizeof(pixel);
-        const uint8_t *s_limit = buffers.render_buf + canvas_width * canvas_height;
-        for (uint8_t *p = (uint8_t *)PyBytes_AS_STRING(pbuf), *s = buffers.render_buf; p <= last_pixel && s < s_limit; p += sizeof(pixel), s++) {
-            p[0] = r;
-            p[1] = g;
-            p[2] = b;
-            p[3] = s[0];
+        ensure_render_space(width, height, 1);
+        buffers.glyphs[0] = glyph;
+        buffers.positions[0] = CGPointMake(-left, -bottom);
+        // a baseline at the bottom of the canvas puts the glyph origin at buffers.positions[0]
+        render_glyphs(font, NULL, (unsigned)width, (unsigned)height, (unsigned)height, 1);
+    }
+#define alpha_at(r, c) (colored ? (uint8_t)(color_buf[(r) * width + (c)] & 0xff) : buffers.render_buf[(r) * width + (c)])
+    size_t top_row = height, bottom_row = 0, left_col = width, right_col = 0;
+    for (size_t r = 0; r < height; r++) {
+        for (size_t c = 0; c < width; c++) {
+            if (alpha_at(r, c)) {
+                top_row = MIN(top_row, r);
+                bottom_row = MAX(bottom_row, r);
+                left_col = MIN(left_col, c);
+                right_col = MAX(right_col, c);
+            }
         }
     }
-    return Py_BuildValue("Nkk", pbuf, canvas_width, canvas_height);
+    unsigned long canvas_width = 0, canvas_height = 0;
+    if (top_row <= bottom_row && left_col <= right_col) {
+        canvas_width = right_col + 1 - left_col;
+        canvas_height = bottom_row + 1 - top_row;
+    }
+    PyObject *ans = PyBytes_FromStringAndSize(NULL, canvas_width * canvas_height * sizeof(pixel));
+    if (!ans) {
+        free(color_buf);
+        return NULL;
+    }
+    // the bitmap is RGBA
+    uint8_t *p = (uint8_t *)PyBytes_AS_STRING(ans);
+    const uint8_t fr = (fg >> 16) & 0xff, fgg = (fg >> 8) & 0xff, fb = fg & 0xff;
+    for (size_t r = top_row; r < top_row + canvas_height; r++) {
+        for (size_t c = left_col; c < left_col + canvas_width; c++, p += 4) {
+            if (colored) {
+                const pixel px = color_buf[r * width + c];
+                p[0] = (px >> 24) & 0xff;
+                p[1] = (px >> 16) & 0xff;
+                p[2] = (px >> 8) & 0xff;
+                p[3] = px & 0xff;
+            } else {
+                p[0] = fr;
+                p[1] = fgg;
+                p[2] = fb;
+                p[3] = alpha_at(r, c);
+            }
+        }
+    }
+#undef alpha_at
+    free(color_buf);
+    return Py_BuildValue("Nkk", ans, canvas_width, canvas_height);
+    COCOA_PY_GUARD_END(NULL);
 }
 
 static PyObject *
@@ -1080,12 +1161,13 @@ ensure_ui_font(size_t in_height) {
 
 bool
 cocoa_render_line_of_text(const char *text, const color_type fg, const color_type bg, uint8_t *rgba_output, const size_t width, const size_t height) {
+    COCOA_GUARD_BEGIN;
+    if (!ensure_ui_font(height)) return false;
     CGColorSpaceRef color_space = CGColorSpaceCreateDeviceRGB();
     if (color_space == NULL) return false;
     CGContextRef ctx = CGBitmapContextCreate(rgba_output, width, height, 8, 4 * width, color_space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrderDefault);
     CGColorSpaceRelease(color_space);
     if (ctx == NULL) return false;
-    if (!ensure_ui_font(height)) return false;
 
     CGContextSetShouldAntialias(ctx, true);
     CGContextSetShouldSmoothFonts(ctx, true); // sub-pixel antialias
@@ -1143,10 +1225,12 @@ cocoa_render_line_of_text(const char *text, const color_type fg, const color_typ
     CFRelease(line);
     CGContextRelease(ctx);
     return true;
+    COCOA_GUARD_END(false);
 }
 
 size_t
 cocoa_text_width_for_single_line(const char *text, const size_t height) {
+    COCOA_GUARD_BEGIN;
     if (!text || !text[0]) return 0;
     if (!ensure_ui_font(height)) return 0;
     NSAttributedString *str = [[NSAttributedString alloc] initWithString:@(text) attributes:@{(NSString *)kCTFontAttributeName : (__bridge id)system_ui_font}];
@@ -1158,6 +1242,7 @@ cocoa_text_width_for_single_line(const char *text, const size_t height) {
     double width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
     CFRelease(line);
     return (size_t)ceil(width);
+    COCOA_GUARD_END(0);
 }
 
 uint8_t *
@@ -1309,7 +1394,14 @@ do_render(
         for (unsigned i = 0; i < num_glyphs; i++) buffers.positions[i].x += dx;
     }
     if (*was_colored) {
-        render_color_glyph(fonts && fonts[0] ? fonts[0] : ct_font, (uint8_t *)canvas, info[0].codepoint, cell_width * num_cells, cell_height, baseline);
+        render_color_glyph(
+            fonts && fonts[0] ? fonts[0] : ct_font,
+            (uint8_t *)canvas,
+            info[0].codepoint,
+            cell_width * num_cells,
+            cell_height,
+            -buffers.boxes[0].origin.x,
+            (CGFloat)MAX(2u, cell_height - baseline));
     } else {
         render_glyphs(ct_font, fonts, canvas_width, cell_height, baseline, num_glyphs);
         Region src = {.bottom = cell_height, .right = canvas_width}, dest = {.bottom = cell_height, .right = canvas_width};
@@ -1500,34 +1592,326 @@ add_font_file(PyObject UNUSED *_self, PyObject *args) {
     const unsigned char *path = NULL;
     Py_ssize_t sz;
     if (!PyArg_ParseTuple(args, "s#", &path, &sz)) return NULL;
+    fs_wait_for_selection_thread();
     RAII_CoreFoundation(CFURLRef, url, CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, path, sz, false));
     if (CTFontManagerRegisterFontsForURL(url, kCTFontManagerScopeProcess, NULL)) Py_RETURN_TRUE;
     Py_RETURN_FALSE;
 }
 
-static PyObject *
-set_builtin_nerd_font(PyObject UNUSED *self, PyObject *pypath) {
-    if (!PyUnicode_Check(pypath)) {
-        PyErr_SetString(PyExc_TypeError, "path must be a string");
-        return NULL;
+// Font selection backend, see font-select.h {{{
+// This code runs in the font selection thread, so it must not use Python.
+// CoreText font descriptors and fonts are thread safe.
+
+static char *
+ct_strdup(const char *s) {
+    char *ans = strdup(s ? s : "");
+    if (!ans) fatal("Out of memory");
+    return ans;
+}
+
+static char *
+cfstring_to_cstr(CFTypeRef src) {
+    if (!src || CFGetTypeID(src) != CFStringGetTypeID()) return ct_strdup("");
+    CFStringRef s = (CFStringRef)src;
+    const char *fast = CFStringGetCStringPtr(s, kCFStringEncodingUTF8);
+    if (fast) return ct_strdup(fast);
+    const CFIndex sz = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
+    char *buf = malloc(sz);
+    if (!buf) fatal("Out of memory");
+    if (!CFStringGetCString(s, buf, sz, kCFStringEncodingUTF8)) buf[0] = 0;
+    return buf;
+}
+
+static char *
+copy_string_attribute(CTFontDescriptorRef desc, CFStringRef attribute) {
+    RAII_CoreFoundation(CFTypeRef, val, CTFontDescriptorCopyAttribute(desc, attribute));
+    return cfstring_to_cstr(val);
+}
+
+static bool
+descriptor_is_monospace(CTFontDescriptorRef desc) {
+    // Same as coretext_all_fonts(), fonts without symbolic traits are considered monospace
+    RAII_CoreFoundation(CFDictionaryRef, traits, CTFontDescriptorCopyAttribute(desc, kCTFontTraitsAttribute));
+    if (!traits) return true;
+    CFNumberRef value = (CFNumberRef)CFDictionaryGetValue(traits, kCTFontSymbolicTrait);
+    if (!value) return true;
+    unsigned long symbolic_traits = 0;
+    CFNumberGetValue(value, kCFNumberLongType, &symbolic_traits);
+    return (symbolic_traits & kCTFontTraitMonoSpace) != 0;
+}
+
+// Must be kept in sync with font_descriptor_to_python()
+static FSCandidate *
+candidate_from_descriptor(FSContext *ctx, CTFontDescriptorRef desc) {
+    FSCandidate *c = fs_new_candidate(ctx);
+    CFRetain(desc);
+    c->handle = (void *)desc;
+    RAII_CoreFoundation(CFURLRef, url, CTFontDescriptorCopyAttribute(desc, kCTFontURLAttribute));
+    uint8_t buf[4096];
+    c->path = ct_strdup((url && CFURLGetFileSystemRepresentation(url, true, buf, sizeof(buf))) ? (const char *)buf : "");
+    c->postscript_name = copy_string_attribute(desc, kCTFontNameAttribute);
+    c->family = copy_string_attribute(desc, kCTFontFamilyNameAttribute);
+    c->style = copy_string_attribute(desc, kCTFontStyleNameAttribute);
+    c->full_name = copy_string_attribute(desc, kCTFontDisplayNameAttribute);
+    RAII_CoreFoundation(CFDictionaryRef, traits, CTFontDescriptorCopyAttribute(desc, kCTFontTraitsAttribute));
+    unsigned long symbolic_traits = 0;
+    float weight = 0, width = 0, slant = 0;
+    if (traits) {
+#define get_number(key, output, type_)                                      \
+    {                                                                       \
+        CFNumberRef value = (CFNumberRef)CFDictionaryGetValue(traits, key); \
+        if (value) CFNumberGetValue(value, type_, &output);                 \
     }
-    const char *path = NULL;
-    Py_ssize_t sz;
-    path = PyUnicode_AsUTF8AndSize(pypath, &sz);
-    RAII_CoreFoundation(CFURLRef, url, CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, (const unsigned char *)path, sz, false));
-    RAII_CoreFoundation(CFArrayRef, descriptors, CTFontManagerCreateFontDescriptorsFromURL(url));
+        get_number(kCTFontSymbolicTrait, symbolic_traits, kCFNumberLongType);
+        get_number(kCTFontWeightTrait, weight, kCFNumberFloatType);
+        get_number(kCTFontWidthTrait, width, kCFNumberFloatType);
+        get_number(kCTFontSlantTrait, slant, kCFNumberFloatType);
+#undef get_number
+    }
+    c->weight = weight;
+    c->width = width;
+    c->slant = slant;
+    c->bold = (symbolic_traits & kCTFontBoldTrait) != 0;
+    c->italic = (symbolic_traits & kCTFontItalicTrait) != 0;
+    c->monospace = (symbolic_traits & kCTFontTraitMonoSpace) != 0;
+    c->spacing_is_mono = c->monospace;
+    c->expanded = (symbolic_traits & kCTFontExpandedTrait) != 0;
+    c->condensed = (symbolic_traits & kCTFontCondensedTrait) != 0;
+    RAII_CoreFoundation(CFDictionaryRef, variation, CTFontDescriptorCopyAttribute(desc, kCTFontVariationAttribute));
+    c->variable = variation != NULL;
+    c->variation_count = variation ? (unsigned)CFDictionaryGetCount(variation) : 0;
+    return c;
+}
+
+typedef struct CTBackendData {
+    bool family_names_loaded;
+    size_t num_family_names;
+    char **family_names, **family_keys;
+} CTBackendData;
+
+bool
+fs_backend_init(FSContext *ctx UNUSED) {
+    return true;
+}
+
+void
+fs_backend_free_context_data(void *data) {
+    CTBackendData *d = data;
+    for (size_t i = 0; i < d->num_family_names; i++) {
+        free(d->family_names[i]);
+        free(d->family_keys[i]);
+    }
+    free(d->family_names);
+    free(d->family_keys);
+    free(d);
+}
+
+void
+fs_backend_free_candidate(FSCandidate *c) {
+    if (c->handle) CFRelease((CTFontDescriptorRef)c->handle);
+    c->handle = NULL;
+}
+
+static CTBackendData *
+ct_backend_data(FSContext *ctx) {
+    CTBackendData **d = (CTBackendData **)fs_backend_data(ctx);
+    if (!*d) {
+        *d = calloc(1, sizeof(CTBackendData));
+        if (!*d) fatal("Out of memory");
+    }
+    return *d;
+}
+
+static void
+load_family_names(CTBackendData *d) {
+    if (d->family_names_loaded) return;
+    d->family_names_loaded = true;
+    RAII_CoreFoundation(CFArrayRef, names, CTFontManagerCopyAvailableFontFamilyNames());
+    if (!names) return;
+    const CFIndex count = CFArrayGetCount(names);
+    d->family_names = calloc(count + 1, sizeof(char *));
+    d->family_keys = calloc(count + 1, sizeof(char *));
+    if (!d->family_names || !d->family_keys) fatal("Out of memory");
+    for (CFIndex i = 0; i < count; i++) {
+        d->family_names[d->num_family_names] = cfstring_to_cstr(CFArrayGetValueAtIndex(names, i));
+        d->family_keys[d->num_family_names] = fs_name_to_key(d->family_names[d->num_family_names]);
+        d->num_family_names++;
+    }
+}
+
+static bool
+key_matches(const char *val, const char *key) {
+    char *k = fs_name_to_key(val);
+    const bool ans = strcmp(k, key) == 0;
+    free(k);
+    return ans;
+}
+
+// Append the fonts whose attribute is value, that match key for kind
+static size_t
+append_matching(FSContext *ctx, CFStringRef attribute, const char *value, FSListKind kind, const char *key, bool monospaced, FSCandidateList *out) {
+    RAII_CoreFoundation(CFStringRef, v, CFStringCreateWithCString(NULL, value, kCFStringEncodingUTF8));
+    if (!v) return 0;
+    const void *keys[] = {attribute}, *values[] = {v};
+    RAII_CoreFoundation(CFDictionaryRef, attrs, CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+    if (!attrs) return 0;
+    RAII_CoreFoundation(CTFontDescriptorRef, desc, CTFontDescriptorCreateWithAttributes(attrs));
+    RAII_CoreFoundation(CFSetRef, mandatory, CFSetCreate(NULL, keys, 1, &kCFTypeSetCallBacks));
+    if (!desc || !mandatory) return 0;
+    RAII_CoreFoundation(CFArrayRef, matches, CTFontDescriptorCreateMatchingFontDescriptors(desc, mandatory));
+    if (!matches) return 0;
+    size_t num = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(matches); i++) {
+        CTFontDescriptorRef d = (CTFontDescriptorRef)CFArrayGetValueAtIndex(matches, i);
+        if (monospaced && !descriptor_is_monospace(d)) continue;
+        const FSCandidate *c = candidate_from_descriptor(ctx, d);
+        bool ok = false;
+        switch (kind) {
+            case FS_LIST_FAMILY: ok = key_matches(c->family, key); break;
+            case FS_LIST_POSTSCRIPT_NAME: ok = key_matches(c->postscript_name, key); break;
+            case FS_LIST_FULL_NAME: {
+                // The same key as the full_map in the Python create_font_map()
+                char *f = fs_name_to_key(c->family), *s = fs_name_to_key(c->style);
+                const size_t sz = strlen(f) + strlen(s) + 2;
+                char *full = malloc(sz);
+                if (!full) fatal("Out of memory");
+                snprintf(full, sz, "%s %s", f, s);
+                ok = strcmp(full, key) == 0;
+                free(f);
+                free(s);
+                free(full);
+            } break;
+        }
+        if (ok) {
+            fs_list_append(out, c);
+            num++;
+        }
+    }
+    // CoreText makes a descriptor for the default instance of a variable font,
+    // with an empty variation dictionary, and one for each named instance. The
+    // default descriptor's style name is often Regular even when the default
+    // instance is, for example, ExtraLight. Put it before the named instances
+    // from the same file, so that weight_range_for_family() uses the weight of
+    // the actual Regular named instance. The order otherwise differs from
+    // that of coretext_all_fonts(), which is the font registry's internal order.
+    const FSCandidate **items = out->items + (out->count - num);
+    for (size_t i = 0; i < num; i++) {
+        const FSCandidate *c = items[i];
+        if (!c->variable || c->variation_count) continue;
+        size_t first = 0;
+        while (first < i && strcmp(items[first]->path, c->path) != 0) first++;
+        memmove(items + first + 1, items + first, (i - first) * sizeof(items[0]));
+        items[first] = c;
+    }
+    return num;
+}
+
+bool
+fs_backend_list(FSContext *ctx, FSListKind kind, const char *name, const char *key, bool monospaced, FSCandidateList *out) {
+    // monospace is not a font family on macOS, it is mapped to Menlo by the selection code
+    if (strcmp(key, "monospace") == 0) return true;
+    switch (kind) {
+        case FS_LIST_POSTSCRIPT_NAME: append_matching(ctx, kCTFontNameAttribute, name, kind, key, monospaced, out); break;
+        case FS_LIST_FAMILY:
+            // CoreText matches family names case insensitively, but not whitespace insensitively.
+            // Symbols Nerd Font Mono is often used in symbol_map without being installed, as it
+            // is bundled with kitty, and its name is known, so avoid the ~25ms cost of listing
+            // all family names for it.
+            if (!append_matching(ctx, kCTFontFamilyNameAttribute, name, kind, key, monospaced, out) && strcmp(key, "symbols nerd font mono") != 0) {
+                // The name may differ from the actual family name in whitespace
+                CTBackendData *d = ct_backend_data(ctx);
+                load_family_names(d);
+                for (size_t i = 0; i < d->num_family_names; i++) {
+                    if (strcmp(d->family_keys[i], key) == 0 && strcmp(d->family_names[i], name) != 0)
+                        append_matching(ctx, kCTFontFamilyNameAttribute, d->family_names[i], kind, key, monospaced, out);
+                }
+            }
+            break;
+        case FS_LIST_FULL_NAME: {
+            // The full name is the family name followed by the style name, so try every split point
+            char *family = ct_strdup(name);
+            for (size_t i = 0; name[i]; i++) {
+                if (name[i] != ' ') continue;
+                family[i] = 0;
+                append_matching(ctx, kCTFontFamilyNameAttribute, family, kind, key, monospaced, out);
+                family[i] = ' ';
+            }
+            free(family);
+        } break;
+    }
+    return true;
+}
+
+static void
+copy_font_table(CTFontRef font, CTFontTableTag tag, uint8_t **out, size_t *len) {
+    RAII_CoreFoundation(CFDataRef, data, CTFontCopyTable(font, tag, kCTFontTableOptionNoOptions));
+    if (!data) return;
+    const CFIndex n = CFDataGetLength(data);
+    *out = malloc(n ? n : 1);
+    if (!*out) fatal("Out of memory");
+    memcpy(*out, CFDataGetBytePtr(data), n);
+    *len = n;
+}
+
+bool
+fs_backend_font_tables(FSContext *ctx UNUSED, const FSCandidate *c, FSFontTables *out) {
+    memset(out, 0, sizeof(*out));
+    RAII_CoreFoundation(CTFontRef, font, CTFontCreateWithFontDescriptor((CTFontDescriptorRef)c->handle, 12, NULL));
+    if (!font) return false;
+    copy_font_table(font, kCTFontTableFvar, &out->fvar, &out->fvar_len);
+    copy_font_table(font, kCTFontTableSTAT, &out->stat, &out->stat_len);
+    copy_font_table(font, kCTFontTableName, &out->name, &out->name_len);
+    return true;
+}
+
+void
+fs_backend_prepare_builtin_nerd_font(FSContext *ctx, FSBuiltinNerdFont *nf) {
+    RAII_CoreFoundation(CFURLRef, url, CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, (const UInt8 *)nf->path, (CFIndex)strlen(nf->path), false));
+    RAII_CoreFoundation(CFArrayRef, descriptors, url ? CTFontManagerCreateFontDescriptorsFromURL(url) : NULL);
     if (!descriptors || CFArrayGetCount(descriptors) == 0) {
-        PyErr_SetString(PyExc_OSError, "Failed to create descriptor from nerd font path");
-        return NULL;
+        fs_add_message(ctx, "Failed to create a font descriptor for the builtin NERD font from: %s", nf->path);
+        return;
     }
+    nf->handle = (void *)CFRetain(CFArrayGetValueAtIndex(descriptors, 0));
+    nf->prepared = true;
+}
+
+void
+fs_backend_free_builtin_nerd_font(FSBuiltinNerdFont *nf) {
+    if (nf->handle) CFRelease((CTFontDescriptorRef)nf->handle);
+    nf->handle = NULL;
+}
+
+PyObject *
+fs_backend_install_builtin_nerd_font(const FSBuiltinNerdFont *nf) {
+    CTFontDescriptorRef d = (CTFontDescriptorRef)nf->handle;
     if (builtin_nerd_font_descriptor) CFRelease(builtin_nerd_font_descriptor);
-    builtin_nerd_font_descriptor = CFArrayGetValueAtIndex(descriptors, 0);
+    builtin_nerd_font_descriptor = d;
     CFRetain(builtin_nerd_font_descriptor);
     return font_descriptor_to_python(builtin_nerd_font_descriptor);
 }
 
+PyObject *
+fs_backend_descriptor(const FSFont *f) {
+    RAII_PyObject(ans, font_descriptor_to_python((CTFontDescriptorRef)f->base->handle));
+    if (!ans) return NULL;
+    if (f->has_axes) {
+        RAII_PyObject(axis_map, PyDict_New());
+        if (!axis_map) return NULL;
+        for (size_t i = 0; i < f->num_axes; i++) {
+            RAII_PyObject(tag, tag_to_python(f->axes[i].tag));
+            RAII_PyObject(val, PyFloat_FromDouble(f->axes[i].value));
+            if (!tag || !val || PyDict_SetItem(axis_map, tag, val) != 0) return NULL;
+        }
+        if (PyDict_SetItemString(ans, "axis_map", axis_map) != 0) return NULL;
+    }
+    Py_INCREF(ans);
+    return ans;
+}
+// }}}
+
 static PyMethodDef module_methods[] = {
-    METHODB(coretext_all_fonts, METH_O), METHODB(add_font_file, METH_VARARGS), METHODB(set_builtin_nerd_font, METH_O), {NULL, NULL, 0, NULL} /* Sentinel */
+    METHODB(coretext_all_fonts, METH_O), METHODB(add_font_file, METH_VARARGS), {NULL, NULL, 0, NULL} /* Sentinel */
 };
 
 static PyMemberDef members[] = {

@@ -3,11 +3,14 @@
 package loop
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -231,6 +234,22 @@ func (self *Loop) MouseTrackingMode(mt MouseTracking) *Loop {
 
 func MouseTrackingMode(self *Loop, mt MouseTracking) {
 	self.terminal_options.mouse_tracking = mt
+}
+
+// Have mouse events reported in full detail: the cell and pixel position, the
+// buttons held, click counts, the time of the event and scroll events as
+// MOUSE_WHEEL events with high resolution and pixel deltas, gesture phases and
+// momentum, instead of as presses of the wheel buttons. Has an effect only if
+// mouse tracking is enabled and the terminal supports it, otherwise, mouse
+// events are reported as usual, with MouseEvent.Detailed false and scroll
+// events as wheel button presses, so kittens must handle both.
+func (self *Loop) DetailedMouseEvents() *Loop {
+	self.terminal_options.detailed_mouse_events = true
+	return self
+}
+
+func DetailedMouseEvents(self *Loop) {
+	self.terminal_options.detailed_mouse_events = true
 }
 
 func NoMouseTracking(self *Loop) {
@@ -624,6 +643,60 @@ type SizedText struct {
 	Scale, Subscale_numerator, Subscale_denominator int
 	Horizontal_alignment, Vertical_alignment        Alignment
 	Width                                           int
+	// Draw only part of the block of Scale * Width by Scale cells of the
+	// text: Part_columns columns and Part_rows rows, starting at the column
+	// Part_x and row Part_y of the block, counting from zero. Zero values of
+	// Part_columns and Part_rows mean all columns and rows to the edges of the
+	// block. Requires a non-zero Width. See the "Drawing part of a character"
+	// section of the text sizing protocol docs, use QueryTerminal() with
+	// the method described there to detect support.
+	Part_x, Part_y, Part_columns, Part_rows int
+}
+
+// The escape code to draw text with the text sizing protocol
+func SizedTextEscapeCode(text string, spec SizedText) string {
+	b := strings.Builder{}
+	b.Grow(len(text) + 40)
+	b.WriteString("\x1b]66;")
+	sep := ""
+	add := func(key byte, val int) {
+		fmt.Fprintf(&b, "%s%c=%d", sep, key, val)
+		sep = ":"
+	}
+	if spec.Scale > 1 {
+		add('s', min(spec.Scale, 7))
+	}
+	if spec.Width > 0 {
+		add('w', min(spec.Width, 7))
+	}
+	if spec.Subscale_numerator > 0 {
+		add('n', min(spec.Subscale_numerator, 15))
+	}
+	if spec.Subscale_denominator > spec.Subscale_numerator {
+		add('d', min(spec.Subscale_denominator, 15))
+	}
+	if spec.Horizontal_alignment > ALIGN_START {
+		add('h', int(spec.Horizontal_alignment))
+	}
+	if spec.Vertical_alignment > ALIGN_START {
+		add('v', int(spec.Vertical_alignment))
+	}
+	if spec.Part_x > 0 {
+		add('x', spec.Part_x)
+	}
+	if spec.Part_y > 0 {
+		add('y', spec.Part_y)
+	}
+	if spec.Part_columns > 0 {
+		add('c', spec.Part_columns)
+	}
+	if spec.Part_rows > 0 {
+		add('r', spec.Part_rows)
+	}
+	b.WriteString(";")
+	b.WriteString(text)
+	b.WriteString("\a")
+	return b.String()
 }
 
 func (self *Loop) RecoverFromPanicInGoRoutine() {
@@ -639,38 +712,7 @@ func (self *Loop) RecoverFromPanicInGoRoutine() {
 }
 
 func (self *Loop) DrawSizedText(text string, spec SizedText) {
-	b := strings.Builder{}
-	b.Grow(len(text) + 24)
-	b.WriteString("\x1b]66;")
-	sep := ""
-	if spec.Scale > 1 {
-		fmt.Fprintf(&b, "%ss=%d", sep, min(spec.Scale, 7))
-		sep = ":"
-	}
-	if spec.Width > 0 {
-		fmt.Fprintf(&b, "%sw=%d", sep, min(spec.Width, 7))
-		sep = ":"
-	}
-	if spec.Subscale_numerator > 0 {
-		fmt.Fprintf(&b, "%sn=%d", sep, min(spec.Subscale_numerator, 15))
-		sep = ":"
-	}
-	if spec.Subscale_denominator > spec.Subscale_numerator {
-		fmt.Fprintf(&b, "%sd=%d", sep, min(spec.Subscale_denominator, 15))
-		sep = ":"
-	}
-	if spec.Horizontal_alignment > ALIGN_START {
-		fmt.Fprintf(&b, "%sh=%d", sep, spec.Horizontal_alignment)
-		sep = ":"
-	}
-	if spec.Vertical_alignment > ALIGN_START {
-		fmt.Fprintf(&b, "%sv=%d", sep, spec.Vertical_alignment)
-		sep = ":"
-	}
-	b.WriteString(";")
-	b.WriteString(text)
-	b.WriteString("\a")
-	self.QueueWriteString(b.String())
+	self.QueueWriteString(SizedTextEscapeCode(text, spec))
 }
 
 func (self *Loop) QueueDnDData(cmd DndCommand) IdType {
@@ -755,4 +797,183 @@ func (self *Loop) StartOfferingDrags(machine_id string) {
 
 func (self *Loop) StopOfferingDrags() {
 	self.QueueDnDData(DndCommand{Type: 'o', X: 2})
+}
+
+// Smooth scrolling protocol, see docs/smooth-scrolling-protocol.rst
+
+const SMOOTH_SCROLL_CODE = 2254
+
+type SmoothScrollRegion struct {
+	// The id of the region, must be non-zero
+	Id uint32
+	// The top left cell of the region, one based, zero means one
+	X, Y uint32
+	// The size of the region in cells, zero means up to the edge of the screen
+	Width, Height uint32
+	// Scroll horizontally instead of vertically
+	Horizontal bool
+	// The number of rows (columns) the terminal keeps on each side of the
+	// region after they move out of it, zero means one
+	Capacity uint32
+	// Do not push rows moving out of a region at the top of the main screen into the scrollback
+	PrivateOverflow bool
+	// The scroll position of the region, in pixels, for scrolling to absolute
+	// positions with SmoothScrollTo(). Should be a multiple of the cell height
+	// (width).
+	Position int32
+}
+
+func (self *Loop) write_smooth_scroll_command(payload string) {
+	self.QueueWriteString(fmt.Sprintf("\x1b]%d;%s\x1b\\", SMOOTH_SCROLL_CODE, payload))
+}
+
+func (self *Loop) DefineSmoothScrollRegion(r SmoothScrollRegion) {
+	payload := fmt.Sprintf("a=d:i=%d", r.Id)
+	add := func(key byte, val uint32) {
+		if val != 0 {
+			payload += fmt.Sprintf(":%c=%d", key, val)
+		}
+	}
+	add('x', r.X)
+	add('y', r.Y)
+	add('w', r.Width)
+	add('h', r.Height)
+	add('k', r.Capacity)
+	if r.Horizontal {
+		payload += ":o=h"
+	}
+	if r.PrivateOverflow {
+		payload += ":p=1"
+	}
+	if r.Position != 0 {
+		payload += fmt.Sprintf(":P=%d", r.Position)
+	}
+	self.write_smooth_scroll_command(payload)
+}
+
+// Scroll the region by delta_pixels, positive values scroll towards the end of
+// the content. Should be sent together with the drawing of the cells that move
+// into the region in a single atomic update.
+func (self *Loop) SmoothScroll(id uint32, delta_pixels int) {
+	self.write_smooth_scroll_command(fmt.Sprintf("a=s:i=%d:d=%d", id, delta_pixels))
+}
+
+// The largest magnitude of a position of a smooth scroll region
+const MAX_SMOOTH_SCROLL_POSITION = math.MaxInt32
+
+// Limit pos to the range of positions of smooth scroll regions
+func ClampSmoothScrollPosition(pos int) int32 {
+	return int32(max(-MAX_SMOOTH_SCROLL_POSITION, min(MAX_SMOOTH_SCROLL_POSITION, pos)))
+}
+
+// Scroll the region to the absolute position, in pixels. Correct even if the
+// terminal reset the offset of the region since the last scroll. Should be
+// sent together with the drawing of the cells that move into the region in a
+// single atomic update.
+func (self *Loop) SmoothScrollTo(id uint32, position int32) {
+	self.write_smooth_scroll_command(fmt.Sprintf("a=s:i=%d:P=%d", id, position))
+}
+
+// Query the terminal for the state of the region with the specified id, the
+// reply is an OSC escape code delivered to OnEscapeCode, see
+// ParseSmoothScrollRegionReply()
+func (self *Loop) QuerySmoothScrollRegion(id uint32) {
+	self.write_smooth_scroll_command(fmt.Sprintf("a=q:i=%d", id))
+}
+
+// The state of a smooth scroll region, as reported by the terminal in reply to
+// QuerySmoothScrollRegion()
+type SmoothScrollRegionState struct {
+	Id uint32
+	// False if there is no region with the id
+	Exists bool
+	// The position and offset of the region in pixels
+	Position, Offset int64
+	// The number of rows (columns) the terminal keeps before and after the region
+	KeptBefore, KeptAfter uint64
+}
+
+// Parse the reply to QuerySmoothScrollRegion(), ok is false if the OSC escape
+// code is not such a reply
+func ParseSmoothScrollRegionReply(raw []byte) (ans SmoothScrollRegionState, ok bool) {
+	prefix := fmt.Appendf(nil, "%d;a=q:", SMOOTH_SCROLL_CODE)
+	if !bytes.HasPrefix(raw, prefix) {
+		return
+	}
+	has_id, num_state_keys := false, 0
+	for _, kv := range bytes.Split(raw[len(prefix):], []byte{':'}) {
+		k, v, found := bytes.Cut(kv, []byte{'='})
+		if !found || len(k) != 1 {
+			return ans, false
+		}
+		var err error
+		switch k[0] {
+		case 'i':
+			var id uint64
+			id, err = strconv.ParseUint(string(v), 10, 32)
+			ans.Id, has_id = uint32(id), true
+		case 'P':
+			ans.Position, err = strconv.ParseInt(string(v), 10, 64)
+			num_state_keys++
+		case 'r':
+			ans.Offset, err = strconv.ParseInt(string(v), 10, 64)
+			num_state_keys++
+		case 'b':
+			ans.KeptBefore, err = strconv.ParseUint(string(v), 10, 64)
+			num_state_keys++
+		case 'f':
+			ans.KeptAfter, err = strconv.ParseUint(string(v), 10, 64)
+			num_state_keys++
+		default:
+			// Not a reply to a region query
+			return ans, false
+		}
+		if err != nil {
+			return ans, false
+		}
+	}
+	if !has_id || (num_state_keys != 0 && num_state_keys != 4) {
+		return ans, false
+	}
+	ans.Exists = num_state_keys == 4
+	return ans, true
+}
+
+// Remove the region with the specified id, or all regions if the id is zero
+func (self *Loop) RemoveSmoothScrollRegion(id uint32) {
+	if id == 0 {
+		self.write_smooth_scroll_command("a=r")
+	} else {
+		self.write_smooth_scroll_command(fmt.Sprintf("a=r:i=%d", id))
+	}
+}
+
+// Query the terminal for support for smooth scrolling, including scrolling to
+// absolute positions with SmoothScrollTo(). A terminal that supports the
+// protocol replies with an OSC escape code, delivered to OnEscapeCode, see
+// IsSmoothScrollQueryResponse()
+func (self *Loop) QuerySmoothScrolling() {
+	self.write_smooth_scroll_command("a=q:e=s:P=0")
+}
+
+// Whether the OSC escape code is a reply to QuerySmoothScrolling() from a
+// terminal that supports smooth scrolling, including scrolling to absolute
+// positions. Replies to other queries, such as QuerySmoothScrollRegion(), and
+// from terminals that support only scrolling by amounts, return false.
+func IsSmoothScrollQueryResponse(raw []byte) bool {
+	prefix := fmt.Appendf(nil, "%d;a=q:", SMOOTH_SCROLL_CODE)
+	if !bytes.HasPrefix(raw, prefix) {
+		return false
+	}
+	// Keys in the reply can be in any order
+	has_action, has_position := false, false
+	for _, kv := range bytes.Split(raw[len(prefix):], []byte{':'}) {
+		switch string(kv) {
+		case "e=s":
+			has_action = true
+		case "P=0":
+			has_position = true
+		}
+	}
+	return has_action && has_position
 }

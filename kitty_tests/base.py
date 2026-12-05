@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 # License: GPL v3 Copyright: 2016, Kovid Goyal <kovid at kovidgoyal.net>
 
+import codecs
 import fcntl
 import io
+import json
 import os
 import select
 import shlex
@@ -12,12 +14,33 @@ import struct
 import sys
 import termios
 import time
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
-from functools import wraps
+from functools import lru_cache, wraps
+from itertools import product
+from typing import Literal, NotRequired, TypedDict, cast
 from unittest import TestCase
 
+from kitty import fast_data_types
 from kitty.config import finalize_keys, finalize_mouse_mappings
-from kitty.fast_data_types import TEXT_SIZE_CODE, Cursor, HistoryBuf, LineBuf, Screen, base64_decode, get_options, monotonic, set_options
+from kitty.constants import read_kitty_resource
+from kitty.fast_data_types import (
+    CURSOR_BEAM,
+    CURSOR_BLOCK,
+    CURSOR_HOLLOW,
+    CURSOR_UNDERLINE,
+    NO_CURSOR_SHAPE,
+    TEXT_SIZE_CODE,
+    Cursor,
+    HistoryBuf,
+    Line,
+    LineBuf,
+    Screen,
+    base64_decode,
+    get_options,
+    monotonic,
+    set_options,
+)
 from kitty.options.parse import merge_result_dicts
 from kitty.options.types import Options, defaults
 from kitty.options.utils import mouse_wheel_buttons
@@ -38,9 +61,19 @@ def parse_bytes(screen, data, dump_callback=None):
 
 
 def draw_multicell(
-    screen: Screen, text: str, width: int = 0, scale: int = 1, subscale_n: int = 0, subscale_d: int = 0, vertical_align: int = 0, horizontal_align: int = 0
+    screen: Screen,
+    text: str,
+    width: int = 0,
+    scale: int = 1,
+    subscale_n: int = 0,
+    subscale_d: int = 0,
+    vertical_align: int = 0,
+    horizontal_align: int = 0,
+    part: tuple[int, int, int, int] | None = None,
 ) -> None:
-    cmd = f'\x1b]{TEXT_SIZE_CODE};w={width}:s={scale}:n={subscale_n}:d={subscale_d}:v={vertical_align}:h={horizontal_align};{text}\a'
+    # part is the (x, y, columns, rows) of the part of the block of the char to draw
+    p = '' if part is None else ':x={}:y={}:c={}:r={}'.format(*part)
+    cmd = f'\x1b]{TEXT_SIZE_CODE};w={width}:s={scale}:n={subscale_n}:d={subscale_d}:v={vertical_align}:h={horizontal_align}{p};{text}\a'
     parse_bytes(screen, cmd.encode())
 
 
@@ -101,6 +134,9 @@ class Callbacks:
     def program_status_report(self, data):
         self.program_status_reports.append(str(data, 'utf-8'))
 
+    def activation_token_request(self, data):
+        self.activation_token_requests.append(str(data, 'utf-8'))
+
     def icon_changed(self, data) -> None:
         self.iconbuf += str(data, 'utf-8')
 
@@ -159,6 +195,7 @@ class Callbacks:
         self.color_control_responses = []
         self.notifications = []
         self.program_status_reports = []
+        self.activation_token_requests = []
         self.open_urls = []
         self.cc_buf = []
         self.bell_count = 0
@@ -296,6 +333,277 @@ def retry_on_failure(max_attempts=max_attempts, sleep_duration=sleep_duration):
     return decorator
 
 
+def cnv(x: object) -> object:
+    if isinstance(x, memoryview):
+        x = str(x, 'utf-8')
+    return x
+
+
+def unescape_bytes(x: object) -> bytes:
+    if not isinstance(x, str):
+        raise TypeError(f'Expected an escaped byte string, got: {x!r}')
+    return codecs.escape_decode(x.encode())[0]
+
+
+# The format of the test data shared with the Go VT implementation, described
+# in kitty_tests/parser_tests.json
+
+
+class SharedTestScreen(TypedDict, total=False):
+    cols: int
+    lines: int
+    scrollback: int
+    cell_width: int
+    cell_height: int
+    options: dict[str, object]
+
+
+class SharedTestLine(TypedDict):
+    columns: int
+
+
+class SharedTestHistoryBuf(TypedDict):
+    lines: int
+    columns: int
+
+
+class SharedTestStep(TypedDict, total=False):
+    comment: str
+    screen: SharedTestScreen
+    line: SharedTestLine
+    historybuf: SharedTestHistoryBuf
+    ops: list[list[object]]
+    result: object
+    input: str
+    events: list[object]
+    lines: dict[str, str]
+    chars: dict[str, str]
+    url_start_at: list[int]
+    ansi: dict[str, str]
+    visual_lines: dict[str, str]
+    cmd_output: dict[str, str]
+    cmd_output_ansi: dict[str, str]
+    continued: dict[str, bool]
+    hyperlink_ids: dict[str, list[int]]
+    selections: dict[str, list[int]]
+    widths: dict[str, list[int]]
+    state: dict[str, object]
+    linebuf: str
+    history: str
+    cursor: dict[str, object]
+    cells: list[list[object]]
+    cpu_cells: list[list[object]]
+    wcswidth: dict[str, int]
+    written: str
+    written_params: list[object]
+    callbacks: dict[str, object]
+    clear_callbacks: bool
+    multiline_chars: Literal['in_bounds', 'not_torn']
+
+
+class SharedTest(TypedDict):
+    name: str
+    screen: NotRequired[SharedTestScreen]
+    line: NotRequired[SharedTestLine]
+    historybuf: NotRequired[SharedTestHistoryBuf]
+    steps: list[SharedTestStep]
+    # alternatives are a step or a list of steps in the data, always a list once loaded
+    combinations: NotRequired[list[list[list[SharedTestStep]]]]
+
+
+def check_keys(what: str, x: object, allowed: Iterable[str]) -> None:
+    # Unknown keys are errors, so that misspelled checks do not silently pass
+    if not isinstance(x, dict):
+        raise TypeError(f'{what} must be an object, got: {x!r}')
+    if unknown := set(x) - set(allowed):
+        raise KeyError(f'{what} has unknown keys: {", ".join(sorted(unknown))}')
+
+
+# the keys of the steps of tests of a line or history buffer, instead of a screen
+BUFFER_STEP_KEYS = ('comment', 'line', 'historybuf', 'ops', 'result', 'lines', 'chars', 'url_start_at', 'cells', 'state')
+
+
+def check_subjects(what: str, x: SharedTest | SharedTestStep) -> None:
+    # A test is of a screen, a line or a history buffer
+    subjects = [k for k in ('screen', 'line', 'historybuf') if k in x]
+    if len(subjects) > 1:
+        raise KeyError(f'{what} has more than one of: {", ".join(subjects)}')
+    check_keys(f'{what} line', x.get('line', {}), SharedTestLine.__annotations__)
+    check_keys(f'{what} historybuf', x.get('historybuf', {}), SharedTestHistoryBuf.__annotations__)
+
+
+def is_buffer_test(test: SharedTest) -> bool:
+    # whether the test is of a line or history buffer, given by the test or its first step
+    combinations = test.get('combinations')
+    first = combinations[0][0][0] if combinations else test['steps'][0] if test['steps'] else {}
+    return any(k in test or k in first for k in ('line', 'historybuf'))
+
+
+def cursor_from_test_value(attrs: object) -> Cursor:
+    # A cursor given by its attributes, colors as in as_test_value()
+    if not isinstance(attrs, dict):
+        raise TypeError(f'invalid cursor: {attrs!r}')
+    c = Cursor()
+    for attr, val in attrs.items():
+        if attr in ('fg', 'bg', 'decoration_fg'):
+            val = 0 if val is None else (int(val[1:], 16) << 8 | 2) if isinstance(val, str) else (int(val) << 8 | 1)
+        setattr(c, attr, val)
+    return c
+
+
+def expand_repeated_string(obj: dict[str, object]) -> object:
+    # {"repeat": text or [text, ...], "times": n} is the concatenated text n
+    # times, usable in place of any string value. Inner objects are expanded
+    # first, so they can be nested.
+    if 'repeat' not in obj:
+        return obj
+    check_keys('repeated string', obj, ('repeat', 'times'))
+    text, times = obj['repeat'], obj.get('times')
+    parts = text if isinstance(text, list) else [text]
+    if not parts or not all(isinstance(x, str) for x in parts):
+        raise TypeError(f'repeated string must repeat a string or a non-empty list of strings, got: {text!r}')
+    if not isinstance(times, int) or isinstance(times, bool) or times < 1:
+        raise TypeError(f'repeated string must have a positive integer times, got: {times!r}')
+    return ''.join(cast(list[str], parts)) * times
+
+
+@lru_cache(maxsize=None)
+def load_shared_tests(name: str) -> tuple[SharedTest, ...]:
+    data = json.loads(read_kitty_resource(name, __name__.rpartition('.')[0]), object_hook=expand_repeated_string)
+    check_keys(name, data, ('description', 'tests'))
+    tests: list[SharedTest] = []
+    for i, test in enumerate(data['tests']):
+        what = f'{name} test {test.get("name", i) if isinstance(test, dict) else i}'
+        check_keys(what, test, SharedTest.__annotations__)
+        check_keys(f'{what} screen', test.get('screen', {}), SharedTestScreen.__annotations__)
+        check_subjects(what, test)
+        steps = [(f'step {j}', step) for j, step in enumerate(test['steps'])]
+        for a, axis in enumerate(test.get('combinations', ())):
+            if not isinstance(axis, list) or not axis:
+                raise TypeError(f'{what} combination axis {a} must be a non-empty list, got: {axis!r}')
+            for j, alt in enumerate(axis):
+                if isinstance(alt, list):
+                    if not alt:
+                        raise ValueError(f'{what} combination axis {a} alternative {j} is an empty list of steps')
+                else:
+                    axis[j] = alt = [alt]
+                steps.extend((f'combination axis {a} alternative {j} step {k}', step) for k, step in enumerate(alt))
+        buffer_test = is_buffer_test(test)
+        for where, step in steps:
+            check_keys(f'{what} {where}', step, SharedTestStep.__annotations__)
+            check_keys(f'{what} {where} screen', step.get('screen', {}), SharedTestScreen.__annotations__)
+            check_subjects(f'{what} {where}', step)
+            if buffer_test:
+                if unknown := set(step) - set(BUFFER_STEP_KEYS):
+                    raise KeyError(f'{what} {where} has keys that are only for a screen: {", ".join(sorted(unknown))}')
+            elif 'line' in step or 'historybuf' in step:
+                raise KeyError(f'{what} {where} has a line or history buffer in a test of a screen')
+            if step.get('multiline_chars', 'in_bounds') not in ('in_bounds', 'not_torn'):
+                raise ValueError(f'{what} {where} has invalid multiline_chars: {step["multiline_chars"]!r}')
+        tests.append(cast(SharedTest, test))
+    return tuple(tests)
+
+
+# The value of the position field of a smooth scroll command when no position
+# is specified, SMOOTH_SCROLL_NO_POSITION in kitty/screen.h
+SMOOTH_SCROLL_NO_POSITION = -(2**31)
+
+
+def command_fields(event: str, fields: dict[str, object]) -> dict[str, object]:
+    # command structs as their specified fields with flags as strings. A field
+    # is specified when non-zero, except for the position of smooth scroll
+    # commands, for which zero is a valid position
+    ans: dict[str, object] = {}
+    for k, v in fields.items():
+        k = k or 'payload'
+        if isinstance(v, bytes):
+            v = v.decode()
+        if event == 'smooth_scroll_command' and k == 'position':
+            if v != SMOOTH_SCROLL_NO_POSITION:
+                ans[k] = v
+        elif v not in (0, '', '\0'):
+            ans[k] = v
+    return ans
+
+
+class EventDump(list[str | list[object]]):
+    # The dispatches of the parser as in kitty_tests/parser_tests.json: drawn
+    # text as strings, merged, everything else as lists
+    def __call__(self, window_id: int, *a: object) -> None:
+        if not a or a[0] == 'bytes':
+            return
+        event = str(a[0])
+        args = [command_fields(event, x) if isinstance(x, dict) else cnv(x) for x in a[1:]]
+        if event == 'draw':
+            text = str(args[0])
+            if self and isinstance(self[-1], str):
+                self[-1] += text
+            else:
+                self.append(text)
+        else:
+            self.append([event, *args])
+
+
+def as_json(x: object) -> object:
+    # tuples as lists and sets as sorted lists, for comparison with values from JSON
+    if isinstance(x, (list, tuple)):
+        return list(map(as_json, x))
+    if isinstance(x, (set, frozenset)):
+        return sorted(map(as_json, x), key=repr)
+    return x
+
+
+CURSOR_SHAPE_NAMES: dict[int, str | None] = {
+    NO_CURSOR_SHAPE: None,
+    CURSOR_BLOCK: 'block',
+    CURSOR_BEAM: 'beam',
+    CURSOR_UNDERLINE: 'underline',
+    CURSOR_HOLLOW: 'hollow',
+}
+
+
+def as_test_value(attr: str, val: object) -> object:
+    # values as in kitty_tests/parser_tests.json: palette colors as their
+    # index, RGB as #rrggbb and the default as None, cursor shapes by name
+    if attr in ('fg', 'bg', 'decoration_fg') and isinstance(val, int):
+        match val & 0xFF:
+            case 0:
+                return None
+            case 1:
+                return val >> 8
+            case 2:
+                return f'#{val >> 8:06x}'
+    if attr == 'shape' and isinstance(val, int):
+        return CURSOR_SHAPE_NAMES[val]
+    return val
+
+
+def cell_range(pos: list[object]) -> tuple[int, int, int, int]:
+    # [x, y] or [x1, y1, x2, y2] of the cells checks
+    if len(pos) not in (2, 4) or not all(isinstance(p, int) for p in pos):
+        raise ValueError(f'Invalid cell position: {pos!r}')
+    x1, y1, x2, y2 = cast(list[int], pos * 2 if len(pos) == 2 else pos)
+    return x1, y1, x2, y2
+
+
+def line_at(s: Screen, y: int) -> Line:
+    # negative y for the history, -1 being the line above the screen, as for cpu_cells
+    if y >= 0:
+        return s.line(y)
+    if s.is_using_alternate_linebuf():
+        # the history belongs to the main screen, so as for cpu_cells there is
+        # no line above the alternate screen
+        raise IndexError(f'y out of bounds on the alternate screen: {y}')
+    return s.historybuf.line(-y - 1)
+
+
+def cells_in(pos: list[object]) -> Iterator[tuple[int, int]]:
+    x1, y1, x2, y2 = cell_range(pos)
+    for y in range(y1, y2 + 1):
+        for x in range(x1, x2 + 1):
+            yield x, y
+
+
 class BaseTest(TestCase):
     ae = TestCase.assertEqual
     maxDiff = 2048
@@ -308,6 +616,13 @@ class BaseTest(TestCase):
             print('Failed to delete the directory:', tdir, 'with error:', err, file=sys.stderr)
 
     def tearDown(self):
+        # Check that every cell of every screen created by the test has a
+        # valid index into the style table of the screen
+        screens, self._screens_to_verify_styles = getattr(self, '_screens_to_verify_styles', []), []
+        for s in screens:
+            mismatches = s.test_verify_styles()
+            if mismatches:
+                self.fail(f'Cell style mismatches: {mismatches}')
         set_options(None)
 
     def set_options(self, options=None):
@@ -330,7 +645,253 @@ class BaseTest(TestCase):
         c = Callbacks()
         s = Screen(c, lines, cols, scrollback, cell_width, cell_height, 0, c)
         c.color_profile = s.color_profile
+        if not hasattr(self, '_screens_to_verify_styles'):
+            self._screens_to_verify_styles = []
+        self._screens_to_verify_styles.append(s)
         return s
+
+    def run_shared_tests(self, name: str) -> None:
+        # Run the tests in kitty_tests/name, the test data shared with the Go
+        # VT implementation, see the description in kitty_tests/parser_tests.json
+        for test in load_shared_tests(name):
+            if combinations := test.get('combinations'):
+                for combination in product(*map(enumerate, combinations)):
+                    indices = [i for i, _ in combination]
+                    with self.subTest(test['name'], combination=indices):
+                        steps = [step for _, alt in combination for step in alt] + test['steps']
+                        subject = {k: v for k, v in test.items() if k in ('screen', 'line', 'historybuf')}
+                        self.run_shared_test(cast(SharedTest, {'name': f'{test["name"]} combination {indices}', **subject, 'steps': steps}))
+            else:
+                with self.subTest(test['name']):
+                    self.run_shared_test(test)
+
+    def check_multiline_chars(self, s: Screen, not_torn: bool, msg: str) -> None:
+        # The multiline_chars check of the shared tests, see kitty_tests/parser_tests.json
+        first = 0 if s.is_using_alternate_linebuf() else -s.historybuf.count
+
+        def cell(x: int, y: int) -> tuple[int, int, int] | None:
+            # the x, y and scale of a cell of a multiline char
+            c = s.cpu_cells(y, x)
+            mcd = c['mcd']
+            return (int(c['x']), int(c['y']), int(mcd['scale'])) if mcd and mcd['scale'] > 1 else None
+
+        def continues(above: tuple[int, int, int] | None, below: tuple[int, int, int] | None) -> bool:
+            # below is the next row of the same char as above
+            return above is not None and below is not None and below == (above[0], above[1] + 1, above[2])
+
+        for y in range(first, s.lines):
+            for x in range(s.columns):
+                if (c := cell(x, y)) is None or (y > first and continues(cell(x, y - 1), c)):
+                    continue
+                last = c
+                n = 1
+                while y + n < s.lines and continues(last, below := cell(x, y + n)):
+                    last = below
+                    n += 1
+                _, cy, scale = c
+                where = f'{msg} multiline char run at ({x}, {y}): y={cy} rows={n} scale={scale}'
+                self.assertLessEqual(cy + n, scale, where)
+                if not_torn:
+                    if cy > 0:
+                        self.ae(y, first, f'{where} has its top rows removed')
+                    if cy + n < scale:
+                        self.ae(y + n, s.lines, f'{where} has its bottom rows removed')
+
+    def run_shared_buffer_test(self, test: SharedTest) -> None:
+        # A test of a line or history buffer, see the description in kitty_tests/parser_tests.json
+        self.set_options()
+        subject: Line | HistoryBuf | None = None
+        buffers: list[LineBuf] = []  # the line buffers of the lines, as lines do not keep them alive
+
+        def line_of(y: int) -> Line:
+            if isinstance(subject, HistoryBuf):
+                return subject.line(y)
+            if y != 0:
+                raise IndexError(f'only line 0 of a line: {y}')
+            return cast(Line, subject)
+
+        for i, step in enumerate(test['steps']):
+            msg = f'{test["name"]} step {i}'
+            if subject is None or 'line' in step or 'historybuf' in step:
+                if 'historybuf' in step or ('historybuf' in test and 'line' not in step):
+                    hb = step.get('historybuf') or test['historybuf']
+                    subject = HistoryBuf(hb['lines'], hb['columns'])
+                else:
+                    buffers.append(LineBuf(1, (step.get('line') or test['line'])['columns']))
+                    subject = buffers[-1].line(0)
+            result: object = None
+            for name, *args in step.get('ops', ()):
+                if not isinstance(name, str):
+                    raise TypeError(f'{msg}: invalid op name: {name!r}')
+                # cursors are given by their attributes
+                args = [cursor_from_test_value(x) if isinstance(x, dict) else x for x in args]
+                if isinstance(subject, HistoryBuf):
+                    if name == 'push':
+                        # a line of the text, written with the cursor if given
+                        text, *cursor = args
+                        buffers.append(LineBuf(1, subject.xnum))
+                        line = buffers[-1].line(0)
+                        line.set_text(text, 0, len(text), cursor[0] if cursor else Cursor())
+                        result = subject.push(line)
+                    elif name == 'rewrap':
+                        result = subject = subject.rewrap(*args)
+                    elif name == 'set_wrapped_flag':
+                        y, flag = args
+                        result = subject.line(y).set_wrapped_flag(flag)
+                    else:
+                        result = getattr(subject, name)(*args)
+                elif name == 'copy_char':
+                    # from one cell of the line to another
+                    src, dest = args
+                    result = subject.copy_char(src, subject, dest)
+                else:
+                    result = getattr(subject, name)(*args)
+            if 'result' in step:
+                self.ae(step['result'], as_json(result), msg)
+            for y, text in step.get('lines', {}).items():
+                self.ae(text, str(line_of(int(y))), f'{msg} line: {y}')
+            for x, text in step.get('chars', {}).items():
+                self.ae(text, line_of(0)[int(x)], f'{msg} char: {x}')
+            if 'url_start_at' in step:
+                line = line_of(0)
+                self.ae(step['url_start_at'], [line.url_start_at(x) for x in range(len(line))], f'{msg} url_start_at')
+            for *pos, attrs in step.get('cells', ()):
+                if not isinstance(attrs, dict):
+                    raise TypeError(f'{msg}: invalid cell attributes: {attrs!r}')
+                for x, y in cells_in(pos):
+                    cell = line_of(y).cursor_from(x)
+                    for attr, val in attrs.items():
+                        self.ae(val, as_test_value(attr, getattr(cell, attr)), f'{msg} cell: {x}, {y} {attr}')
+            for path, val in step.get('state', {}).items():
+                obj: object = subject
+                for attr in path.split('.'):
+                    obj = getattr(obj, attr)
+                self.ae(val, obj, f'{msg} {path}')
+
+    def run_shared_test(self, test: SharedTest) -> None:
+        if is_buffer_test(test):
+            return self.run_shared_buffer_test(test)
+        s: Screen | None = None
+        for i, step in enumerate(test['steps']):
+            msg = f'{test["name"]} step {i}'
+            if s is None or 'screen' in step:
+                sc: SharedTestScreen = {**test.get('screen', {}), **step.get('screen', {})}
+                s = self.create_screen(
+                    cols=sc.get('cols', 5),
+                    lines=sc.get('lines', 5),
+                    scrollback=sc.get('scrollback', 5),
+                    cell_width=sc.get('cell_width', 10),
+                    cell_height=sc.get('cell_height', 20),
+                    options=sc.get('options'),
+                )
+            c: Callbacks = s.callbacks
+            result: object = None
+            for name, *args in step.get('ops', ()):
+                if not isinstance(name, str):
+                    raise TypeError(f'{msg}: invalid op name: {name!r}')
+                if name == 'set':
+                    path, val = args
+                    if not isinstance(path, str):
+                        raise TypeError(f'{msg}: invalid attribute path: {path!r}')
+                    obj_name, _, attr = path.rpartition('.')
+                    setattr(getattr(s, obj_name) if obj_name else s, attr, val)
+                    continue
+                if name in ('set_mode', 'reset_mode'):
+                    # modes by name, as their values are internal to kitty
+                    args = [getattr(fast_data_types, x) if isinstance(x, str) else x for x in args]
+                elif name == 'scroll':
+                    # as are the scroll amounts SCROLL_LINE, SCROLL_PAGE and SCROLL_FULL
+                    args = [getattr(fast_data_types, x) if isinstance(x, str) and x.startswith('SCROLL_') else x for x in args]
+                elif name == 'start_selection':
+                    # and the extend modes EXTEND_CELL, EXTEND_WORD, ...
+                    args = [getattr(fast_data_types, x) if isinstance(x, str) and x.startswith('EXTEND_') else x for x in args]
+                func: object = s
+                for x in name.split('.'):
+                    func = getattr(func, x)
+                result = cast(Callable[..., object], func)(*args)
+            if 'result' in step:
+                self.ae(step['result'], as_json(result), msg)
+            if 'input' in step:
+                events = EventDump()
+                parse_bytes(s, unescape_bytes(step['input']), events)
+                if 'events' in step:
+                    self.ae(step['events'], events, msg)
+            for y, text in step.get('lines', {}).items():
+                self.ae(text, str(line_at(s, int(y))), f'{msg} line: {y}')
+            for y, text in step.get('ansi', {}).items():
+                self.ae(text, line_at(s, int(y)).as_ansi(), f'{msg} line: {y}')
+            for y, text in step.get('visual_lines', {}).items():
+                if not 0 <= int(y) < s.lines:
+                    raise IndexError(f'{msg} visual line out of bounds: {y}')
+                self.ae(text, str(s.visual_line(int(y))), f'{msg} visual line: {y}')
+            for key, as_ansi in (('cmd_output', False), ('cmd_output_ansi', True)):
+                for which, text in step.get(key, {}).items():
+                    output: list[str] = []
+                    s.cmd_output(int(which), output.append, as_ansi)
+                    self.ae(text, ''.join(output), f'{msg} {key}: {which}')
+            for y, cont in step.get('continued', {}).items():
+                self.ae(cont, s.linebuf.is_continued(int(y)), msg)
+            for y, widths in step.get('widths', {}).items():
+                line = s.line(int(y))
+                self.ae(widths, [line.width(x) for x in range(s.columns)], msg)
+            for y, ids in step.get('hyperlink_ids', {}).items():
+                self.ae(ids, list(s.line(int(y)).hyperlink_ids()), msg)
+            if 'selections' in step:
+                sel = s.current_selections()
+                # the rows of the renderer that are not of the screen, for the line above it, come first
+                extra = len(sel) // s.columns - s.lines
+                for y, flags in step['selections'].items():
+                    if not 0 <= int(y) < s.lines:
+                        raise IndexError(f'{msg} selections line out of bounds: {y}')
+                    start = (int(y) + extra) * s.columns
+                    self.ae(flags, list(sel[start : start + s.columns]), f'{msg} selections line: {y}')
+            for path, val in step.get('state', {}).items():
+                obj: object = s
+                for attr in path.split('.'):
+                    obj = getattr(obj, attr)
+                self.ae(val, obj, f'{msg} {path}')
+            if 'linebuf' in step:
+                self.ae(step['linebuf'], str(s.linebuf), msg)
+            if 'history' in step:
+                self.ae(step['history'], str(s.historybuf), msg)
+            for attr, val in step.get('cursor', {}).items():
+                self.ae(val, as_test_value(attr, getattr(s.cursor, attr)), msg)
+            for *pos, attrs in step.get('cells', ()):
+                if not isinstance(attrs, dict):
+                    raise TypeError(f'{msg}: invalid cell attributes: {attrs!r}')
+                for x, y in cells_in(pos):
+                    cell = s.line(y).cursor_from(x)
+                    for attr, val in attrs.items():
+                        self.ae(val, as_test_value(attr, getattr(cell, attr)), f'{msg} cell: {x}, {y} {attr}')
+            for *pos, attrs in step.get('cpu_cells', ()):
+                if not isinstance(attrs, dict):
+                    raise TypeError(f'{msg}: invalid cell attributes: {attrs!r}')
+                for x, y in cells_in(pos):
+                    cpu_cell = s.cpu_cells(y, x)
+                    for key, val in attrs.items():
+                        actual = cpu_cell[key]
+                        if isinstance(val, dict) and isinstance(actual, dict):
+                            # mcd is compared for the given keys only
+                            actual = {k: actual[k] for k in val}
+                        self.ae(val, actual, f'{msg} cpu_cell: {x}, {y} {key}')
+            for text, width in step.get('wcswidth', {}).items():
+                self.ae(width, fast_data_types.wcswidth(text), msg)
+            if 'written' in step:
+                self.ae(unescape_bytes(step['written']), c.wtcbuf, msg)
+            if 'written_params' in step:
+                prefix, params, suffix = step['written_params']
+                if not isinstance(params, list):
+                    raise TypeError(f'{msg}: invalid written_params: {params!r}')
+                pb, sb, w = unescape_bytes(prefix), unescape_bytes(suffix), c.wtcbuf
+                self.assertTrue(w.startswith(pb) and w.endswith(sb) and len(w) >= len(pb) + len(sb), f'{msg} written: {w!r}')
+                middle = w[len(pb) : len(w) - len(sb)]
+                self.ae(sorted(str(x).encode() for x in params), sorted(middle.split(b';')) if middle else [], msg)
+            for attr, val in step.get('callbacks', {}).items():
+                self.ae(val, as_json(getattr(c, attr)), msg)
+            if 'multiline_chars' in step:
+                self.check_multiline_chars(s, step['multiline_chars'] == 'not_torn', msg)
+            if step.get('clear_callbacks'):
+                c.clear()
 
     def create_pty(
         self,
@@ -409,6 +970,7 @@ class PTY:
         self.write_buf = b''
         self.child_pid = 0
         self.child_waited_for = False
+        self.child_exit_status = None
         self.cell_width = cell_width
         self.cell_height = cell_height
         if argv is None:
@@ -565,15 +1127,23 @@ class PTY:
                 msg += '. '
             raise TimeoutError(f'Timed out after {timeout} seconds: {msg}{self.screen_contents_for_error()}')
 
-    def wait_till_child_exits(self, timeout=30 if BaseTest.is_ci else 10, require_exit_code=None):
-        end_time = time.monotonic() + timeout
-        while time.monotonic() <= end_time:
+    def reap_child(self):
+        """Reap the child if it has exited, without blocking. Returns the wait
+        status of the child or None if it is still running."""
+        if self.child_exit_status is None and not self.child_waited_for:
             si_pid, status = os.waitpid(self.child_pid, os.WNOHANG)
             if si_pid == self.child_pid:
                 # The child has been reaped, calling waitpid() on it again
-                # would fail with ECHILD, so handle every kind of termination
-                # here, not just a normal exit.
+                # would fail with ECHILD, so remember its status.
                 self.child_waited_for = True
+                self.child_exit_status = status
+        return self.child_exit_status
+
+    def wait_till_child_exits(self, timeout=30 if BaseTest.is_ci else 10, require_exit_code=None):
+        end_time = time.monotonic() + timeout
+        while time.monotonic() <= end_time:
+            status = self.reap_child()
+            if status is not None:
                 with suppress(OSError):
                     while self.process_input_from_child(timeout=0):
                         pass
@@ -583,7 +1153,9 @@ class PTY:
                         signame = signal.Signals(sig).name
                     except ValueError:
                         signame = str(sig)
-                    raise AssertionError(f'Child was killed by signal: {signame}. {self.screen_contents_for_error()}')
+                    raise AssertionError(
+                        f'Child was killed by signal: {signame} after sending {len(self.received_bytes)} bytes. {self.screen_contents_for_error()}'
+                    )
                 ec = os.waitstatus_to_exitcode(status)
                 if require_exit_code is not None and ec != require_exit_code:
                     raise AssertionError(f'Child exited with exit status: {status} code: {ec} != {require_exit_code}. {self.screen_contents_for_error()}')

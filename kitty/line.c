@@ -19,7 +19,7 @@ static void
 dealloc(Line *self) {
     if (self->needs_free) {
         PyMem_Free(self->cpu_cells);
-        PyMem_Free(self->gpu_cells);
+        PyMem_Free(self->render_cells);
     }
     tc_decref(self->text_cache);
     Py_TYPE(self)->tp_free((PyObject *)self);
@@ -56,8 +56,14 @@ ensure_space_in_ansi_output_buf(ANSILineState *s, size_t extra) {
     ensure_space_for(s->output_buf, buf, s->output_buf->buf[0], s->output_buf->len + extra, capacity, 2048, false);
 }
 
+typedef struct MulticellAnsiPart {
+    index_type columns, rows;
+} MulticellAnsiPart;
+
 static unsigned
-write_multicell_ansi_prefix(ANSILineState *s, const CPUCell *mcd) {
+write_multicell_ansi_prefix(ANSILineState *s, const CPUCell *mcd, const MulticellAnsiPart *part) {
+    // When part is not NULL, the escape code draws the part of the char
+    // that is part->columns by part->rows cells from the cell mcd
     ensure_space_in_ansi_output_buf(s, 128);
     s->current_multicell_state = mcd;
     s->escape_code_written = true;
@@ -67,7 +73,7 @@ write_multicell_ansi_prefix(ANSILineState *s, const CPUCell *mcd) {
     w(']');
     for (unsigned i = 0; i < sizeof(xstr(TEXT_SIZE_CODE)) - 1; i++) w(xstr(TEXT_SIZE_CODE)[i]);
     w(';');
-    if (!mcd->natural_width) {
+    if (!mcd->natural_width || part) {
         w('w');
         w('=');
         nonnegative_integer_as_utf32(mcd->width, s->output_buf);
@@ -103,6 +109,32 @@ write_multicell_ansi_prefix(ANSILineState *s, const CPUCell *mcd) {
         nonnegative_integer_as_utf32(mcd->halign, s->output_buf);
         w(':');
     }
+    if (part) {
+        if (mcd->x) {
+            w('x');
+            w('=');
+            nonnegative_integer_as_utf32(mcd->x, s->output_buf);
+            w(':');
+        }
+        if (mcd->y) {
+            w('y');
+            w('=');
+            nonnegative_integer_as_utf32(mcd->y, s->output_buf);
+            w(':');
+        }
+        if (part->columns != (index_type)mcd_x_limit(mcd) - mcd->x) {
+            w('c');
+            w('=');
+            nonnegative_integer_as_utf32(part->columns, s->output_buf);
+            w(':');
+        }
+        if (part->rows != (index_type)mcd->scale - mcd->y) {
+            w('r');
+            w('=');
+            nonnegative_integer_as_utf32(part->rows, s->output_buf);
+            w(':');
+        }
+    }
     if (s->output_buf->buf[s->output_buf->len - 1] == ':') s->output_buf->len--;
     w(';');
 #undef w
@@ -120,7 +152,7 @@ close_multicell(ANSILineState *s) {
 
 static void
 start_multicell_if_needed(ANSILineState *s, const CPUCell *c) {
-    if (!c->natural_width || c->scale > 1 || c->subscale_n || c->subscale_d || c->valign || c->halign) write_multicell_ansi_prefix(s, c);
+    if (!c->natural_width || c->scale > 1 || c->subscale_n || c->subscale_d || c->valign || c->halign) write_multicell_ansi_prefix(s, c, NULL);
 }
 
 static bool
@@ -128,23 +160,85 @@ multicell_is_continuation_of_previous(const CPUCell *prev, const CPUCell *curr) 
     if (prev->scale != curr->scale || prev->subscale_n != curr->subscale_n || prev->subscale_d != curr->subscale_d || prev->valign != curr->valign ||
         prev->halign != curr->halign)
         return false;
-    if (prev->natural_width) return curr->natural_width;
-    return prev->width == curr->width && !curr->natural_width;
+    // All the text of an escape code with a non-zero width is drawn in a single block, so only chars of natural width, whose
+    // text is split into cells, can be written in the same escape code
+    return prev->natural_width && curr->natural_width;
 }
 
 static index_type
-text_in_cell_ansi(ANSILineState *s, const CPUCell *c, TextCache *tc, bool skip_multiline_non_zero_lines) {
-    index_type num_cells_to_skip_for_tab = 0;
-    if (c->is_multicell) {
-        if (c->x || (skip_multiline_non_zero_lines && c->y)) return num_cells_to_skip_for_tab;
-        if (s->current_multicell_state) {
-            if (!multicell_is_continuation_of_previous(s->current_multicell_state, c)) {
-                close_multicell(s);
-                start_multicell_if_needed(s, c);
-            }
-        } else start_multicell_if_needed(s, c);
-    } else close_multicell(s);
+rows_continuing_multicell_char(ANSILineState *s, const Line *line, MulticellColumns cols, int step, index_type max) {
+    // The number of rows, up to max, next to the line being written, below it
+    // when step is 1 and above it when step is -1, that continue the
+    // multicell char whose cells in the line are in the columns cols. Rows
+    // that are not known are assumed to continue it.
+    const CPUCell *ref = line->cpu_cells + cols.start;
+    for (index_type n = 0; n < max; n++) {
+        const int dy = step * (int)(n + 1);
+        const CPUCell *other;
+        if (!s->neighbour_row || !s->neighbour_row(s->neighbour_row_ctx, dy, &other)) return max;
+        if (!other || !continues_multicell_char(other + cols.start, ref, (index_type)((int)ref->y + dy))) return n;
+        const MulticellColumns ocols = multicell_char_columns(other, line->xnum, cols.start);
+        if (ocols.start != cols.start || ocols.limit != cols.limit) return n;
+    }
+    return max;
+}
 
+static index_type
+text_in_cell_ansi(ANSILineState *s, const Line *line, index_type x, bool skip_multiline_non_zero_lines) {
+    // A multicell char is written at its first cell. When
+    // skip_multiline_non_zero_lines is true, chars continuing from the row
+    // above are not written, as they are written with it. A complete char,
+    // whose top row is the line, is written as such, with its rows below the
+    // line, as a terminal skips the cells of the rows after the first of a
+    // multiline char when writing the lines below. Otherwise the part of the
+    // char present, from the line down, is written, see the "Drawing part of
+    // a character" section of docs/text-sizing-protocol.rst.
+    const CPUCell *c = line->cpu_cells + x;
+    TextCache *tc = line->text_cache;
+    index_type num_cells_to_skip_for_tab = 0;
+    bool is_part = false;
+    if (c->is_multicell) {
+        const MulticellColumns cols = multicell_char_columns(line->cpu_cells, line->xnum, x);
+        if (x != cols.start) return num_cells_to_skip_for_tab;
+        if (skip_multiline_non_zero_lines && c->y && rows_continuing_multicell_char(s, line, cols, -1, 1)) {
+            if (!s->skipped_limit || s->skipped_limit != cols.start) s->skipped_start = cols.start;
+            s->skipped_limit = cols.limit;
+            return num_cells_to_skip_for_tab;
+        }
+        const index_type below = c->scale > c->y + 1u ? c->scale - c->y - 1u : 0;
+        const index_type down = below ? rows_continuing_multicell_char(s, line, cols, 1, below) : 0;
+        if (!c->y && down == below && multicell_char_columns_are_complete(line->cpu_cells, cols)) {
+            if (s->current_multicell_state) {
+                if (!multicell_is_continuation_of_previous(s->current_multicell_state, c)) {
+                    close_multicell(s);
+                    start_multicell_if_needed(s, c);
+                }
+            } else start_multicell_if_needed(s, c);
+        } else {
+            close_multicell(s);
+            if (s->skipped_limit ? s->skipped_limit == x : (s->skipped_before_line && x == 0)) {
+                // A terminal moves the cursor past the cells not written when
+                // writing text over them, but parts are drawn exactly at the
+                // cursor. So write a space, which is moved past them, and move
+                // back over it, rather than moving the cursor forward, which
+                // would not wrap when the cells are at the start of a line
+                // that continues the line above.
+                ensure_space_in_ansi_output_buf(s, 4);
+                s->output_buf->buf[s->output_buf->len++] = ' ';
+                s->output_buf->buf[s->output_buf->len++] = 0x1b;
+                s->output_buf->buf[s->output_buf->len++] = '[';
+                s->output_buf->buf[s->output_buf->len++] = 'D';
+                s->escape_code_written = true;
+            }
+            const MulticellAnsiPart part = {.columns = cols.limit - cols.start, .rows = down + 1};
+            write_multicell_ansi_prefix(s, c, &part);
+            is_part = true;
+        }
+    } else close_multicell(s);
+    s->skipped_limit = 0;
+    s->skipped_before_line = false;
+
+    s->wrote_text = true;
     size_t pos = s->output_buf->len;
     if (c->ch_is_idx) {
         tc_chars_at_index_ansi(tc, c->ch_or_idx, s->output_buf);
@@ -164,6 +258,8 @@ text_in_cell_ansi(ANSILineState *s, const CPUCell *c, TextCache *tc, bool skip_m
             } break;
         }
     }
+    // A part is never continued by the next char, as it is drawn in a block of cells of its own
+    if (is_part) close_multicell(s);
     return num_cells_to_skip_for_tab;
 }
 
@@ -198,20 +294,26 @@ is_url_lc(const ListOfChars *lc) {
     return true;
 }
 
+// The extent of chars is found from the cells that actually continue them, as
+// a multicell char can be split by a horizontally scrolled smooth scroll
+// region, so that the x of a cell does not give the position of the first cell
+// of its char, and every step moves by at least one cell.
+
 index_type
 next_char_pos(const Line *self, index_type x, index_type num) {
-    const CPUCell *ans = self->cpu_cells + x, *limit = self->cpu_cells + self->xnum;
-    while (num-- && ans < limit) ans += ans->is_multicell ? mcd_x_limit(ans) - ans->x : 1;
-    return ans - self->cpu_cells;
+    while (num-- && x < self->xnum) x = multicell_char_columns(self->cpu_cells, self->xnum, x).limit;
+    return x;
 }
 
 index_type
 prev_char_pos(const Line *self, index_type x, index_type num) {
-    const CPUCell *ans = self->cpu_cells + x, *limit = self->cpu_cells - 1;
-    if (ans->is_multicell) ans -= ans->x;
-    while (num-- && --ans > limit)
-        if (ans->is_multicell) ans -= ans->x;
-    return ans > limit ? (index_type)(ans - self->cpu_cells) : self->xnum;
+    if (x >= self->xnum) return self->xnum;
+    x = multicell_char_columns(self->cpu_cells, self->xnum, x).start;
+    while (num--) {
+        if (!x) return self->xnum;
+        x = multicell_char_columns(self->cpu_cells, self->xnum, x - 1).start;
+    }
+    return x;
 }
 
 
@@ -278,6 +380,21 @@ has_url_prefix_at(Line *self, const index_type at, index_type *ans, index_type s
     return false;
 }
 
+static index_type
+end_of_hostname_chars(Line *self, const index_type x, const index_type limit, ListOfChars *lc, const index_type scale) {
+    // The position of the last char of the run of hostname chars from x that
+    // starts at or before limit, x if there is no such char after x
+    index_type pos = x, n;
+    while ((n = next_char_pos(self, pos, 1)) < self->xnum && n <= limit) {
+        const CPUCell *c = self->cpu_cells + n;
+        if (cell_scale(c) != scale) break;
+        text_in_cell(c, self->text_cache, lc);
+        if (!is_hostname_lc(lc)) break;
+        pos = n;
+    }
+    return pos;
+}
+
 #define MIN_URL_LEN 5
 
 static bool
@@ -303,11 +420,13 @@ index_type
 line_url_start_at(Line *self, index_type x, ListOfChars *lc) {
     // Find the starting cell for a URL that contains the position x. A URL is defined as
     // known-prefix://url-chars. If no URL is found self->xnum is returned.
-    if (self->cpu_cells[x].is_multicell && self->cpu_cells[x].x) x = x > self->cpu_cells[x].x ? x - self->cpu_cells[x].x : 0;
     if (x >= self->xnum || self->xnum <= MIN_URL_LEN + 3) return self->xnum;
+    x = multicell_char_columns(self->cpu_cells, self->xnum, x).start;
     index_type ds_pos = 0, t, scale = cell_scale(self->cpu_cells + x);
-    // First look for :// ahead of x
-    ds_pos = find_colon_slash(self, x + OPT(url_prefixes).max_prefix_len + 3, x < 2 ? 0 : x - 2, lc, scale);
+    // First look for :// ahead of x, in the hostname chars following x, so that
+    // a char after the URL, such as a trailing space, does not prevent finding it
+    const index_type ahead = end_of_hostname_chars(self, x, x + OPT(url_prefixes).max_prefix_len + 3, lc, scale);
+    ds_pos = find_colon_slash(self, ahead, x < 2 ? 0 : x - 2, lc, scale);
     if (ds_pos != 0 && has_url_beyond_colon_slash(self, ds_pos, lc, scale)) {
         if (has_url_prefix_at(self, ds_pos, &t, scale) && t <= x) return t;
     }
@@ -470,7 +589,12 @@ unicode_in_range(
     const bool add_trailing_newline,
     const bool skip_zero_cells,
     bool skip_multiline_non_zero_lines,
+    bool (*neighbour_row)(void *ctx, int dy, const CPUCell **cells),
+    void *neighbour_row_ctx,
     ANSIBuf *buf) {
+    // The text of a multicell char is in the first of its cells in the line,
+    // and, when skip_multiline_non_zero_lines is true, only in the top row of
+    // the part of it present, see text_in_cell_ansi()
     static const size_t initial_cap = 4096;
     ListOfChars lc;
     if (!buf->buf) {
@@ -490,7 +614,16 @@ unicode_in_range(
             lc.chars = buf->buf + buf->len;
             lc.capacity = buf->capacity - buf->len;
         }
-        if (self->cpu_cells[i].is_multicell && (self->cpu_cells[i].x || (skip_multiline_non_zero_lines && self->cpu_cells[i].y))) continue;
+        const CPUCell *c = self->cpu_cells + i;
+        if (c->is_multicell) {
+            if (c->x && multicell_char_columns(self->cpu_cells, self->xnum, i).start != i) continue;
+            if (skip_multiline_non_zero_lines && c->y) {
+                const CPUCell *above;
+                // rows that are not known are assumed to continue the char
+                if (!neighbour_row || !neighbour_row(neighbour_row_ctx, -1, &above)) continue;
+                if (above && continues_multicell_char(above + i, c, c->y - 1u)) continue;
+            }
+        }
         if (!lc.chars[0]) {
             if (skip_zero_cells) continue;
             lc.chars[0] = ' ';
@@ -510,8 +643,20 @@ unicode_in_range(
 
 PyObject *
 line_as_unicode(Line *self, bool skip_zero_cells, ANSIBuf *buf) {
+    return line_as_unicode_with_rows(self, skip_zero_cells, true, NULL, NULL, buf);
+}
+
+PyObject *
+line_as_unicode_with_rows(
+    Line *self,
+    bool skip_zero_cells,
+    bool skip_multiline_non_zero_lines,
+    bool (*neighbour_row)(void *ctx, int dy, const CPUCell **cells),
+    void *neighbour_row_ctx,
+    ANSIBuf *buf) {
     size_t before = buf->len;
-    if (!unicode_in_range(self, 0, xlimit_for_line(self), true, false, skip_zero_cells, true, buf)) return PyErr_NoMemory();
+    if (!unicode_in_range(self, 0, xlimit_for_line(self), true, false, skip_zero_cells, skip_multiline_non_zero_lines, neighbour_row, neighbour_row_ctx, buf))
+        return PyErr_NoMemory();
     PyObject *ans = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, buf->buf + before, buf->len - before);
     buf->len = before;
     return ans;
@@ -525,8 +670,11 @@ sprite_at(Line *self, PyObject *x) {
         PyErr_SetString(PyExc_IndexError, "Column number out of bounds");
         return NULL;
     }
-    GPUCell *c = self->gpu_cells + xval;
-    return Py_BuildValue("I", (unsigned int)c->sprite_idx);
+    if (!self->render_cells) {
+        PyErr_SetString(PyExc_ValueError, "This line has no render data");
+        return NULL;
+    }
+    return Py_BuildValue("I", (unsigned int)self->render_cells[xval].sprite_idx);
 }
 
 static void
@@ -616,10 +764,90 @@ write_mark_to_ansi_buf(ANSILineState *s, const char *m) {
     write_mark(m, s->output_buf);
 }
 
+static void
+write_ascii_to_ansi_buf(ANSILineState *s, const char *x) {
+    const size_t n = strlen(x);
+    ensure_space_in_ansi_output_buf(s, n);
+    for (size_t i = 0; i < n; i++) s->output_buf->buf[s->output_buf->len++] = x[i];
+    s->escape_code_written = true;
+}
+
+// The controls that differ from their defaults: BDSM, CSI ? 2501 and SCP
+void
+ansi_bidi_write_prefix(ANSILineState *s) {
+    const LineAttrs a = {.val = s->bidi_prefix};
+    s->bidi_prefix = 0;
+    write_ascii_to_ansi_buf(s, "\x1b[8h");
+    if (a.bidi_auto) write_ascii_to_ansi_buf(s, "\x1b[?2501h");
+    if (a.bidi_rtl) write_ascii_to_ansi_buf(s, "\x1b[2 k");
+}
+
+void
+ansi_bidi_close(ANSILineState *s) {
+    const LineAttrs a = {.val = s->bidi_open};
+    s->bidi_open = s->bidi_prefix = 0;
+    write_ascii_to_ansi_buf(s, "\x1b[8l");
+    if (a.bidi_auto) write_ascii_to_ansi_buf(s, "\x1b[?2501l");
+    if (a.bidi_rtl) write_ascii_to_ansi_buf(s, "\x1b[0 k");
+}
+
+static index_type
+continued_line_limit(const Line *self, ANSILineState *s, bool skip_multiline_non_zero_lines) {
+    // The blank cells at the end of a line that continues on the next line are
+    // written as well, so that a terminal writing the text wraps it at the
+    // same place, rather than continuing the next line after the last
+    // non-blank cell. Except when they are fewer than the cells of the char
+    // at the start of the next line, which was wrapped as it did not fit in
+    // them, as a terminal writing the text wraps it as well. They are also
+    // not written when the next line is not known.
+    const index_type xlimit = xlimit_for_line(self);
+    if (xlimit == self->xnum) return xlimit;
+    // When the cells before them are not written, as they continue a
+    // multiline char written with the rows above, a terminal writing the text
+    // is before those cells, so the blank cells are written to move past them
+    const CPUCell *last = self->cpu_cells + xlimit - 1;
+    if (xlimit && skip_multiline_non_zero_lines && last->is_multicell && last->y &&
+        rows_continuing_multicell_char(s, self, multicell_char_columns(self->cpu_cells, self->xnum, xlimit - 1), -1, 1))
+        return self->xnum;
+    const CPUCell *below;
+    if (!s->neighbour_row || !s->neighbour_row(s->neighbour_row_ctx, 1, &below) || !below) return xlimit;
+    // The cells at the start of the next line continuing a multiline char
+    // from this line are not written in it, so they are not a char that was wrapped
+    if (below->is_multicell && below->y && continues_multicell_char(self->cpu_cells, below, below->y - 1u)) return self->xnum;
+    const index_type width = below->is_multicell ? multicell_char_columns(below, self->xnum, 0).limit : 1;
+    return self->xnum - xlimit < width ? xlimit : self->xnum;
+}
+
+static void
+finish_ansi_line(const Line *self, ANSILineState *s, bool continues_previous_line, bool continued) {
+    if (continues_previous_line && !s->wrote_text) {
+        // A terminal writing the text is at the end of the line above, which
+        // continues on this line, until text is written for this line, so
+        // that the line break after this line would be written in this line.
+        // So write a space in its first blank cell, the cells before it are
+        // not written, as they continue multiline chars written with the rows
+        // above, and a terminal moves text written over them past them.
+        for (index_type x = 0; x < self->xnum; x++) {
+            if (!self->cpu_cells[x].ch_and_idx && !self->cpu_cells[x].is_multicell) {
+                write_ch_to_ansi_buf(s, ' ');
+                break;
+            }
+        }
+    }
+    s->previous_line_continued = continued;
+}
+
 bool
 line_as_ansi(Line *self, ANSILineState *s, index_type start_at, index_type stop_before, char_type prefix_char, bool skip_multiline_non_zero_lines) {
-    s->limit = MIN(stop_before, xlimit_for_line(self));
+    const bool continued = self->cpu_cells[self->xnum - 1].next_char_was_wrapped;
+    s->limit = MIN(stop_before, continued ? continued_line_limit(self, s, skip_multiline_non_zero_lines) : xlimit_for_line(self));
+    const bool continues_previous_line = s->previous_line_continued && start_at == 0;
+    s->previous_line_continued = false;
+    s->wrote_text = false;
     s->current_multicell_state = NULL;
+    s->skipped_limit = 0;
+    s->skipped_before_line = s->skipped_to_end_of_continued_line && start_at == 0;
+    s->skipped_to_end_of_continued_line = false;
     s->escape_code_written = false;
     if (prefix_char) write_ch_to_ansi_buf(s, prefix_char);
 
@@ -631,32 +859,35 @@ line_as_ansi(Line *self, ANSILineState *s, index_type start_at, index_type stop_
             case OUTPUT_START: write_mark_to_ansi_buf(s, "C"); break;
         }
     }
+    // after the mark, so that output cut at the mark keeps it
+    if (UNLIKELY(s->bidi_prefix)) ansi_bidi_write_prefix(s);
     if (s->limit <= start_at) {
         if (s->output_buf->active_hyperlink_id && start_at == 0 && !self->cpu_cells[0].hyperlink_id) write_hyperlink_to_ansi_buf(s, 0);
+        finish_ansi_line(self, s, continues_previous_line, continued && stop_before >= self->xnum);
         return s->escape_code_written;
     }
 
-    static const GPUCell blank_cell = {0};
-    GPUCell *cell;
-    if (s->prev_gpu_cell == NULL) s->prev_gpu_cell = &blank_cell;
-    const CellAttrs mask_for_sgr = {.val = SGR_MASK};
-
-#define CMP_ATTRS (cell->attrs.val & mask_for_sgr.val) != (s->prev_gpu_cell->attrs.val & mask_for_sgr.val)
-#define CMP(x) (cell->x != s->prev_gpu_cell->x)
+    const CellStyleTable *style_table = line_style_table(self);
+    uint32_t prev_style_idx = UINT32_MAX;
 
     for (s->pos = start_at; s->pos < s->limit; s->pos++) {
         if (s->output_buf->hyperlink_pool) {
             hyperlink_id_type hid = self->cpu_cells[s->pos].hyperlink_id;
             if (hid != s->output_buf->active_hyperlink_id) write_hyperlink_to_ansi_buf(s, hid);
         }
-        cell = &self->gpu_cells[s->pos];
-        if (CMP_ATTRS || CMP(fg) || CMP(bg) || CMP(decoration_fg)) {
-            const char *sgr = cell_as_sgr(cell, s->prev_gpu_cell);
-            if (*sgr) write_sgr_to_ansi_buf(s, sgr);
+        const uint32_t style_idx = self->cpu_cells[s->pos].style_idx;
+        if (style_idx != prev_style_idx) {
+            // consecutive cells usually have the same style
+            prev_style_idx = style_idx;
+            const CellStyle *cs = style_table_get(style_table, style_idx);
+            if (!style_eq(cs, &s->prev_style)) {
+                const char *sgr = style_as_sgr(cs, &s->prev_style);
+                if (*sgr) write_sgr_to_ansi_buf(s, sgr);
+                s->prev_style = *cs;
+            }
         }
 
-        index_type num_cells_to_skip_for_tab = text_in_cell_ansi(s, self->cpu_cells + s->pos, self->text_cache, skip_multiline_non_zero_lines);
-        s->prev_gpu_cell = cell;
+        index_type num_cells_to_skip_for_tab = text_in_cell_ansi(s, self, s->pos, skip_multiline_non_zero_lines);
         const CPUCell *next = self->cpu_cells + s->pos + 1;
         while (num_cells_to_skip_for_tab && s->pos + 1 < s->limit && cell_is_char(next, ' ')) {
             num_cells_to_skip_for_tab--;
@@ -664,19 +895,23 @@ line_as_ansi(Line *self, ANSILineState *s, index_type start_at, index_type stop_
             next++;
         }
     }
+    finish_ansi_line(self, s, continues_previous_line, continued && stop_before >= self->xnum);
     close_multicell(s);
+    // A terminal writing the text of the next line moves the cursor past the cells not written at the end of this line
+    s->skipped_to_end_of_continued_line = s->skipped_limit == self->xnum && self->cpu_cells[self->xnum - 1].next_char_was_wrapped;
     if (s->output_buf->active_hyperlink_id && s->limit < self->xnum && !self->cpu_cells[s->limit].hyperlink_id) write_hyperlink_to_ansi_buf(s, 0);
     return s->escape_code_written;
-#undef CMP_ATTRS
-#undef CMP
 }
 
 static PyObject *
 as_ansi(Line *self, PyObject *a UNUSED) {
 #define as_ansi_doc "Return the line's contents with ANSI (SGR) escape codes for formatting"
+    if (!line_styles_are_valid(self)) return NULL;
     ANSIBuf output = {0};
     ANSILineState s = {.output_buf = &output};
+    ansi_bidi_row_start(&s, self);
     line_as_ansi(self, &s, 0, self->xnum, 0, true);
+    if (s.bidi_open) ansi_bidi_close(&s);
     PyObject *ans = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, output.buf, output.len);
     free(output.buf);
     return ans;
@@ -744,7 +979,7 @@ add_combining_char(Line *self, PyObject *args) {
     text_in_cell(cell, self->text_cache, &lc);
     ensure_space_for_chars(&lc, lc.count + 1);
     lc.chars[lc.count++] = new_char;
-    cell->ch_or_idx = tc_get_or_insert_chars(self->text_cache, &lc);
+    cell->ch_or_idx = tc_get_or_insert_chars_with_glyph(self->text_cache, &lc, cell_registered_glyph(cell, self->text_cache));
     cell->ch_is_idx = true;
     Py_RETURN_NONE;
 }
@@ -760,6 +995,7 @@ set_text(Line *self, PyObject *args) {
     void *buf;
 
     if (!PyArg_ParseTuple(args, "UnnO!", &src, &offset, &sz, &Cursor_Type, &cursor)) return NULL;
+    if (!line_styles_are_valid(self)) return NULL;
     if (PyUnicode_READY(src) != 0) {
         PyErr_NoMemory();
         return NULL;
@@ -771,17 +1007,11 @@ set_text(Line *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Out of bounds offset/sz");
         return NULL;
     }
-    CellAttrs attrs = cursor_to_attrs(cursor);
-    color_type fg = (cursor->sgr.fg & COL_MASK), bg = cursor->sgr.bg & COL_MASK;
-    color_type dfg = cursor->sgr.decoration_fg & COL_MASK;
+    const uint32_t style_idx = style_table_intern_cached(line_style_table(self), &cursor->style, &cursor->style_idx);
 
     for (index_type i = cursor->x; offset < limit && i < self->xnum; i++, offset++) {
-        self->cpu_cells[i] = (CPUCell){0};
+        self->cpu_cells[i] = (CPUCell){.style_idx = style_idx};
         self->cpu_cells[i].ch_or_idx = PyUnicode_READ(kind, buf, offset);
-        self->gpu_cells[i].attrs = attrs;
-        self->gpu_cells[i].fg = fg;
-        self->gpu_cells[i].bg = bg;
-        self->gpu_cells[i].decoration_fg = dfg;
     }
 
     Py_RETURN_NONE;
@@ -795,6 +1025,7 @@ cursor_from(Line *self, PyObject *args) {
     unsigned int x, y = 0;
     Cursor *ans;
     if (!PyArg_ParseTuple(args, "I|I", &x, &y)) return NULL;
+    if (!line_styles_are_valid(self)) return NULL;
     if (x >= self->xnum) {
         PyErr_SetString(PyExc_ValueError, "Out of bounds x");
         return NULL;
@@ -806,19 +1037,15 @@ cursor_from(Line *self, PyObject *args) {
     }
     ans->x = x;
     ans->y = y;
-    attrs_to_cursor(self->gpu_cells[x].attrs, ans);
-    ans->sgr.fg = self->gpu_cells[x].fg;
-    ans->sgr.bg = self->gpu_cells[x].bg;
-    ans->sgr.decoration_fg = self->gpu_cells[x].decoration_fg & COL_MASK;
+    ans->style = *line_cell_style(self, x);
 
     return (PyObject *)ans;
 }
 
 void
 line_clear_text(Line *self, unsigned int at, unsigned int num, char_type ch) {
-    const CPUCell cc = {.ch_or_idx = ch};
     if (at + num > self->xnum) num = self->xnum > at ? self->xnum - at : 0;
-    memset_array(self->cpu_cells + at, cc, num);
+    for (CPUCell *c = self->cpu_cells + at, *limit = c + num; c < limit; c++) *c = (CPUCell){.ch_or_idx = ch, .style_idx = c->style_idx};
 }
 
 static PyObject *
@@ -833,20 +1060,16 @@ clear_text(Line *self, PyObject *args) {
 
 void
 line_apply_cursor(Line *self, const Cursor *cursor, unsigned int at, unsigned int num, bool clear_char) {
-    GPUCell gc = cursor_as_gpu_cell(cursor);
+    const uint32_t style_idx = cursor_style_idx_in(line_style_table(self), cursor);
     if (clear_char) {
 #if BLANK_CHAR != 0
 #error This implementation is incorrect for BLANK_CHAR != 0
 #endif
         if (at + num > self->xnum) { num = at < self->xnum ? self->xnum - at : 0; }
-        memset(self->cpu_cells + at, 0, num * sizeof(CPUCell));
-        memset_array(self->gpu_cells + at, gc, num);
+        fill_blank_cpu_cells(self->cpu_cells + at, num, style_idx);
+        if (self->render_cells) memset(self->render_cells + at, 0, num * sizeof(RenderCell));
     } else {
-        for (index_type i = at; i < self->xnum && i < at + num; i++) {
-            gc.attrs.mark = self->gpu_cells[i].attrs.mark;
-            gc.sprite_idx = self->gpu_cells[i].sprite_idx;
-            memcpy(self->gpu_cells + i, &gc, sizeof(gc));
-        }
+        for (index_type i = at; i < self->xnum && i < at + num; i++) self->cpu_cells[i].style_idx = style_idx;
     }
 }
 
@@ -858,6 +1081,7 @@ apply_cursor(Line *self, PyObject *args) {
     unsigned int at = 0, num = 1;
     int clear_char = 0;
     if (!PyArg_ParseTuple(args, "O!|IIp", &Cursor_Type, &cursor, &at, &num, &clear_char)) return NULL;
+    if (!line_styles_are_valid(self)) return NULL;
     line_apply_cursor(self, cursor, at, num, clear_char & 1);
     Py_RETURN_NONE;
 }
@@ -874,10 +1098,11 @@ resolve_color(const ColorProfile *cp, color_type val, color_type defval) {
 bool
 colors_for_cell(Line *self, const ColorProfile *cp, index_type *x, color_type *fg, color_type *bg, bool *reversed) {
     if (*x >= self->xnum) return false;
-    while (self->cpu_cells[*x].is_multicell && self->cpu_cells[*x].x && *x) (*x)--;
-    *fg = resolve_color(cp, self->gpu_cells[*x].fg, *fg);
-    *bg = resolve_color(cp, self->gpu_cells[*x].bg, *bg);
-    if (self->gpu_cells[*x].attrs.reverse) {
+    *x = multicell_char_columns(self->cpu_cells, self->xnum, *x).start;
+    const CellStyle *st = line_cell_style(self, *x);
+    *fg = resolve_color(cp, st->fg, *fg);
+    *bg = resolve_color(cp, st->bg, *bg);
+    if (st->attrs.reverse) {
         color_type t = *fg;
         *fg = *bg;
         *bg = t;
@@ -899,21 +1124,17 @@ line_get_char(Line *self, index_type at) {
 
 static void
 line_set_char(Line *self, unsigned int at, uint32_t ch, Cursor *cursor, hyperlink_id_type hyperlink_id) {
-    GPUCell *g = self->gpu_cells + at;
-    if (cursor != NULL) {
-        g->attrs = cursor_to_attrs(cursor);
-        g->fg = cursor->sgr.fg & COL_MASK;
-        g->bg = cursor->sgr.bg & COL_MASK;
-        g->decoration_fg = cursor->sgr.decoration_fg & COL_MASK;
-    }
+    CellStyleTable *t = line_style_table(self);
     CPUCell *c = self->cpu_cells + at;
+    CellStyle st = cursor ? cursor->style : *style_table_get(t, c->style_idx);
     *c = (CPUCell){0};
     cell_set_char(c, ch);
     c->hyperlink_id = hyperlink_id;
     if (OPT(underline_hyperlinks) == UNDERLINE_ALWAYS && hyperlink_id) {
-        g->decoration_fg = ((OPT(url_color) & COL_MASK) << 8) | 2;
-        g->attrs.decoration = OPT(url_style);
+        st.decoration_fg = ((OPT(url_color) & COL_MASK) << 8) | 2;
+        st.attrs.decoration = OPT(url_style);
     }
+    c->style_idx = style_table_intern(t, &st);
 }
 
 static PyObject *
@@ -927,6 +1148,7 @@ set_char(Line *self, PyObject *args) {
     unsigned int hyperlink_id = 0;
 
     if (!PyArg_ParseTuple(args, "IC|IO!I", &at, &ch, &width, &Cursor_Type, &cursor, &hyperlink_id)) return NULL;
+    if (!line_styles_are_valid(self)) return NULL;
     if (at >= self->xnum) {
         PyErr_SetString(PyExc_ValueError, "Out of bounds");
         return NULL;
@@ -945,7 +1167,8 @@ set_attribute(Line *self, PyObject *args) {
     unsigned int val;
     char *which;
     if (!PyArg_ParseTuple(args, "sI", &which, &val)) return NULL;
-    if (!set_named_attribute_on_line(self->gpu_cells, which, val, self->xnum)) {
+    if (!line_styles_are_valid(self)) return NULL;
+    if (!set_named_attribute_on_line(line_style_table(self), self->cpu_cells, self->render_cells, which, val, self->xnum)) {
         PyErr_SetString(PyExc_KeyError, "Unknown cell attribute");
         return NULL;
     }
@@ -978,7 +1201,7 @@ decoration_as_sgr(uint8_t decoration) {
 
 
 const char *
-cell_as_sgr(const GPUCell *cell, const GPUCell *prev) {
+style_as_sgr(const CellStyle *cell, const CellStyle *prev) {
     static char buf[128];
 #define SZ sizeof(buf) - (p - buf) - 2
 #define P(s)                    \
@@ -1028,14 +1251,24 @@ __len__(PyObject *self) {
 
 static int
 __eq__(Line *a, Line *b) {
-    return a->xnum == b->xnum && memcmp(a->cpu_cells, b->cpu_cells, sizeof(CPUCell) * a->xnum) == 0 &&
-           memcmp(a->gpu_cells, b->gpu_cells, sizeof(GPUCell) * a->xnum) == 0;
+    if (a->xnum != b->xnum) return false;
+    if (a->text_cache == b->text_cache) return memcmp(a->cpu_cells, b->cpu_cells, sizeof(CPUCell) * a->xnum) == 0;
+    // Lines from different screens, compare styles by value
+    const CellStyleTable *ta = line_style_table(a), *tb = line_style_table(b);
+    for (index_type x = 0; x < a->xnum; x++) {
+        CPUCell ca = a->cpu_cells[x], cb = b->cpu_cells[x];
+        if (!style_eq(style_table_get(ta, ca.style_idx), style_table_get(tb, cb.style_idx))) return false;
+        ca.style_idx = 0;
+        cb.style_idx = 0;
+        if (memcmp(&ca, &cb, sizeof(ca)) != 0) return false;
+    }
+    return true;
 }
 
 bool
 line_has_mark(Line *line, uint16_t mark) {
     for (index_type x = 0; x < line->xnum; x++) {
-        const uint16_t m = line->gpu_cells[x].attrs.mark;
+        const uint16_t m = line->render_cells ? line->render_cells[x].mark : 0;
         if (m && (!mark || mark == m)) return true;
     }
     return false;
@@ -1052,7 +1285,7 @@ report_marker_error(PyObject *marker) {
 static void
 apply_mark(Line *line, const uint16_t mark, index_type *cell_pos, unsigned int *match_pos) {
 #define MARK \
-    { line->gpu_cells[x].attrs.mark = mark; }
+    { line->render_cells[x].mark = mark; }
     index_type x = *cell_pos;
     MARK;
     (*match_pos)++;
@@ -1105,27 +1338,50 @@ apply_marker(PyObject *marker, Line *line, const PyObject *text) {
         while (x < line->xnum && match_pos <= r) { apply_mark(line, am, &x, &match_pos); }
     }
     Py_DECREF(iter);
-    while (x < line->xnum) line->gpu_cells[x++].attrs.mark = 0;
+    while (x < line->xnum) line->render_cells[x++].mark = 0;
     if (PyErr_Occurred()) report_marker_error(marker);
 }
 
 void
 mark_text_in_line(PyObject *marker, Line *line, ANSIBuf *buf) {
+    if (!line->render_cells) return; // marks are render data
     if (!marker) {
-        for (index_type i = 0; i < line->xnum; i++) line->gpu_cells[i].attrs.mark = 0;
+        for (index_type i = 0; i < line->xnum; i++) line->render_cells[i].mark = 0;
         return;
     }
     PyObject *text = line_as_unicode(line, false, buf);
     if (PyUnicode_GET_LENGTH(text) > 0) {
         apply_marker(marker, line, text);
     } else {
-        for (index_type i = 0; i < line->xnum; i++) line->gpu_cells[i].attrs.mark = 0;
+        for (index_type i = 0; i < line->xnum; i++) line->render_cells[i].mark = 0;
     }
     Py_DECREF(text);
 }
 
+// The rows around the line being written by as_text_generic(), see ANSILineState
+typedef struct GenericNeighbourRows {
+    void *container;
+    container_row_func *row_cells;
+    int y;
+} GenericNeighbourRows;
+
+static bool
+generic_neighbour_row(void *ctx, int dy, const CPUCell **cells) {
+    const GenericNeighbourRows *r = ctx;
+    return r->row_cells(r->container, r->y + dy, cells);
+}
+
 PyObject *
-as_text_generic(PyObject *args, void *container, get_line_func get_line, index_type lines, ANSIBuf *ansibuf, bool add_trailing_newline) {
+as_text_generic(
+    PyObject *args,
+    void *container,
+    get_line_func get_line,
+    container_row_func *row_cells,
+    index_type lines,
+    ANSIBuf *ansibuf,
+    bool add_trailing_newline,
+    ansi_bidi_above_func *bidi_above,
+    bool continues_previous) {
 #define APPEND(x)                                                           \
     {                                                                       \
         PyObject *retval = PyObject_CallFunctionObjArgs(callback, x, NULL); \
@@ -1144,16 +1400,22 @@ as_text_generic(PyObject *args, void *container, get_line_func get_line, index_t
         Py_DECREF(retval);                                                  \
     }
     PyObject *callback;
-    int as_ansi = 0, insert_wrap_markers = 0;
-    if (!PyArg_ParseTuple(args, "O|pp", &callback, &as_ansi, &insert_wrap_markers)) return NULL;
+    // continues_previous: the output is appended to that of the lines above, so a bidi paragraph it opened stays open, see
+    // ansi_bidi_continue(). continued_by_next: the output of the lines below is appended to it, so a paragraph they continue is
+    // left open.
+    int as_ansi = 0, insert_wrap_markers = 0, continues_previous_arg = 0, continued_by_next = 0;
+    if (!PyArg_ParseTuple(args, "O|pppp", &callback, &as_ansi, &insert_wrap_markers, &continues_previous_arg, &continued_by_next)) return NULL;
     PyObject *t = NULL;
     RAII_PyObject(nl, PyUnicode_FromString("\n"));
     RAII_PyObject(cr, PyUnicode_FromString("\r"));
     RAII_PyObject(sgr_reset, PyUnicode_FromString("\x1b[m"));
     if (nl == NULL || cr == NULL || sgr_reset == NULL) return NULL;
-    ANSILineState s = {.output_buf = ansibuf};
+    GenericNeighbourRows neighbours = {.container = container, .row_cells = row_cells};
+    ANSILineState s = {.output_buf = ansibuf, .neighbour_row = generic_neighbour_row, .neighbour_row_ctx = &neighbours};
     ansibuf->active_hyperlink_id = 0;
-    bool need_newline = false;
+    // before any line is got, as the lines may be views that reading the lines above changes
+    if (as_ansi && bidi_above && lines) ansi_bidi_continue(&s, bidi_above(container), continues_previous || continues_previous_arg);
+    bool need_newline = false, last_continued = false;
     for (index_type y = 0; y < lines; y++) {
         Line *line = get_line(container, y);
         if (!line) {
@@ -1168,16 +1430,45 @@ as_text_generic(PyObject *args, void *container, get_line_func get_line, index_t
             // pretty sad performance wise, but I guess it will remain as it
             // makes writing pagers easier.
             // see https://github.com/kovidgoyal/kitty/issues/2381
-            s.prev_gpu_cell = NULL;
-            line_as_ansi(line, &s, 0, line->xnum, 0, true);
+            zero_at_ptr(&s.prev_style);
+            ansi_bidi_row_start(&s, line);
+            neighbours.y = (int)y;
+            if (!y && (continues_previous || continues_previous_arg)) {
+                // The output continues that of the line above, which can
+                // continue on this line, and end with cells not written, as
+                // they continue a multiline char written with the rows above it
+                const CPUCell *above, *above2;
+                s.previous_line_continued = generic_neighbour_row(&neighbours, -1, &above) && above && above[line->xnum - 1].next_char_was_wrapped;
+                if (s.previous_line_continued) {
+                    const CPUCell *last = above + line->xnum - 1;
+                    // rows that are not known are assumed to continue the char, as in line_as_ansi()
+                    s.skipped_to_end_of_continued_line =
+                        last->is_multicell && last->y &&
+                        (!generic_neighbour_row(&neighbours, -2, &above2) || (above2 && continues_multicell_char(above2 + line->xnum - 1, last, last->y - 1u)));
+                }
+            }
+            // The rows above the first line are written before it only when the output continues theirs
+            line_as_ansi(line, &s, 0, line->xnum, 0, y > 0 || continues_previous || continues_previous_arg);
+            // the paragraph is cut by the end of the lines unless the output below continues it
+            ansi_bidi_row_end(&s, line->cpu_cells[line->xnum - 1].next_char_was_wrapped && (y + 1 < lines || continued_by_next));
             t = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, ansibuf->buf, ansibuf->len);
             if (t && ansibuf->len > 0) APPEND(sgr_reset);
         } else {
-            t = line_as_unicode(line, false, ansibuf);
+            neighbours.y = (int)y;
+            // As for ANSI text, the rows above the first line are written before it only when the output continues theirs
+            t = line_as_unicode_with_rows(line, false, y > 0 || continues_previous || continues_previous_arg, generic_neighbour_row, &neighbours, ansibuf);
         }
         APPEND_AND_DECREF(t);
         if (insert_wrap_markers) APPEND(cr);
-        need_newline = !line->cpu_cells[line->xnum - 1].next_char_was_wrapped;
+        last_continued = line->cpu_cells[line->xnum - 1].next_char_was_wrapped;
+        need_newline = !last_continued;
+    }
+    // A paragraph cut by a line that could not be got
+    if (s.bidi_open && !(continued_by_next && last_continued)) {
+        ansibuf->len = 0;
+        ansi_bidi_close(&s);
+        t = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, ansibuf->buf, ansibuf->len);
+        APPEND_AND_DECREF(t);
     }
     if (need_newline && add_trailing_newline) APPEND(nl);
     if (ansibuf->active_hyperlink_id) {
@@ -1236,7 +1527,17 @@ alloc_line(TextCache *tc) {
     return ans;
 }
 
-RICHCMP(Line)
+static PyObject *
+richcmp(PyObject *obj1, PyObject *obj2, int op) {
+    // Like RICHCMP() but fails for copies whose formatting is no longer valid
+    if (op != Py_EQ && op != Py_NE) Py_RETURN_NOTIMPLEMENTED;
+    if (!PyObject_TypeCheck(obj1, &Line_Type) || !PyObject_TypeCheck(obj2, &Line_Type)) Py_RETURN_FALSE;
+    Line *a = (Line *)obj1, *b = (Line *)obj2;
+    if (!line_styles_are_valid(a) || !line_styles_are_valid(b)) return NULL;
+    const bool eq = __eq__(a, b);
+    return Py_NewRef((op == Py_EQ) == eq ? Py_True : Py_False);
+}
+
 INIT_TYPE(Line)
 // }}}
 
@@ -1245,11 +1546,13 @@ copy_char(Line *self, PyObject *args) {
     unsigned int src, dest;
     Line *to;
     if (!PyArg_ParseTuple(args, "IO!I", &src, &Line_Type, &to, &dest)) return NULL;
+    if (!line_styles_are_valid(self) || !line_styles_are_valid(to)) return NULL;
     if (src >= self->xnum || dest >= to->xnum) {
         PyErr_SetString(PyExc_ValueError, "Out of bounds");
         return NULL;
     }
     COPY_CELL(self, src, to, dest);
+    if (self->text_cache != to->text_cache) remap_style_idx_range(line_style_table(to), line_style_table(self), to->cpu_cells + dest, 1);
     Py_RETURN_NONE;
 }
 

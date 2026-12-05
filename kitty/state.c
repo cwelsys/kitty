@@ -6,6 +6,7 @@
  */
 
 #include "cleanup.h"
+#include "gpu.h"
 #include "dnd.h"
 #include "options/to-c-generated.h"
 #include <math.h>
@@ -422,11 +423,8 @@ set_os_window_title_from_window(Window *w, OSWindow *os_window) {
 void
 update_os_window_title(OSWindow *os_window) {
     if (os_window->num_tabs) {
-        Tab *tab = os_window->tabs + os_window->active_tab;
-        if (tab->num_windows) {
-            Window *w = tab->windows + tab->active_window;
-            set_os_window_title_from_window(w, os_window);
-        }
+        Window *w = title_window_for_tab(os_window->tabs + os_window->active_tab);
+        if (w) set_os_window_title_from_window(w, os_window);
     }
 }
 
@@ -544,6 +542,9 @@ cell_size_differs(const OSWindow *os_window, const Screen *screen) {
 static void
 resize_screen(OSWindow *os_window, Screen *screen, bool has_graphics) {
     if (screen) {
+        // Scroll offsets are in pixels so the regions are invalid with a new cell size
+        if (screen->cell_size.height != os_window->fonts_data->fcm.cell_height || screen->cell_size.width != os_window->fonts_data->fcm.cell_width)
+            screen_smooth_scroll_remove_all(screen);
         screen->cell_size.width = os_window->fonts_data->fcm.cell_width;
         screen->cell_size.height = os_window->fonts_data->fcm.cell_height;
         screen_dirty_sprite_positions(screen);
@@ -627,6 +628,9 @@ destroy_os_window_item(OSWindow *w) {
     if (w->persist_fbo_id) free_framebuffer(&w->persist_fbo_id);
     free(w->pointer_map.data);
     zero_at_ptr(&w->pointer_map);
+    if (w->shader_windows.texture) free_texture(&w->shader_windows.texture);
+    free(w->shader_windows.uploaded);
+    zero_at_ptr(&w->shader_windows);
 }
 
 bool
@@ -669,6 +673,8 @@ set_active_tab(id_type os_window_id, unsigned int idx) {
     WITH_OS_WINDOW(os_window_id)
     os_window->active_tab = idx;
     os_window->needs_render = true;
+    // The window under the mouse changes
+    os_window->needs_mouse_hover_update = true;
     // Animations are only scanned in windows of the active tab, so if the
     // previously active tab had none, scanning stopped and must be restarted
     // for the newly active tab, see https://github.com/kovidgoyal/kitty/issues/10894
@@ -678,8 +684,9 @@ set_active_tab(id_type os_window_id, unsigned int idx) {
 }
 
 static void
-set_active_window(id_type os_window_id, id_type tab_id, id_type window_id) {
+set_active_window(id_type os_window_id, id_type tab_id, id_type window_id, id_type title_window_id) {
     WITH_TAB(os_window_id, tab_id)
+    tab->title_window_id = title_window_id;
     tab->active_window = 0;
     for (unsigned w = 0; w < tab->num_windows; w++) {
         if (tab->windows[w].id == window_id) {
@@ -774,6 +781,7 @@ pyset_borders_rects(PyObject *self UNUSED, PyObject *args) {
     // window, so ensure it is re-rendered.
     osw->needs_render = true;
     br->num_border_rects = PyList_GET_SIZE(rects);
+    br->num_base_rects = br->num_border_rects;
     br->num_rounded_rects = 0;
     ensure_space_for(br, rect_buf, BorderRect, br->num_border_rects + 1, capacity, 32, false);
     for (unsigned i = 0; i < br->num_border_rects; i++) {
@@ -782,8 +790,42 @@ pyset_borders_rects(PyObject *self UNUSED, PyObject *args) {
         long long border_type;
         BorderRect *r = br->rect_buf + i;
         int horizontal, render, left, top, right, bottom;
-        if (!PyArg_ParseTuple(pr, "iiiikLppII", &left, &top, &right, &bottom, &color, &border_type, &horizontal, &render, &r->radius, &r->thickness))
+        int is_frame;
+        unsigned long shadow_color;
+        if (!PyArg_ParseTuple(
+                pr,
+                "iiiikLppIIKpIiiiiIiikf",
+                &left,
+                &top,
+                &right,
+                &bottom,
+                &color,
+                &border_type,
+                &horizontal,
+                &render,
+                &r->radius,
+                &r->thickness,
+                &r->owner,
+                &is_frame,
+                &r->style,
+                &r->hole.left,
+                &r->hole.top,
+                &r->hole.right,
+                &r->hole.bottom,
+                &r->shadow_blur,
+                &r->shadow_dx,
+                &r->shadow_dy,
+                &shadow_color,
+                &r->shadow_opacity))
             return NULL;
+        r->is_frame = is_frame;
+        r->shadow_color = shadow_color & 0xffffff;
+        if (r->owner) {
+            if (i < br->num_base_rects) br->num_base_rects = i;
+        } else if (br->num_base_rects < i) {
+            PyErr_SetString(PyExc_ValueError, "The rects of floating windows must come after all other rects");
+            return NULL;
+        }
         // Borders can extend past the edges of the OS window, for instance when
         // a window's margin is smaller than its border, so clip them to it.
         const int vw = (int)osw->viewport_width, vh = (int)osw->viewport_height;
@@ -794,13 +836,108 @@ pyset_borders_rects(PyObject *self UNUSED, PyObject *args) {
         r->left = gl_pos_x(r->px.left, osw->viewport_width);
         r->top = gl_pos_y(r->px.top, osw->viewport_height);
         r->right = r->left + gl_size(r->px.right - r->px.left, osw->viewport_width);
-        r->bottom = r->top - gl_size(r->px.bottom - r->px.top, osw->viewport_height);
+        r->bottom = r->top + gl_size(r->px.bottom - r->px.top, osw->viewport_height);
         r->color = color;
         r->border_type = border_type;
         r->horizontal = horizontal;
-        if (r->radius && r->thickness) br->num_rounded_rects++;
+        if ((r->radius && r->thickness) || r->is_frame) br->num_rounded_rects++;
         if (!render) r->left = r->top = r->right = r->bottom = -2.f;
     }
+    END_WITH_TAB
+    Py_RETURN_NONE;
+}
+
+
+static bool
+sort_windows_by_stacking_order(Tab *tab) {
+    // Stable insertion sort by float_z, the array is already sorted in the
+    // common case. The active window is tracked by id, as it is stored as an
+    // index. Returns true if any window was moved.
+    const id_type active_window_id = tab->active_window < tab->num_windows ? tab->windows[tab->active_window].id : 0;
+    bool moved = false;
+    for (unsigned i = 1; i < tab->num_windows; i++) {
+        if (tab->windows[i - 1].float_z <= tab->windows[i].float_z) continue;
+        Window tmp = tab->windows[i];
+        unsigned j = i;
+        while (j > 0 && tab->windows[j - 1].float_z > tmp.float_z) {
+            tab->windows[j] = tab->windows[j - 1];
+            j--;
+        }
+        tab->windows[j] = tmp;
+        moved = true;
+    }
+    if (moved) {
+        for (unsigned w = 0; w < tab->num_windows; w++) {
+            if (tab->windows[w].id == active_window_id) {
+                tab->active_window = w;
+                break;
+            }
+        }
+    }
+    return moved;
+}
+
+static PyObject *
+pytest_sort_windows_by_stacking_order(PyObject *self UNUSED, PyObject *args) {
+    // Sort windows given as a sequence of (window_id, float_z) with the
+    // specified active window index. Returns the window ids in their new order
+    // and the new active window index.
+    PyObject *spec;
+    unsigned active_window;
+    if (!PyArg_ParseTuple(args, "OI", &spec, &active_window)) return NULL;
+    RAII_PyObject(seq, PySequence_Fast(spec, "windows must be a sequence"));
+    if (!seq) return NULL;
+    const Py_ssize_t num = PySequence_Fast_GET_SIZE(seq);
+    RAII_ALLOC(Window, windows, calloc(MAX(1, num), sizeof(Window)));
+    if (!windows) return PyErr_NoMemory();
+    for (Py_ssize_t i = 0; i < num; i++) {
+        if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(seq, i), "KI", &windows[i].id, &windows[i].float_z)) return NULL;
+    }
+    Tab tab = {.windows = windows, .num_windows = (unsigned)num, .active_window = active_window};
+    sort_windows_by_stacking_order(&tab);
+    RAII_PyObject(ids, PyTuple_New(num));
+    if (!ids) return NULL;
+    for (Py_ssize_t i = 0; i < num; i++) {
+        PyObject *x = PyLong_FromUnsignedLongLong(windows[i].id);
+        if (!x) return NULL;
+        PyTuple_SET_ITEM(ids, i, x);
+    }
+    return Py_BuildValue("OI", ids, tab.active_window);
+}
+
+static PyObject *
+pyset_floating_windows(PyObject *self UNUSED, PyObject *args) {
+    // Set the floating windows of a tab, in stacking order, bottommost first,
+    // as a sequence of (window_id, opacity). All other windows are not
+    // floating. The windows array is kept sorted by stacking order, so that
+    // floating windows are drawn after the other windows and are found first
+    // when searching for the window under the mouse from the end of the array.
+    id_type os_window_id, tab_id, modal_window_id = 0;
+    PyObject *floats;
+    if (!PyArg_ParseTuple(args, "KKO|K", &os_window_id, &tab_id, &floats, &modal_window_id)) return NULL;
+    RAII_PyObject(seq, PySequence_Fast(floats, "floats must be a sequence"));
+    if (!seq) return NULL;
+    const Py_ssize_t num = PySequence_Fast_GET_SIZE(seq);
+    WITH_TAB(os_window_id, tab_id)
+    for (unsigned w = 0; w < tab->num_windows; w++) tab->windows[w].float_z = 0;
+    for (Py_ssize_t i = 0; i < num; i++) {
+        id_type window_id;
+        float opacity;
+        if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(seq, i), "Kf", &window_id, &opacity)) return NULL;
+        for (unsigned w = 0; w < tab->num_windows; w++) {
+            if (tab->windows[w].id == window_id) {
+                tab->windows[w].float_z = (unsigned)i + 1;
+                tab->windows[w].float_opacity = MAX(0.f, MIN(opacity, 1.f));
+                break;
+            }
+        }
+    }
+    if (sort_windows_by_stacking_order(tab)) osw->needs_mouse_hover_update = true;
+    if (tab->modal_window_id != modal_window_id) {
+        tab->modal_window_id = modal_window_id;
+        osw->needs_mouse_hover_update = true;
+    }
+    osw->needs_render = true;
     END_WITH_TAB
     Py_RETURN_NONE;
 }
@@ -1123,6 +1260,22 @@ PYWRAP0(last_focused_os_window_id) { return PyLong_FromUnsignedLongLong(last_foc
 
 PYWRAP0(current_focused_os_window_id) { return PyLong_FromUnsignedLongLong(current_focused_os_window_id()); }
 
+PYWRAP1(seconds_since_last_user_input) {
+    id_type window_id = PyLong_AsUnsignedLongLong(args);
+    if (PyErr_Occurred()) return NULL;
+    Window *w = window_for_window_id(window_id);
+    if (!w || !w->last_user_input_at) return PyFloat_FromDouble(-1);
+    return PyFloat_FromDouble(monotonic_t_to_s_double(monotonic() - w->last_user_input_at));
+}
+
+PYWRAP1(is_os_window_focused) {
+    id_type os_window_id = PyLong_AsUnsignedLongLong(args);
+    if (PyErr_Occurred()) return NULL;
+    OSWindow *w = os_window_for_id(os_window_id);
+    if (w && w->is_focused) Py_RETURN_TRUE;
+    Py_RETURN_FALSE;
+}
+
 
 PYWRAP1(handle_for_window_id) {
     id_type os_window_id;
@@ -1361,17 +1514,31 @@ PYWRAP0(application_logout_requested_at) {
 
 PYWRAP1(focus_os_window) {
     id_type os_window_id;
-    int also_raise = 1;
+    int also_raise = 1, force = 0;
     const char *activation_token = NULL;
-    PA("K|pz", &os_window_id, &also_raise, &activation_token);
+    PA("K|pzp", &os_window_id, &also_raise, &activation_token, &force);
     WITH_OS_WINDOW(os_window_id)
-    if (!os_window->is_focused || (activation_token && activation_token[0])) focus_os_window(os_window, also_raise, activation_token);
+    // force is needed when the OS window might not actually have focus, even
+    // though it is marked focused, for instance, while the window manager has
+    // yet to focus a newly created OS window
+    if (force || !os_window->is_focused || (activation_token && activation_token[0])) focus_os_window(os_window, also_raise, activation_token);
     Py_RETURN_TRUE;
     END_WITH_OS_WINDOW
     Py_RETURN_FALSE;
 }
 
 PYWRAP1(run_with_activation_token) {
+    PyObject *callback;
+    unsigned long long requested_os_window_id = 0;
+    if (!PyArg_ParseTuple(args, "O|K", &callback, &requested_os_window_id)) return NULL;
+    args = callback;
+    if (requested_os_window_id) {
+        // Get the token for the specified OS window, it must have keyboard focus
+        OSWindow *os_window = os_window_for_id(requested_os_window_id);
+        if (!os_window || !os_window->is_focused) Py_RETURN_FALSE;
+        run_with_activation_token_in_os_window(os_window, args);
+        Py_RETURN_TRUE;
+    }
     for (size_t o = 0; o < global_state.num_os_windows; o++) {
         OSWindow *os_window = global_state.os_windows + o;
         if (os_window->is_focused) {
@@ -1491,6 +1658,7 @@ PYWRAP1(set_window_render_data) {
 
     WITH_WINDOW(os_window_id, tab_id, window_id);
     init_window_render_data(&window->render_data, g, screen);
+    osw->needs_mouse_hover_update = true;
     window->size_mismatch_padding.left = cl;
     window->size_mismatch_padding.top = ct;
     window->size_mismatch_padding.right = cr;
@@ -1508,6 +1676,7 @@ PYWRAP1(update_window_visibility) {
     WITH_WINDOW(os_window_id, tab_id, window_id);
     bool was_visible = window->visible & 1;
     window->visible = visible & 1;
+    if (was_visible != window->visible) osw->needs_mouse_hover_update = true;
     if (!was_visible && window->visible) global_state.check_for_active_animated_images = true;
     if (window->render_data.screen) {
         screen_visibility_changed(window->render_data.screen, is_os_window_potentially_visible(osw) && t == osw->active_tab && window->visible);
@@ -1703,6 +1872,7 @@ PYWRAP0(apply_options_update) {
         get_platform_dependent_config_values(os_window->handle);
         os_window->background_opacity.alpha = OPT(background_opacity);
         set_os_window_chrome(os_window);
+        apply_render_interval_to_os_window(os_window);
         if (!os_window->redraw_count) os_window->redraw_count++;
         for (size_t t = 0; t < os_window->num_tabs; t++) {
             Tab *tab = os_window->tabs + t;
@@ -1781,27 +1951,10 @@ PYWRAP1(update_tab_bar_edge_colors) {
     PA("K|p", &os_window_id, &is_vertical);
     WITH_OS_WINDOW(os_window_id)
     Screen *screen = os_window->tab_bar_render_data.screen;
-    if (screen) {
-        bool left_is_default = true, right_is_default = true;
-        bool ok;
-        if (!is_vertical) {
-            ok = get_line_edge_colors_at_row(
-                screen, screen->cursor->y, &os_window->tab_bar_edge_color.left, &os_window->tab_bar_edge_color.right, &left_is_default, &right_is_default);
-        } else {
-            color_type top_color = 0, bottom_color = 0;
-            bool top_is_default = true, bottom_is_default = true;
-            // For vertical bars we only need the left-edge color of each row (the
-            // right-edge output is unused since tabs span the full row width).
-            ok = get_line_edge_colors_at_row(screen, 0, &top_color, NULL, &top_is_default, NULL) &&
-                 get_line_edge_colors_at_row(screen, screen->lines - 1, &bottom_color, NULL, &bottom_is_default, NULL);
-            if (ok) {
-                os_window->tab_bar_edge_color.left = top_color;
-                os_window->tab_bar_edge_color.right = bottom_color;
-                left_is_default = top_is_default;
-                right_is_default = bottom_is_default;
-            }
-        }
-        if (ok) { return Py_BuildValue("OO", left_is_default ? Py_True : Py_False, right_is_default ? Py_True : Py_False); }
+    bool start_is_default, end_is_default;
+    if (screen && get_screen_edge_colors(
+                      screen, is_vertical, &os_window->tab_bar_edge_color.left, &os_window->tab_bar_edge_color.right, &start_is_default, &end_is_default)) {
+        return Py_BuildValue("OO", start_is_default ? Py_True : Py_False, end_is_default ? Py_True : Py_False);
     }
     END_WITH_OS_WINDOW
     Py_RETURN_NONE;
@@ -2100,7 +2253,7 @@ PYWRAP0(current_os_window) {
 TWO_ID(remove_tab)
 KI(set_active_tab)
 K(mark_os_window_dirty)
-KKK(set_active_window)
+KKKK(set_active_window)
 KII(swap_tabs)
 KKKK(set_redirect_keys_to_overlay)
 
@@ -2200,6 +2353,8 @@ static PyMethodDef module_methods[] = {
     MW(next_window_id, METH_NOARGS),
     MW(last_focused_os_window_id, METH_NOARGS),
     MW(current_focused_os_window_id, METH_NOARGS),
+    MW(is_os_window_focused, METH_O),
+    MW(seconds_since_last_user_input, METH_O),
     MW(set_options, METH_VARARGS),
     MW(get_options, METH_NOARGS),
     MW(click_mouse_url, METH_VARARGS),
@@ -2229,6 +2384,8 @@ static PyMethodDef module_methods[] = {
     MW(swap_tabs, METH_VARARGS),
     MW(reorder_tabs, METH_VARARGS),
     MW(set_borders_rects, METH_VARARGS),
+    MW(set_floating_windows, METH_VARARGS),
+    MW(test_sort_windows_by_stacking_order, METH_VARARGS),
     MW(set_tab_bar_render_data, METH_VARARGS),
     MW(set_window_title_bar_render_data, METH_VARARGS),
     MW(set_window_render_data, METH_VARARGS),
@@ -2246,7 +2403,7 @@ static PyMethodDef module_methods[] = {
     MW(focus_os_window, METH_VARARGS),
     MW(mark_tab_bar_dirty, METH_VARARGS),
     MW(is_tab_bar_visible, METH_VARARGS),
-    MW(run_with_activation_token, METH_O),
+    MW(run_with_activation_token, METH_VARARGS),
     MW(change_background_opacity, METH_VARARGS),
     MW(background_opacity_of, METH_O),
     MW(update_window_visibility, METH_VARARGS),

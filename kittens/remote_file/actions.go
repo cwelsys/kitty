@@ -3,14 +3,25 @@
 package remote_file
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"hash"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/kovidgoyal/kitty/tools/utils"
 	"github.com/kovidgoyal/kitty/tools/utils/shlex"
+
+	"golang.org/x/sys/unix"
 )
 
 type ControlMaster struct {
@@ -18,6 +29,7 @@ type ControlMaster struct {
 	remote_path     string
 	tdir            string
 	keep_local_copy bool
+	last_synced     hash.Hash
 	Dest            string
 	LastErrorLog    string
 }
@@ -74,25 +86,263 @@ func (m *ControlMaster) IsAlive() bool {
 	return exec.Command(argv[0], argv[1:]...).Run() == nil
 }
 
-func (m *ControlMaster) Download() error {
+// create_staging_file creates a file next to dest to stage a download, named
+// after dest so that any stray file can be identified. Unlike os.CreateTemp,
+// it creates the file with mode 0666 so that the user's umask applies, giving
+// it the same permissions as a newly created destination.
+func create_staging_file(dest string) (*os.File, error) {
+	for {
+		f, err := os.OpenFile(utils.AtomicTempName(dest), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
+		if !errors.Is(err, fs.ErrExist) {
+			return f, err
+		}
+	}
+}
+
+// remove_on_signal arranges for path to be removed if the process is
+// terminated by SIGINT, SIGTERM or SIGHUP, which would otherwise skip deferred
+// cleanup, before re-raising the signal. The returned function cancels this.
+func remove_on_signal(path string) (cancel func()) {
+	var sigs []os.Signal
+	for _, sig := range []os.Signal{unix.SIGINT, unix.SIGTERM, unix.SIGHUP} {
+		if !signal.Ignored(sig) {
+			sigs = append(sigs, sig)
+		}
+	}
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, sigs...)
+	done, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		select {
+		case sig := <-ch:
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				fmt.Fprintln(os.Stderr, "Failed to remove partial download:", err)
+			}
+			signal.Reset(sig)
+			if err := unix.Kill(os.Getpid(), sig.(syscall.Signal)); err != nil {
+				fmt.Fprintln(os.Stderr, "Failed to re-raise signal:", err)
+				os.Exit(1)
+			}
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(ch)
+		close(done)
+		<-finished
+	}
+}
+
+// can_replace reports whether existing can be replaced by renaming staged, a
+// new file in the same directory, over it without losing anything: its inode
+// identity (hard links), ownership, extended attributes, ACLs and file flags.
+func can_replace(existing, staged *os.File) (bool, error) {
+	est, err := existing.Stat()
+	if err != nil {
+		return false, err
+	}
+	sst, err := staged.Stat()
+	if err != nil {
+		return false, err
+	}
+	e, eok := est.Sys().(*syscall.Stat_t)
+	s, sok := sst.Sys().(*syscall.Stat_t)
+	if !est.Mode().IsRegular() || !eok || !sok || e.Nlink != 1 || e.Uid != s.Uid || e.Gid != s.Gid {
+		return false, nil
+	}
+	return preserved_by_replacing(existing, staged)
+}
+
+// failure_recorder records the first error from writing to w, as exec.Cmd
+// reports such errors poorly, for instance as a broken pipe from the child.
+type failure_recorder struct {
+	w   io.Writer
+	err error
+}
+
+func (r *failure_recorder) Write(p []byte) (n int, err error) {
+	if n, err = r.w.Write(p); err != nil && r.err == nil {
+		r.err = err
+	}
+	return
+}
+
+// Download copies the remote file to m.Dest. The destination is not modified
+// unless the download succeeds. Normally the download is staged next to the
+// destination and atomically renamed into place. When that would lose
+// something, because the destination is not a regular file, has other hard
+// links, a different owner, extended attributes, ACLs or file flags (or
+// always, on platforms where these cannot be checked), or because its
+// directory is not writable, it is instead written in place once the
+// download is complete. In that case, an error while writing locally, such as running out
+// of disk space, can leave the destination partially written.
+func (m *ControlMaster) Download() (err error) {
+	defer func() {
+		if err != nil && m.LastErrorLog == "" {
+			m.LastErrorLog = fmt.Sprintf("Failed to save to %s: %s", m.Dest, err)
+		}
+	}()
+	dest, err := utils.EvalSymlinksThatExist(m.Dest)
+	if err != nil {
+		return err
+	}
+	// Open an existing destination before downloading so that permission
+	// problems are reported up front. O_NONBLOCK prevents hanging on a FIFO
+	// that has no reader. The destination is not truncated until later.
+	out, err := os.OpenFile(dest, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+	switch {
+	case err == nil:
+		defer out.Close()
+		// Writes to a FIFO or device should block, as before.
+		if err = unix.SetNonblock(int(out.Fd()), false); err != nil {
+			return err
+		}
+	case errors.Is(err, syscall.ENXIO):
+		// Also returned for sockets and missing devices.
+		if st, serr := os.Stat(dest); serr == nil && st.Mode()&fs.ModeNamedPipe != 0 {
+			return fmt.Errorf("%s is a FIFO with no process reading from it", dest)
+		}
+		return err
+	case !errors.Is(err, fs.ErrNotExist):
+		return err
+	}
+	// staged_path is the name of the staging file while it exists on disk.
+	var staged_path string
+	defer func() {
+		if staged_path != "" {
+			if rerr := os.Remove(staged_path); rerr != nil {
+				err = errors.Join(err, rerr)
+			}
+		}
+	}()
+	in_place := false
+	staged, err := create_staging_file(dest)
+	switch {
+	case err == nil:
+		staged_path = staged.Name()
+		defer staged.Close()
+		if out != nil {
+			replaceable, err := can_replace(out, staged)
+			if err != nil {
+				return err
+			}
+			in_place = !replaceable
+		}
+	case out != nil:
+		// The directory is not writable, but the destination is.
+		in_place = true
+		if staged, err = os.CreateTemp("", "kitty-download-"); err != nil {
+			return err
+		}
+		staged_path = staged.Name()
+		defer staged.Close()
+	default:
+		return err
+	}
+	if in_place {
+		// Unlink the staging file now so nothing is left behind even if this
+		// process is killed.
+		if err = os.Remove(staged_path); err != nil {
+			return err
+		}
+		staged_path = ""
+	} else {
+		defer remove_on_signal(staged_path)()
+	}
 	argv := append(m.conn.batch_cmd_prefix(), m.conn.Hostname, "cat", shlex.Quote(m.remote_path))
-	f, err := os.Create(m.Dest)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	sink := &failure_recorder{w: staged}
+	cmd.Stdout = sink
+	var downloaded hash.Hash
+	if m.tdir != "" { // Only the editor uses a temporary copy owned by the master.
+		downloaded = sha256.New()
+		cmd.Stdout = io.MultiWriter(sink, downloaded)
+	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if sink.err != nil {
+			return fmt.Errorf("failed to write the download to %s: %w", staged.Name(), sink.err)
+		}
+		m.LastErrorLog = fmt.Sprintf("The command: %s failed\n%s", strings.Join(argv, " "), stderr.String())
+		return err
+	}
+	if in_place {
+		if err = write_in_place(out, staged); err != nil {
+			return err
+		}
+	} else {
+		if out != nil {
+			st, err := out.Stat()
+			if err != nil {
+				return err
+			}
+			// Do not carry setuid/setgid over to new contents, as writing
+			// to the file in place would clear them too.
+			if err = staged.Chmod(st.Mode() & (fs.ModePerm | fs.ModeSticky)); err != nil {
+				return err
+			}
+		}
+		if err = staged.Sync(); err != nil {
+			return err
+		}
+		if err = staged.Close(); err != nil {
+			return err
+		}
+		if err = os.Rename(staged_path, dest); err != nil {
+			return err
+		}
+		staged_path = ""
+	}
+	m.last_synced = downloaded
+	return nil
+}
+
+func write_in_place(out, staged *os.File) error {
+	if _, err := staged.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	st, err := out.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Mode().IsRegular() {
+		if err := out.Truncate(0); err != nil {
+			return err
+		}
+	}
+	if _, err := io.Copy(out, staged); err != nil {
+		return err
+	}
+	if st.Mode().IsRegular() {
+		if err := out.Sync(); err != nil {
+			return err
+		}
+	}
+	return out.Close()
+}
+
+// Upload sends local edits made since the download or last successful upload.
+func (m *ControlMaster) Upload(suppress_output bool) error {
+	f, err := os.Open(m.Dest)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Stdout = f
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		m.LastErrorLog = fmt.Sprintf("The command: %s failed\n%s", strings.Join(argv, " "), stderr.String())
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
 		return err
 	}
-	return nil
-}
-
-func (m *ControlMaster) Upload(suppress_output bool) error {
+	if m.last_synced != nil && bytes.Equal(h.Sum(nil), m.last_synced.Sum(nil)) {
+		return nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if !m.IsAlive() {
+		return fmt.Errorf("SSH master process died")
+	}
 	prefix := m.conn.cmd_prefix()
 	if !suppress_output {
 		prefix = m.conn.batch_cmd_prefix()
@@ -101,23 +351,26 @@ func (m *ControlMaster) Upload(suppress_output bool) error {
 	if !suppress_output {
 		fmt.Println(strings.Join(argv, " "))
 	}
-	f, err := os.Open(m.Dest)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
+	// The editor can save again during an upload. Remember the bytes SSH actually reads.
+	h.Reset()
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Stdin = f
+	cmd.Stdin = io.TeeReader(f, h)
+	// Even a failed upload may have overwritten part of the remote file.
+	m.last_synced = nil
 	if suppress_output {
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			m.LastErrorLog = fmt.Sprintf("The command: %s failed\n%s", strings.Join(argv, " "), string(out))
 			return err
 		}
-		return nil
+	} else {
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return err
+		}
 	}
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Run()
+	m.last_synced = h
+	return nil
 }
 
 // remote_hostname returns the remote machine's `hostname -f` output, or "" on failure.
@@ -197,19 +450,14 @@ func edit_loop(master *ControlMaster, editor []string) (editor_started bool, err
 		select {
 		case <-done:
 			reset_terminal()
-			if master.IsAlive() {
-				if err := master.Upload(false); err != nil {
-					return true, fmt.Errorf("failed to upload %s: %w", master.remote_path, err)
-				}
-				return true, nil
+			if err := master.Upload(false); err != nil {
+				return true, fmt.Errorf("failed to upload %s: %w", master.remote_path, err)
 			}
-			return true, fmt.Errorf("failed to upload %s, SSH master process died", master.remote_path)
+			return true, nil
 		case <-time.After(100 * time.Millisecond):
 			if st, err := os.Stat(master.Dest); err == nil && st.ModTime().After(mtime) {
 				mtime = st.ModTime()
-				if master.IsAlive() {
-					_ = master.Upload(true)
-				}
+				_ = master.Upload(true)
 			}
 		}
 	}

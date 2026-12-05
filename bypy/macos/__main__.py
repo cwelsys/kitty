@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 from collections.abc import Iterable
 
-from bypy.constants import BIN, LIBDIR, PREFIX, PYTHON, SW, python_major_minor_version
+from bypy.constants import LIBDIR, PREFIX, PYTHON, SW, python_major_minor_version
 from bypy.freeze import extract_extension_modules, freeze_python, path_to_freeze_dir
 from bypy.macos_sign import codesign, create_entitlements_file, make_certificate_useable, notarize_app
 from bypy.utils import current_dir, mkdtemp, py_compile, run_shell, timeit, walk
@@ -119,7 +119,7 @@ def do_sign(app_dir: str) -> None:
             sign(expand_dirs(items))
         # Sign executables
         with current_dir('MacOS'):
-            sign(('kitten', 'slangc'))
+            sign(('kitten', 'kitty-slangc'))
         # Sign sub-apps
         for x in os.listdir('.'):
             if x.endswith('.app'):
@@ -148,6 +148,9 @@ def sign_app(app_dir, notarize) -> None:
         do_sign(app_dir)
         if notarize:
             notarize_app(app_dir, 'kitty')
+
+
+GPU_DRIVERS = {'opengl': 'glsl-', 'metal': 'msl-'}  # driver name -> shader target prefix
 
 
 class Freeze(object):
@@ -184,6 +187,7 @@ class Freeze(object):
         self.freeze_python()
         self.add_ca_certs()
         self.build_frozen_tools()
+        self.check_builtin_shaders()
         self.complete_sub_bundles()
         if not self.dont_strip:
             self.strip_files()
@@ -317,6 +321,7 @@ class Freeze(object):
             'crypto.3',
             'ssl.3',
             'xxhash.0',
+            'fribidi.0',
         ):
             print('\nAdding', x)
             x = f'lib{x}.dylib'
@@ -337,10 +342,6 @@ class Freeze(object):
             shutil.copy2(os.path.join(LIBDIR, x), self.frameworks_dir)
             dest = join(self.frameworks_dir, x)
             self.set_id(dest, f'{self.FID}/{x}')
-        dest = os.path.join(self.contents_dir, 'MacOS')
-        shutil.copy2(os.path.join(BIN, 'slangc'), dest)
-        dest = os.path.join(dest, 'slangc')
-        self.fix_dependencies_in_lib(dest)
 
     @flush
     def add_package_dir(self, x, dest=None) -> None:
@@ -410,6 +411,7 @@ class Freeze(object):
         os.mkdir(pdir)
         print('Extracting extension modules from', self.python_stdlib, 'to', pdir)
         ext_map = extract_extension_modules(self.python_stdlib, pdir)
+        self.check_gpu_drivers(pdir)
         shutil.copy(join(os.path.dirname(self_dir), 'site.py'), join(self.python_stdlib, 'site.py'))
         for x in bases:
             iv['sanitize_source_folder'](join(self.python_stdlib, x))
@@ -417,15 +419,40 @@ class Freeze(object):
         freeze_python(self.python_stdlib, pdir, self.obj_dir, ext_map, develop_mode_env_var='KITTY_DEVELOP_FROM', remove_pyc_files=True)
         shutil.rmtree(self.python_stdlib)
         iv['build_frozen_launcher']([path_to_freeze_dir(), self.obj_dir])
-        os.rename(join(dirname(self.contents_dir), 'bin', 'kitty'), join(self.contents_dir, 'MacOS', 'kitty'))
+        for exe in ('kitty', 'kitty-slangc'):
+            os.rename(join(dirname(self.contents_dir), 'bin', exe), join(self.contents_dir, 'MacOS', exe))
+            self.fix_dependencies_in_lib(join(self.contents_dir, 'MacOS', exe))
         shutil.rmtree(join(dirname(self.contents_dir), 'bin'))
-        self.fix_dependencies_in_lib(join(self.contents_dir, 'MacOS', 'kitty'))
         for f in glob.glob(join(self.contents_dir, '*.app', 'Contents', 'MacOS', '*')):
             if not os.path.islink(f):
                 self.fix_dependencies_in_lib(f)
         for f in walk(pdir):
             if f.endswith('.so') or f.endswith('.dylib'):
                 self.fix_dependencies_in_lib(f)
+
+    @flush
+    def check_gpu_drivers(self, ext_dir: str) -> None:
+        # Both GPU drivers must be part of the build, otherwise kitty silently
+        # falls back to whichever driver is present
+        print('\nChecking GPU drivers...')
+        for driver in GPU_DRIVERS:
+            path = join(ext_dir, f'kitty.{driver}.so')
+            if not os.path.isfile(path):
+                raise SystemExit(f'The {driver} GPU driver was not built, {path} does not exist')
+
+    @flush
+    def check_builtin_shaders(self) -> None:
+        # The built-in shaders must be compiled for the shader targets of both
+        # GPU drivers. They are compiled by build_frozen_tools() so this must
+        # be called after it.
+        print('\nChecking built-in shaders...')
+        shaders_dir = join(self.resources_dir, 'kitty', 'shaders')
+        if not os.path.isdir(shaders_dir):
+            raise SystemExit(f'The built-in shaders were not compiled, {shaders_dir} does not exist')
+        for driver, target_prefix in GPU_DRIVERS.items():
+            targets = [x for x in os.listdir(shaders_dir) if x.startswith(target_prefix) and os.path.isfile(join(shaders_dir, x, 'cell.json'))]
+            if not targets:
+                raise SystemExit(f'The built-in shaders were not compiled for the {driver} GPU driver in {shaders_dir}')
 
     @flush
     def build_frozen_tools(self) -> None:

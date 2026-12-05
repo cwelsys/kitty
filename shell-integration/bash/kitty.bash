@@ -172,6 +172,47 @@ _ksi_main() {
     builtin unset -f _ksi_set_mark
     _ksi_prompt[secondary_prompt]="\n${_ksi_prompt[start_secondary_mark]}\[\e]133;A;k=s\a\]${_ksi_prompt[end_secondary_mark]}"
 
+    _ksi_newline_is_top_level() {
+        # An unmatched closer in the suffix may close a $(), `` or ${} started
+        # in the prefix. Err on the side of returning false for ambiguous shell
+        # syntax such as case arms. Requires extglob.
+        builtin local pre="$1" s="$2" p b prev='' q
+        # A prefix that cannot start a substitution means the newline is at
+        # top level, where quotes are literal. \$ is the prompt escape for $
+        # or # and is never expanded, but octal escapes such as \044 are.
+        p="${pre//\\\\/}"; p="${p//\\\$/}"
+        # \D{format} can contain the newline itself
+        [[ "$p" == *[\$\`]* || "$p" == *\\[0-7D]* ]] || builtin return 0
+        # Inside single quotes a backslash is literal, so \' may close a quote
+        # started before the newline. Keep such quotes, erring towards false.
+        s="${s//\\\\/}"
+        # Octal escapes can produce delimiters or quotes, so give up on them
+        [[ "$s" != *\\[0-7]* ]] || builtin return 1
+        s="${s//\\\'/\'}"; s="${s//\\?/}"
+        b="${s//[^\`]/}"
+        (( ${#b} % 2 == 0 )) || builtin return 1
+        s="${s//[^(){\}\'\"\`]/}"
+        # A quoted opener cannot balance a closer outside its quotes. Keep
+        # unmatched closers even between quotes, since a quote can start
+        # before the newline. Backticks are literal inside single quotes.
+        while [[ "$s" != "$prev" ]]; do
+            prev="$s"
+            s="${s//@('()'|'{}'|'``')/}"
+            s="${s//\'*([\(\{\`])\'/}"; s="${s//\"*([\(\{])\"/}"
+            # When the prefix has no quote of a kind, the newline cannot be
+            # inside such quotes, so a leftover unpaired quote of that kind in
+            # the suffix is literal, for example an apostrophe in (Bob's venv).
+            # Dropping it only lets delimiters around it pair up.
+            for q in \' \"; do
+                if [[ "$s" == "$prev" && "$pre" != *"$q"* ]]; then
+                    b="${s//[^$q]/}"
+                    if (( ${#b} % 2 == 1 )); then s="${s/$q/}"; fi
+                fi
+            done
+        done
+        [[ "$s" != *[\)\}\`]* ]]
+    }
+
     _ksi_prompt_command() {
         # we first remove any previously added kitty code from the prompt variables and then add
         # it back, to ensure we have only a single instance
@@ -193,16 +234,24 @@ _ksi_main() {
         fi
         if [[ -n "${_ksi_prompt[ps1]}" ]]; then
             if [[ "${_ksi_prompt[mark]}" == "y" && ( "${PS1}" == *"\n"* || "${PS1}" == *$'\n'* ) ]]; then
-                builtin local oldval
+                builtin local oldval masked pre suf
                 oldval=$(builtin shopt -p extglob)
                 builtin shopt -s extglob
                 # bash does not redraw the leading lines in a multiline prompt so
                 # mark the last line as a secondary prompt. Otherwise on resize the
                 # lines before the last line will be erased by kitty.
-                # the first part removes everything from the last \n onwards
-                # the second part appends a newline with the secondary marking
-                # the third part appends everything after the last newline
-                PS1=${PS1%@('\n'|$'\n')*}${_ksi_prompt[secondary_prompt]}${PS1##*@('\n'|$'\n')}
+                # Mask pairs of backslashes without shifting offsets in PS1,
+                # since a literal \\n can follow the last newline. A remaining
+                # backslash before a physical newline can escape it.
+                masked="${PS1//\\\\/..}"
+                pre="${masked%@('\n'|$'\n')*}"
+                if [[ "$pre" != "$masked" && "$pre" != *\\ ]]; then
+                    pre="${PS1:0:${#pre}}"; suf="${PS1:${#pre}}"
+                    suf="${suf#@('\n'|$'\n')}"
+                    if _ksi_newline_is_top_level "$pre" "$suf"; then
+                        PS1="${pre}${_ksi_prompt[secondary_prompt]}${suf}"
+                    fi
+                fi
                 builtin eval "$oldval"
             fi
             PS1="${_ksi_prompt[ps1]}$PS1"
@@ -367,7 +416,7 @@ _ksi_main() {
         builtin unset -f _ksi_s_is_ok
         # Ensure PATH has no duplicate entries
         if [ -n "$PATH" ]; then
-            builtin local old_PATH=$PATH:; PATH=
+            builtin local old_PATH="$PATH:"; PATH=
             while [ -n "$old_PATH" ]; do
                 builtin local x
                 x=${old_PATH%%:*}

@@ -75,6 +75,28 @@ for globally known sessions.
 You can also close sessions using the :ac:`close_session` action, which closes
 all windows in the session with a single keypress.
 
+.. _moving_to_session:
+
+Moving windows and tabs to another session
+---------------------------------------------
+
+Windows and tabs keep their session when they are moved to another tab or OS
+Window, with :ac:`detach_window`, :ac:`detach_tab` or drag and drop. To change
+the session an existing window or tab belongs to, use the :ac:`set_session`
+action or the :ref:`kitten @ set-session <at-set-session>` remote control
+command. For example::
+
+    # Move the active window to the session named work
+    map f8 set_session work
+    # Move the active tab, with all its windows, to the session named work
+    map f9 set_session --match-tab=state:active work
+
+A window moved alone in its tab takes its tab along with it. A window that
+shares its tab with windows of other sessions stays in the tab, use
+:ac:`detach_window` to first move it to a tab of its own. As with
+:option:`launch --add-to-session`, this is temporary and does not change any
+session files, for that, resave the session.
+
 
 Displaying the currently active session name
 ----------------------------------------------
@@ -219,10 +241,12 @@ all the major keywords you can use in kitty session files:
 Making newly created windows join an existing session
 ---------------------------------------------------------
 
-Normally, after activating a session, if you create new windows/tabs
-they don't belong to the session. If you would prefer to have them belong
-to the currently active session, you can use the :ac:`new_window_with_cwd`
-and :ac:`new_tab_with_cwd` actions instead, like this::
+Normally, after activating a session, if you create new tabs or OS windows
+they don't belong to the session. New windows created in a tab of the session
+belong to the session of that tab. If you would prefer to have new windows,
+tabs and OS windows always belong to the currently active session, you can use
+the :ac:`new_window_with_cwd`, :ac:`new_tab_with_cwd` and
+:ac:`new_os_window_with_cwd` actions instead, like this::
 
     map kitty_mod+enter new_window_with_cwd
     map kitty_mod+t new_tab_with_cwd
@@ -383,6 +407,8 @@ documentation for them.
     no command is specified. See :doc:`launch` for details. Note that creating
     tabs and OS Windows using launch is not supported in session files, use the
     dedicated keywords for these.
+    A relative path given to :option:`launch --cwd` is resolved with respect to
+    the directory containing the session file, as for ``cd``.
 
 ``layout name``
     Set the layout for the current tab to the specified layout, including any

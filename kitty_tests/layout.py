@@ -12,7 +12,7 @@ from kitty.layout.base import DragOverlayMode, blank_rects_for_window, layout_di
 from kitty.layout.interface import Fat, Grid, Horizontal, Splits, Stack, Tall, Vertical
 from kitty.layout.splits import Pair, SplitsLayoutOpts
 from kitty.rc.set_spacing import parse_spacing_settings
-from kitty.types import DockSpec, WindowGeometry
+from kitty.types import DockSpec, OverlayType, WindowGeometry
 from kitty.window import DeferredWatcherCalls, EdgeWidths, GlobalWatchers, Watchers
 from kitty.window_list import WindowList, reset_group_id_counter
 
@@ -21,6 +21,9 @@ from .base import BaseTest
 
 class Window:
     show_title_bar = False
+    is_modal_popup = False
+    border_flash_on = False
+    overlay_type = OverlayType.transient
 
     def __init__(self, win_id, overlay_for=None, overlay_window_id=None):
         self.id = win_id
@@ -75,6 +78,9 @@ def create_layout(cls, opts=None, border_width=2):
 class Tab:
     def active_window_changed(self):
         self.current_layout.update_visibility(self.windows)
+
+    def title_window_changed(self):
+        pass
 
 
 def create_windows(layout, num=5, window_class=Window):
@@ -321,18 +327,18 @@ class TestLayout(BaseTest):
             q = create_layout(layout_class)
             windows = create_windows(q, num=3)
             q.add_window(windows, Window(99), dock=DockSpec())
-            w1, w2, w3, dock = (windows.id_map[i] for i in (1, 2, 3, 99))
+            g1, g2, g3, dock = (windows.group_for_window(i) for i in (1, 2, 3, 99))
             reorders = q.drag_overlay_mode is not DragOverlayMode.full
             with self.subTest(layout=layout_class.name):
                 changes = q.insert_window_next_to_changes_layout
-                self.ae(changes(windows, w2, w1, False, True), not reorders)
-                self.ae(changes(windows, w1, w2, False, False), not reorders)
-                self.assertTrue(changes(windows, w2, w1, False, False))
-                self.assertTrue(changes(windows, w1, w3, False, True))
-                self.assertTrue(changes(windows, w3, w1, False, False))
-                self.assertFalse(changes(windows, w1, w1, False, True))
-                self.assertFalse(changes(windows, w1, dock, False, True))
-                self.assertFalse(changes(windows, dock, w1, False, True))
+                self.ae(changes(windows, g2, g1, False, True), not reorders)
+                self.ae(changes(windows, g1, g2, False, False), not reorders)
+                self.assertTrue(changes(windows, g2, g1, False, False))
+                self.assertTrue(changes(windows, g1, g3, False, True))
+                self.assertTrue(changes(windows, g3, g1, False, False))
+                self.assertFalse(changes(windows, g1, g1, False, True))
+                self.assertFalse(changes(windows, g1, dock, False, True))
+                self.assertFalse(changes(windows, dock, g1, False, True))
 
     def test_splits_reinsert_in_place(self):
         # Only re-inserting a window on its current side of its sibling does nothing, and that must
@@ -341,14 +347,15 @@ class TestLayout(BaseTest):
         windows = create_windows(q, num=0)
         for i, loc in ((1, None), (2, 'vsplit'), (3, 'hsplit')):
             q.add_window(windows, Window(i), location=loc)
-        w1, w2, w3 = (windows.id_map[i] for i in (1, 2, 3))
+        w2, w3 = windows.id_map[2], windows.id_map[3]
+        g1, g2, g3 = (windows.group_for_window(i) for i in (1, 2, 3))
         q.pairs_root.two.bias = 0.8  # w1 | (w2 over w3)
         changes = q.insert_window_next_to_changes_layout
-        self.assertFalse(changes(windows, w3, w2, False, True))
-        self.assertTrue(changes(windows, w3, w2, False, False))
-        self.assertTrue(changes(windows, w3, w2, True, True))
-        self.assertTrue(changes(windows, w3, w1, True, True))
-        self.assertFalse(changes(windows, w3, w3, True, True))
+        self.assertFalse(changes(windows, g3, g2, False, True))
+        self.assertTrue(changes(windows, g3, g2, False, False))
+        self.assertTrue(changes(windows, g3, g2, True, True))
+        self.assertTrue(changes(windows, g3, g1, True, True))
+        self.assertFalse(changes(windows, g3, g3, True, True))
         before = q.pairs_root.serialize()
         q.insert_window_next_to(windows, w3, w2, False, True)
         self.ae(q.pairs_root.serialize(), before)
@@ -1887,10 +1894,12 @@ class TestWindowHelpers(BaseTest):
             opts.watcher = {'a.py': 'a.py'}
             self.assertIs(g(), w1)
             opts.watcher = {}
+            num_calls = len(calls)
             ans = g()
             self.assertIsNot(ans, w1)
             self.assertIsInstance(ans, Watchers)
-            self.ae(calls[-1], ())
+            # with no watchers, the slow to import launch module is not used
+            self.ae(len(calls), num_calls)
             # changing the extra watcher after first use must take effect
             g.set_extra('y.py')
             self.assertIs(g(), w1)

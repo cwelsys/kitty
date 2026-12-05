@@ -276,7 +276,12 @@ class CachedProcessData:
     ttl: float = 1
 
     def process_group_map(self) -> DefaultDict[int, list[int]]:
-        if self.cached_result is None or not self.cache_active:
+        use_cache = self.cache_active
+        if not use_cache and fast_data_types.is_render_in_progress():
+            # Code called while rendering, such as for the tab bar, shares the map
+            # between renders for ttl seconds
+            use_cache = monotonic() - self.cache_at <= self.ttl
+        if self.cached_result is None or not use_cache:
             try:
                 self.cached_result = process_group_map()
             except Exception:
@@ -487,6 +492,7 @@ class Child:
         startup_command_via_shell_integration: Sequence[str] | str = (),
         persist_session: str = '',
         launch_request: Optional['LaunchRequest'] = None,
+        expand_cwd: bool = True,
     ):
         self.persist_session = persist_session
         self.is_clone_launch = is_clone_launch
@@ -504,8 +510,11 @@ class Child:
                 cwd = cwd_from.modify_argv_for_launch_with_cwd(self.argv, env, hold_after_ssh=hold_after_ssh) or cwd
             except Exception as err:
                 log_error(f'Failed to read cwd of {cwd_from} with error: {err}')
-        else:
-            cwd = os.path.expandvars(os.path.expanduser(cwd or os.getcwd()))
+        elif not cwd:
+            cwd = os.getcwd()
+        elif expand_cwd:
+            # cwd values from sessions are already expanded, see Tab.launch_child()
+            cwd = os.path.expandvars(os.path.expanduser(cwd))
         self.cwd = os.path.abspath(cwd)
         self.stdin = stdin
         self.env = env or {}

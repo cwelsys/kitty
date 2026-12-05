@@ -5,11 +5,15 @@ package dnd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -82,7 +86,7 @@ func TestLocalCopyHardlinkPolicy(t *testing.T) {
 			}
 			buildTree(t, src, files, nil)
 
-			if err := do_local_copy(context.Background(), openDir(t, dst), []string{filepath.Join(src, "file.txt"), filepath.Join(src, "folder")}, tc.action, tc.copy_mode); err != nil {
+			if err := do_local_copy(context.Background(), openDir(t, dst), []string{filepath.Join(src, "file.txt"), filepath.Join(src, "folder")}, tc.action, tc.copy_mode, nil); err != nil {
 				t.Fatalf("do_local_copy: %v", err)
 			}
 			for path, content := range files {
@@ -330,6 +334,170 @@ func TestLocalMoveSourceRemovedWhileAwaitingConfirmation(t *testing.T) {
 	}
 }
 
+func TestLocalMovePreservesNewAndReplacedSourceFiles(t *testing.T) {
+	tmp := t.TempDir()
+	src, dst := filepath.Join(tmp, "src"), filepath.Join(tmp, "dst")
+	const report = "project/subdir/report.txt"
+	const edited = "project/subdir/edited.txt"
+	const added = "project/subdir/added.txt"
+	buildTree(t, src, map[string]string{report: "new report", edited: "before edit"}, nil)
+	buildTree(t, dst, map[string]string{report: "old report"}, nil)
+	d, err := runLocalDropConfirming(t, dst, []parsed_uri{{kind: parsed_uri_file, path: filepath.Join(src, "project")}}, move_on_drop, "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.confirm_drop.staging_dir == nil {
+		t.Fatal("expected overwrite confirmation")
+	}
+	buildTree(t, src, map[string]string{added: "new file"}, nil)
+	replacement := filepath.Join(tmp, "replacement")
+	if err := os.WriteFile(replacement, []byte("after edit"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, filepath.Join(src, edited)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.drop_confirm(true); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		filepath.Join(dst, report): "new report",
+		filepath.Join(dst, edited): "before edit",
+		filepath.Join(src, edited): "after edit",
+		filepath.Join(src, added):  "new file",
+	} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s: got %q, %v, want %q", path, got, err, want)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(src, report)); !os.IsNotExist(err) {
+		t.Errorf("unchanged move source still present: %v", err)
+	}
+}
+
+// Snapshot a directory and its files as staging does
+func snapshotForMove(t *testing.T, dir string, linked bool, started time.Time) (move_source, *staged_moves) {
+	t.Helper()
+	staged := new_staged_moves(started)
+	var walk func(path string) move_source
+	walk = func(path string) move_source {
+		info, err := lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ans, err := new_move_source(info, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.IsDir() {
+			entries, err := os.ReadDir(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				staged.children[ans.id] = append(staged.children[ans.id], walk(filepath.Join(path, e.Name())))
+			}
+		} else {
+			ans.linked = linked
+		}
+		return ans
+	}
+	return walk(dir), staged
+}
+
+func TestMoveSourceRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		linked       bool
+		just_changed bool
+		change       func(t *testing.T, dir string)
+		want_kept    string // reason substring, empty if removed
+	}{
+		{"unchanged", false, false, func(*testing.T, string) {}, ""},
+		{"edited with restored mtime", false, false, func(t *testing.T, dir string) {
+			path := filepath.Join(dir, "sub", "file.txt")
+			info, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("EDITED"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+		}, "changed during the drop"},
+		{"changed shortly before staging", false, true, func(*testing.T, string) {}, "too shortly"},
+		{"hard linked then edited", true, false, func(t *testing.T, dir string) {
+			path := filepath.Join(dir, "sub", "file.txt")
+			if err := os.Link(path, path+".staged"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("EDITED"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, ""},
+		{"hard linked but moved copy deleted", true, false, func(*testing.T, string) {}, "no longer exists"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "dir")
+			path := filepath.Join(dir, "sub", "file.txt")
+			buildTree(t, dir, map[string]string{"sub/file.txt": "staged"}, nil)
+			// Files cannot be given an old change time, so instead pretend
+			// staging started well after they were created.
+			started := time.Now()
+			if !tc.just_changed {
+				started = started.Add(time.Minute)
+			}
+			root, staged := snapshotForMove(t, dir, tc.linked, started)
+			// Ensure that a change gets a different change time even on
+			// filesystems with coarse timestamps
+			time.Sleep(20 * time.Millisecond)
+			tc.change(t, dir)
+			r := move_remover{staged: staged}
+			r.remove_source(root, dir)
+			_, err := os.Lstat(path)
+			if tc.want_kept != "" {
+				if err != nil || r.num_kept != 1 || !strings.HasPrefix(r.kept[0], path+": ") || !strings.Contains(r.kept[0], tc.want_kept) {
+					t.Fatalf("file not kept and reported: %v, %q", err, r.kept)
+				}
+			} else if !os.IsNotExist(err) || r.num_kept != 0 {
+				t.Fatalf("file not removed: %v, %q", err, r.kept)
+			}
+		})
+	}
+}
+
+func TestMoveSourceRemovalDoesNotFollowSymlinks(t *testing.T) {
+	tmp := t.TempDir()
+	dir, outside := filepath.Join(tmp, "dir"), filepath.Join(tmp, "outside")
+	buildTree(t, dir, map[string]string{"sub/file.txt": "staged"}, nil)
+	buildTree(t, outside, map[string]string{"file.txt": "precious"}, nil)
+	started := time.Now().Add(time.Minute) // so that the files are not too recent to remove
+	root, staged := snapshotForMove(t, dir, false, started)
+	// Record the outside directory as the staged sub, as an attacker able to
+	// swap sub for a symlink between checking and using it could arrange, so
+	// that following the symlink anywhere would remove the outside file.
+	outside_root, outside_staged := snapshotForMove(t, outside, false, started)
+	outside_root.name = "sub"
+	staged.children[root.id] = []move_source{outside_root}
+	maps.Copy(staged.children, outside_staged.children)
+	if err := os.Rename(filepath.Join(dir, "sub"), filepath.Join(tmp, "sub.real")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	r := move_remover{staged: staged}
+	r.remove_source(root, dir)
+	if data, err := os.ReadFile(filepath.Join(outside, "file.txt")); err != nil || string(data) != "precious" {
+		t.Fatalf("file outside the move source was removed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "sub")); err != nil {
+		t.Fatalf("symlink replacing a source directory was removed: %v", err)
+	}
+}
+
 func TestLocalMoveDirectoryAndFileThroughAlias(t *testing.T) {
 	for _, mode := range []string{"auto", "independent"} {
 		for _, confirm := range []bool{false, true} {
@@ -424,7 +592,7 @@ func TestMoveSourceReplacementReusingInode(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Lstat(path)
+	info, err := lstat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,11 +600,16 @@ func TestMoveSourceReplacementReusingInode(t *testing.T) {
 	if birth.IsZero() {
 		t.Skip("filesystem does not record birth times")
 	}
-	if got, err := (move_source{info, birth}).current(path); err != nil || got == nil {
+	src, err := new_move_source(info, birth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := src.current(path); err != nil || got == nil {
 		t.Fatalf("unchanged source not recognized: %v, %v", got, err)
 	}
 	// A replacement with the same inode number differs only in birth time
-	if got, err := (move_source{info, birth.Add(-time.Second)}).current(path); err != nil || got != nil {
+	src.birth -= int64(time.Second)
+	if got, err := src.current(path); err != nil || got != nil {
 		t.Fatalf("replacement recognized as the source: %v, %v", got, err)
 	}
 }
@@ -756,7 +929,7 @@ func TestLocalCopySkipsStagingDirectory(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer staging.Close()
-			if err := do_local_copy(context.Background(), staging, []string{source}, action, "auto"); err != nil {
+			if err := do_local_copy(context.Background(), staging, []string{source}, action, "auto", nil); err != nil {
 				t.Fatal(err)
 			}
 			if data, err := os.ReadFile(filepath.Join(staging_path, "source", "data.txt")); err != nil || string(data) != "source data" {
@@ -809,7 +982,7 @@ func TestLocalCopyDuplicateBasenames(t *testing.T) {
 						buildTree(t, dst, map[string]string{"file.txt": "existing", fmt.Sprintf(case_conflict_template, 1, "file.txt"): "existing conflict"}, nil)
 						want = append(want, "existing", "existing conflict")
 					}
-					if err := do_local_copy(context.Background(), openDir(t, dst), paths, tc.action, tc.copy_mode); err != nil {
+					if err := do_local_copy(context.Background(), openDir(t, dst), paths, tc.action, tc.copy_mode, nil); err != nil {
 						t.Fatal(err)
 					}
 					for path, want := range files {
@@ -872,7 +1045,7 @@ func TestLocalCopySymlinkNameConflict(t *testing.T) {
 			if tc.symlink_first {
 				paths[0], paths[1] = paths[1], paths[0]
 			}
-			if err := do_local_copy(context.Background(), openDir(t, dst), paths, copy_on_drop, "auto"); err != nil {
+			if err := do_local_copy(context.Background(), openDir(t, dst), paths, copy_on_drop, "auto", nil); err != nil {
 				t.Fatal(err)
 			}
 			for path, want := range files {
@@ -1197,6 +1370,109 @@ func TestRenameContents_DirReplacesNonDir(t *testing.T) {
 			}
 			if data, err := os.ReadFile(filepath.Join(dst, "conflict", "a.txt")); err != nil || string(data) != "a" {
 				t.Errorf("dst/conflict/a.txt: got %q %v", data, err)
+			}
+			if entries, err := os.ReadDir(dst); err != nil || len(entries) != 1 {
+				t.Errorf("unexpected destination entries after replacement: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+// Filesystem capabilities simulated by simulate_rename_support
+var rename_support_modes = []string{"native", "no rename noreplace", "no rename noreplace or hard links"}
+
+// Make rename_noreplace behave as on a filesystem with the specified
+// capabilities, such as exFAT, which supports neither no-replace renames nor
+// hard links.
+func simulate_rename_support(t *testing.T, mode string) {
+	t.Helper()
+	orig_rename, orig_link := rename_noreplace_at, link_at
+	t.Cleanup(func() { rename_noreplace_at, link_at = orig_rename, orig_link })
+	switch mode {
+	case "native":
+	case "no rename noreplace or hard links":
+		link_at = func(oldparent *os.File, oldname string, newparent *os.File, newname string, follow_symlinks bool) error {
+			return &os.PathError{Op: "linkat", Path: filepath.Join(newparent.Name(), newname), Err: syscall.EPERM}
+		}
+		fallthrough
+	case "no rename noreplace":
+		rename_noreplace_at = func(old_parent *os.File, old_name string, new_parent *os.File, new_name string) error {
+			return &os.LinkError{Op: "renameat_noreplace", Old: old_name, New: new_name, Err: errors.ErrUnsupported}
+		}
+	default:
+		t.Fatalf("unknown rename support mode: %s", mode)
+	}
+}
+
+func TestReplaceWithDirectory(t *testing.T) {
+	const name, content = "conflict", "original contents"
+	for _, mode := range rename_support_modes {
+		t.Run(mode+"/success", func(t *testing.T) {
+			simulate_rename_support(t, mode)
+			src, dst := t.TempDir(), t.TempDir()
+			buildTree(t, src, map[string]string{name + "/a.txt": "a"}, nil)
+			buildTree(t, dst, map[string]string{name: content}, nil)
+			cleanup_err, err := replace_with_directory(openDir(t, src), openDir(t, dst), name)
+			if err != nil || cleanup_err != nil {
+				t.Fatalf("replace_with_directory: %v, cleanup: %v", err, cleanup_err)
+			}
+			if data, err := os.ReadFile(filepath.Join(dst, name, "a.txt")); err != nil || string(data) != "a" {
+				t.Errorf("dst/%s/a.txt: got %q %v", name, data, err)
+			}
+			if entries, err := os.ReadDir(dst); err != nil || len(entries) != 1 {
+				t.Errorf("unexpected destination entries after replacement: %v, %v", entries, err)
+			}
+		})
+		t.Run(mode+"/restores destination on failure", func(t *testing.T) {
+			simulate_rename_support(t, mode)
+			src, dst := t.TempDir(), t.TempDir()
+			buildTree(t, dst, map[string]string{name: content}, nil)
+			path := filepath.Join(dst, name)
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The missing staged entry makes placement fail after backing up the destination.
+			cleanup_err, err := replace_with_directory(openDir(t, src), openDir(t, dst), name)
+			if !errors.Is(err, fs.ErrNotExist) || cleanup_err != nil {
+				t.Fatalf("expected placement to fail with ENOENT, got %v, cleanup: %v", err, cleanup_err)
+			}
+			if after, err := os.Stat(path); err != nil || !os.SameFile(before, after) {
+				t.Errorf("original destination was not restored: %v, %v", after, err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != content {
+				t.Errorf("restored destination: got %q, %v, want %q", data, err, content)
+			}
+			if entries, err := os.ReadDir(dst); err != nil || len(entries) != 1 {
+				t.Errorf("unexpected destination entries after failed replacement: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestRenameNoreplaceDoesNotOverwrite(t *testing.T) {
+	for _, mode := range rename_support_modes {
+		t.Run(mode, func(t *testing.T) {
+			simulate_rename_support(t, mode)
+			dst := t.TempDir()
+			buildTree(t, dst, map[string]string{"a": "a", "b": "b"}, nil)
+			d := openDir(t, dst)
+			if err := rename_noreplace(d, "a", "b"); !errors.Is(err, fs.ErrExist) {
+				t.Errorf("expected fs.ErrExist, got %v", err)
+			}
+			for name, want := range map[string]string{"a": "a", "b": "b"} {
+				if data, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(data) != want {
+					t.Errorf("%s: got %q %v, want %q", name, data, err, want)
+				}
+			}
+			if err := rename_noreplace(d, "a", "c"); err != nil {
+				t.Fatalf("rename_noreplace: %v", err)
+			}
+			if entries, err := os.ReadDir(dst); err != nil || len(entries) != 2 {
+				t.Errorf("unexpected entries after rename: %v, %v", entries, err)
+			}
+			if data, err := os.ReadFile(filepath.Join(dst, "c")); err != nil || string(data) != "a" {
+				t.Errorf("c: got %q %v, want %q", data, err, "a")
 			}
 		})
 	}

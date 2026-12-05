@@ -81,6 +81,14 @@ There are only a handful of metadata keys, defined in the table below:
 
     "h", "Integer from 0 to 2",  "0", "The horizontal alignment to use for fractionally scaled text (n < d). ``0`` - left, ``1`` - right, ``2`` - centered"
 
+    "x", "Integer from 0 to 48", "0", "The first column of the block of ``s * w`` by ``s`` cells to draw, see :ref:`text_sizing_parts`."
+
+    "y", "Integer from 0 to 6", "0", "The first row of the block to draw, see :ref:`text_sizing_parts`."
+
+    "c", "Integer from 0 to 49", "0", "The number of columns of the block to draw. When zero, all columns from ``x`` to the right edge of the block. See :ref:`text_sizing_parts`."
+
+    "r", "Integer from 0 to 7", "0", "The number of rows of the block to draw. When zero, all rows from ``y`` to the bottom edge of the block. See :ref:`text_sizing_parts`."
+
 
 How it works
 ------------------
@@ -176,6 +184,79 @@ following for each pair::
     ... repeat for each pair of characters
 
 
+.. _text_sizing_parts:
+
+Drawing part of a character
+-------------------------------
+
+.. versionadded:: 1.0.0
+
+Programs sometimes need to show only some of the cells of a character
+occupying multiple cells. For example, when scrolling text by individual rows
+or columns, using the :doc:`smooth scrolling protocol
+<smooth-scrolling-protocol>`, or a viewport that cuts through a large heading,
+only the rows of the heading inside the viewport should be drawn, and only one
+of the two cells of a wide character at the edge of a horizontally scrolled
+view. The ``x``, ``y``, ``c`` and ``r`` keys allow this. They select a
+rectangle of the block of ``s * w`` by ``s`` cells the character occupies,
+``c`` columns wide and ``r`` rows high, whose top left cell is in column ``x``
+and row ``y`` of the block, counting from zero. Only the cells in that
+rectangle are drawn, the rest of the character is not. For example, to draw
+the bottom row of a double sized ``A``::
+
+    <OSC> _text_size_code ; s=2:w=1:y=1:r=1 ; A <terminator>
+
+which draws the two cells of the bottom half of the ``A`` at the cursor
+position, in the cursor row, and to draw only the left cell of a wide
+character::
+
+    <OSC> _text_size_code ; w=2:c=1 ; 猫 <terminator>
+
+These keys can only be used with a non-zero ``w``, as the size of the block
+must be known. The rectangle must be inside the block, that is, ``x + c`` must
+be no more than ``s * w`` and ``y + r`` no more than ``s``, with zero values of
+``c`` and ``r`` replaced by the columns and rows from ``x`` and ``y`` to the
+edges of the block. Escape codes with values of these keys that do not meet
+these requirements must be ignored.
+
+Drawing part of a character behaves exactly as drawing a character in a block
+of ``c`` by ``r`` cells, as described in :ref:`text_sizing_wrap`, except that
+the terminal renders the corresponding part of the character, as it would be
+rendered in its complete block, in each of the cells. In particular, the cursor
+moves ``c`` cells to the right. Unlike complete characters, parts are always
+drawn exactly at the cursor position, the rule for overwriting cells after the
+first row of a multicell character below, which moves the cursor past them,
+does not apply. Instead, the multicell characters in the cells drawn are
+erased. The cells drawn keep their position in the complete character: when
+other text is drawn over them, the rules for overwriting characters below
+apply to them using the row of the complete character they are in. So, for
+example, overwriting the bottom half of a double sized character drawn by
+itself with normal text skips over it, as for any cell after the first row of
+a multicell character, use erase controls, such as ``EL`` and ``ECH``, or draw
+a part over it, to remove it.
+
+When the cells of a character are next to each other, in the same positions
+relative to each other as in its complete block, they form a single
+character, regardless of whether they were drawn together or separately. For
+example, drawing the top row of a double sized ``A`` with ``y=0:r=1`` and then
+the bottom row with ``y=1:r=1`` in the row below it, in the same columns,
+results in the complete character, exactly as if it had been drawn in a single
+escape code. The cells must have the same text and metadata, that is, the same
+values of all keys other than ``x``, ``y``, ``c`` and ``r``. The terminal treats
+the cells that form a character together, for example, for erasing them, while
+other cells of the same character elsewhere on the screen are separate
+characters.
+
+Drawing cells of a character, using this escape code, over cells that already
+contain the same cells of the same character, at the same positions in its
+block, replaces them without erasing the other cells of the character, unlike
+the overwriting rules below. This allows programs to draw the rows of a
+character individually, for example, to draw again only one row of the
+screen, without having to draw the rest of the character. Note that erasing
+the cells first, for example, with ``ECH``, would erase the whole character,
+including its cells in the other rows, so a program drawing a row again should
+erase only the other cells of the row.
+
 Fixing the character width issue for the terminal ecosystem
 ---------------------------------------------------------------------
 
@@ -216,6 +297,8 @@ exact number of cells the client expects.
    query for terminal emulator support.
 
 
+.. _text_sizing_wrap:
+
 Wrapping and overwriting behavior
 -------------------------------------
 
@@ -252,6 +335,11 @@ The skipping behavior of the last rule can be complex requiring the terminal to
 skip over lots of cells, but it is needed to allow wrapping in the presence of
 multicell characters that extend over more than a single line.
 
+In bidi mode, described in :ref:`bidi_support`, a multicell character with
+``s`` above 1 is never moved: it keeps its columns, and the text on either side
+of it is reordered within its own span. A multicell character with ``s=1`` is
+reordered as one unit, and text of mixed direction inside it is not reordered.
+
 .. _detect_text_sizing:
 
 Detecting if the terminal supports this protocol
@@ -269,6 +357,12 @@ If the cursor position in the three responses is the same, the terminal does
 not support this protocol at all, if the second response has the cursor
 moved by two cells, then the width part is supported and if the third response has the
 cursor moved by another two cells, then the scale part is supported.
+
+To detect support for :ref:`drawing part of a character <text_sizing_parts>`,
+send ``CR``, ``CPR``, ``\e]_text_size_code;w=2:c=1; \a`` and ``CPR``. If the
+cursor moved by one cell, drawing parts is supported. Terminals that ignore
+the escape code entirely, because of the unknown key, do not move it and
+terminals that ignore the unknown key move it by two cells.
 
 
 Interaction with other terminal controls
@@ -336,12 +430,16 @@ their interactions with multicell characters.
 **Insert lines** (``CSI L`` aka ``IL``)
     When inserting ``n`` lines at cursor position ``y`` any multi-line
     characters that are split at the line ``y`` must be erased. A split happens
-    when the second or subsequent row of the multi-line character is on the line
-    ``y``. The insertion causes ``n`` lines to be removed from the bottom of
-    the screen, any multi-line characters are split at the bottom of the screen
-    must be erased. A split is when any row of the multi-line character except
-    the last row is on the last line of the screen after the insertion of ``n``
-    lines.
+    when a multi-line character has rows on both the line ``y`` and the line
+    above it. The insertion causes ``n`` lines to be removed from the bottom
+    of the scroll region. When the bottom of the scroll region is the last line
+    of the screen, multi-line characters with some of their rows removed this
+    way are partially scrolled off the bottom of the screen and must be kept,
+    their remaining rows are displayed partially, as for characters scrolled
+    off the bottom of the screen when scrolling down. Otherwise, multi-line
+    characters with some of their rows removed this way must be erased, as must
+    multi-line characters that cross the bottom of the scroll region, with
+    rows both in the region and below it, as the insertion would separate them.
 
 **Delete lines** (``CSI M`` aka ``DL``)
     When deleting ``n`` lines at cursor position ``y`` any multicell character
@@ -357,14 +455,15 @@ The algorithm for splitting text into cells
    kitty comes with a utility to test terminal compliance with this algorithm.
    Install kitty and run: ``kitten __width_test__`` in any terminal to test it.
    This uses tests published by the Unicode consortium, `GraphemeBreakTest.txt
-   <https://www.unicode.org/Public/UCD/latest/ucd/auxiliary/GraphemeBreakTest.txt>`__.
+   <https://www.unicode.org/Public/UCD/latest/ucd/auxiliary/GraphemeBreakTest.txt>`__,
+   along with tests of the :ref:`spacing_marks` rules.
 
 .. warning::
    This algorithm is under public discussion in :iss:`8533`. If serious issues
    are brought to light in that discussion, there may be small changes to the
    algorithm to address them. Additionally, in the future if the Unicode standard
    changes in ways that affect this algorithm, it will be updated. Currently the
-   algorithm is based on Unicode version 17.
+   algorithm is based on Unicode version 18.
 
 Here, we specify how a terminal must split up text into cells, where a cell is
 a width one unit in the character grid the terminal displays.
@@ -378,7 +477,7 @@ A terminal using this algorithm must decode the bytes they receive
 into Unicode scalar values (i.e., code points except surrogates) using UTF-8.
 When it encounters any UTF-8 ill-formed subsequences,
 it must replace each
-`maximal subpart of the ill-formed subsequence <https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-3/#G66453>`__
+`maximal subpart of the ill-formed subsequence <https://www.unicode.org/versions/Unicode18.0.0/core-spec/chapter-3/#G66453>`__
 with a :code:`U+FFFD REPLACEMENT CHARACTER` (�).
 
 For each decoded code point:
@@ -403,7 +502,11 @@ For each decoded code point:
    the Unicode standard.
 
 #. If there is no previous cell and the code point's width is zero,
-   the code point is discarded and its processing is finished.
+   the code point is discarded and its processing is finished, unless it has a
+   non-zero *spacing width* (see :ref:`spacing_marks`), in which case it is
+   added to the current cell and the cursor is moved forward (right) by its
+   spacing width. In bidi mode a discarded LRM or RLM can still set the
+   direction of a paragraph, see :ref:`bidi_support`.
 
 #. If there is a previous cell, the
    `Grapheme segmentation algorithm UAX29-C1-1 <https://www.unicode.org/reports/tr29/#C1-1>`__
@@ -412,15 +515,14 @@ For each decoded code point:
 
 #. If there is no boundary, the current code point is added to the previous
    cell and processing of the code point is finished. See the :ref:`var_select`
-   section below for handling of Unicode Variation selectors. If the code point has
-   ``Grapheme_Cluster_Break=SpacingMark`` and a non-zero width and the previous
-   cell is a single, unscaled cell whose width was not set explicitly using the
-   ``w`` key of this protocol, the previous cell becomes two cells wide. This
-   affects only :code:`U+0E33 THAI CHARACTER SARA AM` and
-   :code:`U+0EB3 LAO VOWEL SIGN AM`.
+   section below for handling of Unicode Variation selectors. If the code point
+   has a non-zero spacing width, the previous cell is widened, see the
+   :ref:`spacing_marks` section below.
 
 #. If there is a boundary, but the width of the current code point is zero,
-   it is added to the previous cell and processing is finished.
+   it is added to the previous cell and processing is finished. If the code
+   point has a non-zero spacing width, the previous cell is widened, see the
+   :ref:`spacing_marks` section below.
 
 #. The code point is added to the current cell and the cursor is moved forward
    (right) by either 1 or 2 cells depending on the width of the code point.
@@ -452,8 +554,18 @@ described by the rules below, in order of decreasing priority:
    :code:`RGI_Emoji_Modifier_Sequence` and :code:`RGI_Emoji_Tag_Sequence` have width two.
    All code points in :code:`RGI_Emoji_Flag_Sequence` have width two.
 
+#. *Precomposed letters with spacing marks*: These have width two. They are the
+   letters (Unicode category :code:`Lo`) whose canonical decomposition is a
+   letter followed by a code point with a spacing width of one, see
+   :ref:`spacing_marks`, so that they have the same width as their decomposed
+   forms. They are the ten code points: :code:`U+0B94` (Tamil),
+   :code:`U+1B06, U+1B08, U+1B0A, U+1B0C, U+1B0E, U+1B12` (Balinese) and
+   :code:`U+11383, U+1138E, U+11391` (Tulu-Tigalari).
+
 #. *Marks*: These are all zero width code points. They are code points with Unicode
-   categories whose first letter is :code:`M`. Additionally,
+   categories whose first letter is :code:`M`. This includes the spacing marks
+   (category :code:`Mc`), which do not occupy cells of their own, instead they
+   widen the cell they are added to, see :ref:`spacing_marks`. Additionally,
    code points with Unicode category: :code:`Cf`. Finally, they include
    all modifier code points from :code:`RGI_Emoji_Modifier_Sequence` in the
    *Wide emoji* rule above.
@@ -484,9 +596,15 @@ When adding a code point to the previous cell these have to be handled specially
   rule above that is followed by ``FE0F`` then the width of the
   previous cell is increased to two.
 
-In all three of these cases the width the application requested with the ``w`` key
+In both of these cases the width the application requested with the ``w`` key
 wins: a cell whose width was set explicitly is never re-sized by a variation
-selector or a spacing mark.
+selector, nor by a spacing mark.
+
+A variation selector must immediately follow the code point it applies to, so
+it is always processed before any spacing marks in the same cell. Thus a
+spacing mark after a variation selector widens the cell from the width the
+variation selector gave it, and a variation selector after a spacing mark has
+no effect.
 
 Note that the rule for ``U+FE0E`` is particularly problematic for terminals as
 it means that the width of a string cannot be determined without knowing the
@@ -530,3 +648,122 @@ is such a function in the Python language:
 Then, using ``wcswidth()`` the application can split long text into lines of
 width no more than the screen width and use the above function to write each
 line to the terminal robustly.
+
+.. _spacing_marks:
+
+Spacing marks
+^^^^^^^^^^^^^^^^
+
+Many scripts, such as Devanagari, Bengali, Tamil, Malayalam, Sinhala, Myanmar
+and Khmer, write vowel signs and some other signs as `spacing marks
+<https://www.unicode.org/versions/latest/core-spec/chapter-3/#G62466>`__.
+These are combining marks that have a positive advance width, they take up
+horizontal space next to the code point they combine with, before it, after it
+or on both sides of it. Grapheme segmentation puts them in the same grapheme as
+that code point, but squeezing the grapheme into the width of its first code
+point makes it unreadable. Instead, spacing marks widen the cell they are added
+to. How much a code point widens a cell is its *spacing width*:
+
+* For code points with Unicode category :code:`Mc` (spacing marks) it is the
+  number of code points in the full canonical decomposition of the code point
+  that have category :code:`Mc` and a canonical combining class of either
+  :code:`0` or :code:`9`. This is one for most spacing marks and two for the
+  two part vowels, such as :code:`U+0BCA TAMIL VOWEL SIGN O`, which then
+  widen a cell by as much as the two spacing marks they decompose into. The
+  spacing marks with other canonical combining classes, combining musical
+  symbols, Hangul tone marks and Vietnamese reading marks, which attach to code
+  points of fixed width, have a spacing width of zero.
+
+* For the four code points :code:`U+0E33 THAI CHARACTER SARA AM`,
+  :code:`U+0EB3 LAO VOWEL SIGN AM`, :code:`U+FF9E HALFWIDTH KATAKANA VOICED
+  SOUND MARK` and :code:`U+FF9F HALFWIDTH KATAKANA SEMI-VOICED SOUND MARK`,
+  which are not spacing marks but combine with the previous code point and take
+  up horizontal space, it is one.
+
+* For all other code points it is zero.
+
+The spacing width, and the width of the precomposed letters with spacing marks
+above, are chosen so that a grapheme has the same width regardless of its
+Unicode normalization form. Text in different normalization forms looks the
+same, and normalization can happen anywhere text is processed, so it must not
+change the layout of the text. Note that this means this algorithm deliberately
+differs from the ``wcwidth()`` of the C library, which gives the precomposed two
+part vowels, such as :code:`U+0BCA`, and the precomposed letters with spacing
+marks a width of one, so that it gives a grapheme a different width depending on
+whether it is composed, as text normally is, or decomposed. It also gives the
+spacing marks with a spacing width of zero a width of one or two.
+
+When a code point with a non-zero spacing width is added to the previous cell,
+the previous cell is widened by its spacing width, up to a maximum width of
+four cells. This is the case regardless of the code point the cell starts with,
+and of whether there is a grapheme boundary before the spacing mark, see the
+steps of the algorithm above. However, a cell is only widened if it is a single
+cell, or a multicell character of scale one whose width was not set explicitly
+using the ``w`` key of this protocol. When the widened cell no longer fits in
+its line, it is moved to the start of the next line, in the same way as a
+character that is too wide to fit at the end of a line is. When it is wider
+than the screen, it is discarded. Thus, for example:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Code points
+     - Description
+     - Width
+   * - :code:`U+0915 U+093F`
+     - Devanagari: क + vowel sign I
+     - 2
+   * - :code:`U+0937 U+0903 U+0903`
+     - Devanagari: ष + two visargas
+     - 3
+   * - :code:`U+0B9F U+0BCA`
+     - Tamil: ட + vowel sign O
+     - 3
+   * - :code:`U+0B9F U+0BC6 U+0BBE`
+     - Tamil: the same, decomposed
+     - 3
+   * - :code:`U+1000 U+1031 U+102C`
+     - Myanmar: က + vowel signs E and AA
+     - 3
+   * - :code:`U+0995 U+09CB U+0982`
+     - Bengali: ক + vowel sign O + anusvara
+     - 4
+   * - :code:`U+0937 and six U+0903`
+     - Devanagari: ष + six visargas
+     - 4
+
+The maximum width of four, rather than two, which is the maximum width
+of the narrow and wide characters that wcwidth() based implementations deal
+with, was chosen because:
+
+* A maximum of two has no basis in the properties of the scripts involved,
+  it is an artifact of ``wcwidth()`` only ever returning zero, one or two,
+  a range designed for CJK text.
+
+* Very common graphemes need three cells, such as a consonant with a two part
+  vowel, (Tamil கொ, Bengali কো, Malayalam കൊ, Myanmar ကော) or with a vowel sign
+  and a spacing anusvara or visarga (Malayalam കാം, Devanagari षोः). A maximum
+  of two would squeeze these into two thirds of their natural width, the very
+  problem spacing marks widening cells is meant to fix.
+
+* The widest graphemes in real text, made of spacing marks alone, are a
+  consonant with a two part vowel and an anusvara or visarga, which are four
+  cells wide, for example, the Bengali abbreviation কোং (company).
+
+* For graphemes up to four cells wide, apart from those containing the
+  precomposed two part vowels or letters described above, the width is the
+  same as the sum of the ``wcwidth()`` of the code points, which is what the C
+  library, readline, shells and terminal multiplexers compute, so these
+  programs agree with terminals implementing this algorithm for most text
+  without any changes. A maximum of two would disagree with them for every
+  grapheme three cells wide.
+
+* A maximum keeps the width of a cell bounded, so that terminals can store it
+  in a fixed number of bits, any grapheme fits on a line at least four cells
+  wide, and text with large numbers of spacing marks cannot move the cursor
+  arbitrarily far. Allowing more than four cells would benefit no text that
+  occurs in practice.
+
+Note that this does not apply to *conjuncts*, where consonants are joined by a
+virama, such as :code:`U+0915 U+094D U+0937` (क्ष), the second consonant of a
+conjunct is in the same grapheme as the first one and adds no width.

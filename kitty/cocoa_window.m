@@ -245,11 +245,60 @@ update_secure_input_menu_bar_indicator(BOOL enabled) {
 + (GlobalMenuTarget *)shared_instance;
 @end
 
+// The menu actions that are done by setting a pending action, as selector, action
+#define GLOBAL_MENU_PENDING_ACTIONS(X)                                                    \
+    X(edit_config_file, PREFERENCES_WINDOW)                                               \
+    X(new_os_window, NEW_OS_WINDOW)                                                       \
+    X(detach_tab, DETACH_TAB)                                                             \
+    X(close_os_window, CLOSE_OS_WINDOW)                                                   \
+    X(close_tab, CLOSE_TAB)                                                               \
+    X(new_tab, NEW_TAB)                                                                   \
+    X(next_tab, NEXT_TAB)                                                                 \
+    X(previous_tab, PREVIOUS_TAB)                                                         \
+    X(new_window, NEW_WINDOW)                                                             \
+    X(close_window, CLOSE_WINDOW)                                                         \
+    X(reset_terminal, RESET_TERMINAL)                                                     \
+    X(clear_terminal_and_scrollback, CLEAR_TERMINAL_AND_SCROLLBACK)                       \
+    X(clear_scrollback, CLEAR_SCROLLBACK)                                                 \
+    X(clear_screen, CLEAR_SCREEN)                                                         \
+    X(clear_last_command, CLEAR_LAST_COMMAND)                                             \
+    X(reload_config, RELOAD_CONFIG)                                                       \
+    X(toggle_macos_secure_keyboard_entry, TOGGLE_MACOS_SECURE_KEYBOARD_ENTRY)             \
+    X(macos_cycle_through_os_windows, MACOS_CYCLE_THROUGH_OS_WINDOWS)                     \
+    X(macos_cycle_through_os_windows_backwards, MACOS_CYCLE_THROUGH_OS_WINDOWS_BACKWARDS) \
+    X(search_scrollback, SEARCH_SCROLLBACK)                                               \
+    X(toggle_fullscreen, TOGGLE_FULLSCREEN)                                               \
+    X(open_kitty_website, OPEN_KITTY_WEBSITE)                                             \
+    X(hide_macos_app, HIDE)                                                               \
+    X(hide_macos_other_apps, HIDE_OTHERS)                                                 \
+    X(minimize_macos_window, MINIMIZE)                                                    \
+    X(quit, QUIT)                                                                         \
+    X(paste_from_clipboard, PASTE_FROM_CLIPBOARD)                                         \
+    X(copy_or_noop, COPY_OR_NOOP)
+
+static CocoaPendingAction
+pending_action_for_selector(SEL sel) {
+#define X(name, which) \
+    if (sel == @selector(name:)) return which;
+    GLOBAL_MENU_PENDING_ACTIONS(X)
+#undef X
+    return NUM_COCOA_PENDING_ACTIONS;
+}
+
 #define PENDING(selector, which)               \
     -(void)selector : (id)sender {             \
         (void)sender;                          \
         set_cocoa_pending_action(which, NULL); \
     }
+
+static Screen *
+active_screen(void) {
+    OSWindow *osw = current_os_window();
+    if (!osw || osw->active_tab >= osw->num_tabs) return NULL;
+    Tab *tab = osw->tabs + osw->active_tab;
+    if (tab->active_window >= tab->num_windows) return NULL;
+    return tab->windows[tab->active_window].render_data.screen;
+}
 
 @implementation GlobalMenuTarget
 
@@ -260,36 +309,16 @@ update_secure_input_menu_bar_indicator(BOOL enabled) {
     }
 }
 
-PENDING(edit_config_file, PREFERENCES_WINDOW)
-PENDING(new_os_window, NEW_OS_WINDOW)
-PENDING(detach_tab, DETACH_TAB)
-PENDING(close_os_window, CLOSE_OS_WINDOW)
-PENDING(close_tab, CLOSE_TAB)
-PENDING(new_tab, NEW_TAB)
-PENDING(next_tab, NEXT_TAB)
-PENDING(previous_tab, PREVIOUS_TAB)
-PENDING(new_window, NEW_WINDOW)
-PENDING(close_window, CLOSE_WINDOW)
-PENDING(reset_terminal, RESET_TERMINAL)
-PENDING(clear_terminal_and_scrollback, CLEAR_TERMINAL_AND_SCROLLBACK)
-PENDING(clear_scrollback, CLEAR_SCROLLBACK)
-PENDING(clear_screen, CLEAR_SCREEN)
-PENDING(clear_last_command, CLEAR_LAST_COMMAND)
-PENDING(reload_config, RELOAD_CONFIG)
-PENDING(toggle_macos_secure_keyboard_entry, TOGGLE_MACOS_SECURE_KEYBOARD_ENTRY)
-PENDING(macos_cycle_through_os_windows, MACOS_CYCLE_THROUGH_OS_WINDOWS)
-PENDING(macos_cycle_through_os_windows_backwards, MACOS_CYCLE_THROUGH_OS_WINDOWS_BACKWARDS)
-PENDING(search_scrollback, SEARCH_SCROLLBACK)
-PENDING(toggle_fullscreen, TOGGLE_FULLSCREEN)
-PENDING(open_kitty_website, OPEN_KITTY_WEBSITE)
-PENDING(hide_macos_app, HIDE)
-PENDING(hide_macos_other_apps, HIDE_OTHERS)
-PENDING(minimize_macos_window, MINIMIZE)
-PENDING(quit, QUIT)
-PENDING(paste_from_clipboard, PASTE_FROM_CLIPBOARD)
-PENDING(copy_or_noop, COPY_OR_NOOP)
+GLOBAL_MENU_PENDING_ACTIONS(PENDING)
 
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    const CocoaPendingAction pending_action = pending_action_for_selector(item.action);
+    if (pending_action < NUM_COCOA_PENDING_ACTIONS && is_cocoa_action_blocked_by_modal_popup(pending_action) && focused_os_window_modal_id()) {
+        // Not done while the focused OS window has a modal popup, which gets
+        // all input. A disabled item does not take its shortcut, which then
+        // goes to kitty, that blocks it and flashes the popup.
+        return NO;
+    }
     if (item.action == @selector(toggle_macos_secure_keyboard_entry:)) {
         item.state = [SecureKeyboardEntryController sharedInstance].isDesired ? NSControlStateValueOn : NSControlStateValueOff;
     } else if (item.action == @selector(toggle_fullscreen:)) {
@@ -307,18 +336,13 @@ PENDING(copy_or_noop, COPY_OR_NOOP)
     } else if (item.action == @selector(paste_from_clipboard:)) {
         if (![NSApp keyWindow]) return NO;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        Screen *screen = active_screen();
+        if (screen && screen->modes.mPASTE_EVENTS) return [pb types].count > 0;
         if (![pb stringForType:NSPasteboardTypeString]) return NO;
     } else if (item.action == @selector(copy_or_noop:)) {
         if (![NSApp keyWindow]) return NO;
-        OSWindow *osw = current_os_window();
-        if (osw && osw->num_tabs > osw->active_tab) {
-            Tab *tab = osw->tabs + osw->active_tab;
-            if (tab->num_windows > tab->active_window) {
-                Screen *screen = tab->windows[tab->active_window].render_data.screen;
-                if (screen && screen_has_selection(screen)) return YES;
-            }
-        }
-        return NO;
+        Screen *screen = active_screen();
+        return screen && screen_has_selection(screen);
     }
     return YES;
 }
@@ -437,8 +461,7 @@ do_notification_callback(const char *identifier, const char *event, const char *
     (void)(center);
     (void)notification;
     UNNotificationPresentationOptions options = UNNotificationPresentationOptionSound;
-    if (@available(macOS 11.0, *)) options |= UNNotificationPresentationOptionList | UNNotificationPresentationOptionBanner;
-    else options |= (1 << 2); // UNNotificationPresentationOptionAlert avoid deprecated warning
+    options |= UNNotificationPresentationOptionList | UNNotificationPresentationOptionBanner;
     completionHandler(options);
 }
 
@@ -540,20 +563,11 @@ schedule_notification(
         if (appname) content.threadIdentifier = @(appname);
         if (category_id) content.categoryIdentifier = @(category_id);
         if (!muted) content.sound = [UNNotificationSound defaultSound];
-#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 120000
         switch (urgency) {
-            case 0: content.interruptionLevel = UNNotificationInterruptionLevelPassive;
-            case 2: content.interruptionLevel = UNNotificationInterruptionLevelCritical;
-            default: content.interruptionLevel = UNNotificationInterruptionLevelActive;
+            case 0: content.interruptionLevel = UNNotificationInterruptionLevelPassive; break;
+            case 2: content.interruptionLevel = UNNotificationInterruptionLevelTimeSensitive; break;
+            default: content.interruptionLevel = UNNotificationInterruptionLevelActive; break;
         }
-#else
-        if ([content respondsToSelector:@selector(interruptionLevel)]) {
-            NSUInteger level = 1;
-            if (urgency == 0) level = 0;
-            else if (urgency == 2) level = 3;
-            [content setValue:@(level) forKey:@"interruptionLevel"];
-        }
-#endif
         if (image_path) {
             @try {
                 NSError *error;
@@ -647,18 +661,22 @@ drain_pending_notifications(BOOL granted) {
 
 static PyObject *
 cocoa_remove_delivered_notification(PyObject *self UNUSED, PyObject *x) {
+    COCOA_GUARD_BEGIN;
     if (!PyUnicode_Check(x)) {
         PyErr_SetString(PyExc_TypeError, "identifier must be a string");
         return NULL;
     }
     if (remove_delivered_notification(PyUnicode_AsUTF8(x))) { Py_RETURN_TRUE; }
     Py_RETURN_FALSE;
+    COCOA_PY_GUARD_END(NULL);
 }
 
 static PyObject *
 cocoa_live_delivered_notifications(PyObject *self UNUSED, PyObject *x UNUSED) {
+    COCOA_GUARD_BEGIN;
     if (live_delivered_notifications()) { Py_RETURN_TRUE; }
     Py_RETURN_FALSE;
+    COCOA_PY_GUARD_END(NULL);
 }
 
 static UNNotificationCategory *
@@ -689,6 +707,7 @@ set_notification_categories(UNUserNotificationCenter *center, PyObject *categori
 
 static PyObject *
 cocoa_send_notification(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
+    COCOA_GUARD_BEGIN;
     const char *identifier = "", *title = "", *body = "", *appname = "", *image_path = "";
     int urgency = 1;
     PyObject *category, *categories;
@@ -729,6 +748,7 @@ cocoa_send_notification(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
                             dispatch_async(dispatch_get_main_queue(), ^{ drain_pending_notifications(granted); });
                           }];
     Py_RETURN_NONE;
+    COCOA_PY_GUARD_END(NULL);
 }
 
 @interface ServiceProvider : NSObject
@@ -1017,11 +1037,14 @@ cocoa_create_global_menu(void) {
 
 void
 cocoa_application_lifecycle_event(bool application_launch_finished) {
+    COCOA_GUARD_BEGIN;
     if (!application_launch_finished) cocoa_create_global_menu(); // applicationWillFinishLaunching
+    COCOA_GUARD_END();
 }
 
 void
 cocoa_update_menu_bar_title(PyObject *pytitle) {
+    COCOA_GUARD_BEGIN;
     if (!pytitle) return;
     NSString *title = nil;
     if (OPT(macos_menubar_title_max_length) > 0 && PyUnicode_GetLength(pytitle) > OPT(macos_menubar_title_max_length)) {
@@ -1044,6 +1067,7 @@ cocoa_update_menu_bar_title(PyObject *pytitle) {
         [title_menu setSubmenu:m];
         [m release];
     }
+    COCOA_GUARD_END();
 }
 
 void
@@ -1053,6 +1077,7 @@ cocoa_clear_global_shortcuts(void) {
 
 void
 cocoa_recreate_global_menu(void) {
+    COCOA_GUARD_BEGIN;
     if (title_menu != NULL) {
         NSMenu *bar = [NSApp mainMenu];
         [bar removeItem:title_menu];
@@ -1074,6 +1099,7 @@ cocoa_recreate_global_menu(void) {
     } else cocoa_create_global_menu();
     SecureKeyboardEntryController *k = [SecureKeyboardEntryController sharedInstance];
     update_secure_input_menu_bar_indicator(k.isDesired);
+    COCOA_GUARD_END();
 }
 
 
@@ -1090,42 +1116,55 @@ cocoa_alt_option_key_pressed(NSUInteger flags) {
 
 void
 cocoa_toggle_secure_keyboard_entry(void) {
+    COCOA_GUARD_BEGIN;
     SecureKeyboardEntryController *k = [SecureKeyboardEntryController sharedInstance];
     [k toggle];
     [[NSUserDefaults standardUserDefaults] setBool:k.isDesired forKey:@"SecureKeyboardEntry"];
     update_secure_input_menu_bar_indicator(k.isDesired);
+    COCOA_GUARD_END();
 }
 
 void
 cocoa_hide(void) {
+    COCOA_GUARD_BEGIN;
     [[NSApplication sharedApplication] performSelectorOnMainThread:@selector(hide:) withObject:nil waitUntilDone:NO];
+    COCOA_GUARD_END();
 }
 
 void
 cocoa_hide_others(void) {
+    COCOA_GUARD_BEGIN;
     [[NSApplication sharedApplication] performSelectorOnMainThread:@selector(hideOtherApplications:) withObject:nil waitUntilDone:NO];
+    COCOA_GUARD_END();
 }
 
 void
 cocoa_minimize(void *w) {
+    COCOA_GUARD_BEGIN;
     NSWindow *window = (NSWindow *)w;
     if (window && !window.miniaturized) [window performSelectorOnMainThread:@selector(performMiniaturize:) withObject:nil waitUntilDone:NO];
+    COCOA_GUARD_END();
 }
 
 void
 cocoa_focus_window(void *w) {
+    COCOA_GUARD_BEGIN;
     NSWindow *window = (NSWindow *)w;
     [window makeKeyWindow];
+    COCOA_GUARD_END();
 }
 
 long
 cocoa_window_number(void *w) {
+    COCOA_GUARD_BEGIN;
     NSWindow *window = (NSWindow *)w;
     return [window windowNumber];
+    COCOA_GUARD_END(0);
 }
 
 size_t
 cocoa_get_workspace_ids(void *w, size_t *workspace_ids, size_t array_sz) {
+    COCOA_GUARD_BEGIN;
     NSWindow *window = (NSWindow *)w;
     if (!window) return 0;
     NSArray *window_array = @[ @([window windowNumber]) ];
@@ -1139,10 +1178,12 @@ cocoa_get_workspace_ids(void *w, size_t *workspace_ids, size_t array_sz) {
     } else ans = 0;
     CFRelease(spaces);
     return ans;
+    COCOA_GUARD_END(0);
 }
 
 static PyObject *
 cocoa_get_lang(PyObject UNUSED *self, PyObject *args UNUSED) {
+    COCOA_GUARD_BEGIN;
     @autoreleasepool {
         NSString *lang_code = [[NSLocale currentLocale] languageCode];
         NSString *country_code = [[NSLocale currentLocale] objectForKey:NSLocaleCountryCode];
@@ -1150,10 +1191,12 @@ cocoa_get_lang(PyObject UNUSED *self, PyObject *args UNUSED) {
         return Py_BuildValue(
             "sss", lang_code ? [lang_code UTF8String] : "", country_code ? [country_code UTF8String] : "", identifier ? [identifier UTF8String] : "");
     } // autoreleasepool
+    COCOA_PY_GUARD_END(NULL);
 }
 
 monotonic_t
 cocoa_cursor_blink_interval(void) {
+    COCOA_GUARD_BEGIN;
     @autoreleasepool {
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         double on_period_ms = [defaults doubleForKey:@"NSTextInsertionPointBlinkPeriodOn"];
@@ -1168,15 +1211,19 @@ cocoa_cursor_blink_interval(void) {
         return ans > max_value ? 0ll : ms_double_to_monotonic_t(ans);
 
     } // autoreleasepool
+    COCOA_GUARD_END(-1);
 }
 
 void
 cocoa_set_activation_policy(bool hide_from_tasks) {
+    COCOA_GUARD_BEGIN;
     [NSApp setActivationPolicy:(hide_from_tasks ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular)];
+    COCOA_GUARD_END();
 }
 
 static PyObject *
 cocoa_set_url_handler(PyObject UNUSED *self, PyObject *args) {
+    COCOA_GUARD_BEGIN;
     @autoreleasepool {
         const char *url_scheme = NULL, *bundle_id = NULL;
         if (!PyArg_ParseTuple(args, "s|z", &url_scheme, &bundle_id)) return NULL;
@@ -1199,10 +1246,12 @@ cocoa_set_url_handler(PyObject UNUSED *self, PyObject *args) {
         PyErr_Format(PyExc_OSError, "Failed to set default handler with error code: %d", err);
         return NULL;
     } // autoreleasepool
+    COCOA_PY_GUARD_END(NULL);
 }
 
 static PyObject *
 cocoa_set_app_icon(PyObject UNUSED *self, PyObject *args) {
+    COCOA_GUARD_BEGIN;
     @autoreleasepool {
         const char *icon_path = NULL, *app_path = NULL;
         if (!PyArg_ParseTuple(args, "s|z", &icon_path, &app_path)) return NULL;
@@ -1246,12 +1295,14 @@ cocoa_set_app_icon(PyObject UNUSED *self, PyObject *args) {
         return NULL;
 
     } // autoreleasepool
+    COCOA_PY_GUARD_END(NULL);
 }
 
 static NSImage *custom_dock_icon = nil;
 
 static PyObject *
 cocoa_set_dock_icon(PyObject UNUSED *self, PyObject *args) {
+    COCOA_GUARD_BEGIN;
     @autoreleasepool {
         const char *icon_path = NULL;
         if (!PyArg_ParseTuple(args, "s", &icon_path)) return NULL;
@@ -1267,12 +1318,15 @@ cocoa_set_dock_icon(PyObject UNUSED *self, PyObject *args) {
             custom_dock_icon = [icon_image retain];
             Py_RETURN_NONE;
         }
+        PyErr_Format(PyExc_FileNotFoundError, "Icon file not found: %s", icon_path);
         return NULL;
 
     } // autoreleasepool
+    COCOA_PY_GUARD_END(NULL);
 }
 
 static NSSound *beep_sound = nil;
+static char *beep_path = NULL;
 
 static void
 cleanup(void) {
@@ -1281,6 +1335,8 @@ cleanup(void) {
         dockMenu = nil;
         if (beep_sound) [beep_sound release];
         beep_sound = nil;
+        free(beep_path);
+        beep_path = NULL;
 
         drain_pending_notifications(NO);
         free(notification_queue.notifications);
@@ -1292,17 +1348,20 @@ cleanup(void) {
 
 void
 cocoa_system_beep(const char *path) {
+    COCOA_GUARD_BEGIN;
     if (!path) {
         NSBeep();
         return;
     }
-    static const char *beep_path = NULL;
-    if (beep_path != path) {
+    if (!beep_path || strcmp(beep_path, path) != 0) {
         if (beep_sound) [beep_sound release];
         beep_sound = [[NSSound alloc] initWithContentsOfFile:@(path) byReference:YES];
+        free(beep_path);
+        beep_path = strdup(path);
     }
     if (beep_sound) [beep_sound play];
     else NSBeep();
+    COCOA_GUARD_END();
 }
 
 static void
@@ -1314,6 +1373,30 @@ uncaughtExceptionHandler(NSException *exception) {
 void
 cocoa_set_uncaught_exception_handler(void) {
     NSSetUncaughtExceptionHandler(&uncaughtExceptionHandler);
+}
+
+void
+cocoa_log_exception(id exception, const char *where, bool log, bool set_python_error) {
+    @try {
+        @autoreleasepool {
+            NSString *d = [exception description], *stack = nil;
+            if ([exception isKindOfClass:[NSException class]]) {
+                NSException *e = exception;
+                d = [NSString stringWithFormat:@"%@: %@", e.name, e.reason];
+                // The stack at the point the exception was thrown
+                stack = [e.callStackSymbols componentsJoinedByString:@"\n"];
+            }
+            const char *desc = d.UTF8String;
+            if (log) {
+                log_error("Caught Objective-C exception in %s: %s", where, desc ? desc : "unknown");
+                if (stack.UTF8String) log_error("Exception stack:\n%s", stack.UTF8String);
+            }
+            if (set_python_error && !PyErr_Occurred()) PyErr_Format(PyExc_RuntimeError, "Objective-C exception in %s: %s", where, desc ? desc : "unknown");
+        }
+    } @catch (id) {
+        if (log) log_error("Caught Objective-C exception in %s", where);
+        if (set_python_error && !PyErr_Occurred()) PyErr_Format(PyExc_RuntimeError, "Objective-C exception in %s", where);
+    }
 }
 
 static PyObject *
@@ -1374,6 +1457,7 @@ render_emoji(NSString *text, unsigned image_size, const char *output_path) {
 
 static PyObject *
 bundle_image_as_png(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
+    COCOA_GUARD_BEGIN;
     @autoreleasepool {
         const char *b, *output_path = NULL;
         int image_type = 1;
@@ -1396,12 +1480,7 @@ bundle_image_as_png(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
             } break;
             case 2: return render_emoji(@(b), image_size, output_path);
             default:
-                if (@available(macOS 11.0, *)) {
-                    icon = [NSImage imageWithSystemSymbolName:@(b) accessibilityDescription:@""]; // autoreleased
-                } else {
-                    PyErr_SetString(PyExc_ValueError, "Your version of macOS is too old to use symbol images, need >= 11.0");
-                    return NULL;
-                }
+                icon = [NSImage imageWithSystemSymbolName:@(b) accessibilityDescription:@""]; // autoreleased
                 break;
         }
         if (!icon) {
@@ -1410,6 +1489,7 @@ bundle_image_as_png(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
         }
         return convert_image_to_png(icon, image_size, output_path);
     }
+    COCOA_PY_GUARD_END(NULL);
 }
 
 static PyObject *
@@ -1504,6 +1584,7 @@ animate_dock_progress_bar(id_type timer_id UNUSED, void *data UNUSED) {
 
 static PyObject *
 cocoa_show_progress_bar_on_dock_icon(PyObject *self UNUSED, PyObject *args) {
+    COCOA_GUARD_BEGIN;
     float percent = -100;
     if (!PyArg_ParseTuple(args, "|f", &percent)) return NULL;
     NSDockTile *dockTile = [NSApp dockTile];
@@ -1547,6 +1628,7 @@ cocoa_show_progress_bar_on_dock_icon(PyObject *self UNUSED, PyObject *args) {
     [dockTile setContentView:(remove_pbar && custom_dock_icon == nil) ? nil : dock_content_view];
     [dockTile display];
     Py_RETURN_NONE;
+    COCOA_PY_GUARD_END(NULL);
 }
 // }}}
 
@@ -1556,12 +1638,14 @@ static bool dock_badge_is_set = false;
 
 void
 cocoa_set_dock_badge(const char *label) {
+    COCOA_GUARD_BEGIN;
     @autoreleasepool {
         NSDockTile *dockTile = [NSApp dockTile];
         [dockTile setBadgeLabel:label ? @(label) : nil];
         [dockTile display];
         dock_badge_is_set = (label != NULL);
     }
+    COCOA_GUARD_END();
 }
 
 void
@@ -1573,12 +1657,15 @@ cocoa_clear_dock_badge_if_set(void) {
 
 static PyObject *
 cocoa_is_secure_input_enabled(PyObject *self UNUSED, PyObject *args UNUSED) {
+    COCOA_GUARD_BEGIN;
     SecureKeyboardEntryController *k = [SecureKeyboardEntryController sharedInstance];
     return Py_NewRef(k.isDesired ? Py_True : Py_False);
+    COCOA_PY_GUARD_END(NULL);
 }
 
 static PyObject *
 cocoa_get_machine_id(PyObject *self UNUSED, PyObject *args UNUSED) {
+    COCOA_GUARD_BEGIN;
     static char ans[1024] = {0};
     static bool done = false;
     if (!done) {
@@ -1589,15 +1676,16 @@ cocoa_get_machine_id(PyObject *self UNUSED, PyObject *args UNUSED) {
         if (service) {
             CFTypeRef uuid = IORegistryEntryCreateCFProperty(service, CFSTR("IOPlatformUUID"), kCFAllocatorDefault, 0);
             if (uuid) {
-                // Transfer ownership to NSString using ARC __bridge_transfer
                 NSString *s = (NSString *)uuid;
                 [s getCString:ans maxLength:sizeof(ans) encoding:NSUTF8StringEncoding];
+                CFRelease(uuid);
             }
             // Release the I/O object
             IOObjectRelease(service);
         }
     }
     return PyUnicode_FromString(ans);
+    COCOA_PY_GUARD_END(NULL);
 }
 
 // Keychain {{{
@@ -1800,6 +1888,7 @@ static PyMethodDef module_methods[] = {
 
 bool
 init_cocoa(PyObject *module) {
+    COCOA_GUARD_BEGIN;
     cocoa_clear_global_shortcuts();
     if (PyModule_AddFunctions(module, module_methods) != 0) return false;
     register_at_exit_cleanup_func(COCOA_CLEANUP_FUNC, cleanup);
@@ -1823,10 +1912,12 @@ init_cocoa(PyObject *module) {
                                                                   }
                                                                 }];
     return true;
+    COCOA_PY_GUARD_END(false);
 }
 
 bool
 cocoa_yield_reopen_to_other_instance(void) {
+    COCOA_GUARD_BEGIN;
     // When a notification is clicked, macOS delivers the response to the kitty
     // instance that posted it, which brings itself forward. Then usernoted asks
     // LaunchServices to bring the application forward by bundle URL, which
@@ -1859,4 +1950,5 @@ cocoa_yield_reopen_to_other_instance(void) {
 #undef NSApplicationActivateIgnoringOtherApps
     }
     return true;
+    COCOA_GUARD_END(false);
 }

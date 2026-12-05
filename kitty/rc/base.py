@@ -106,8 +106,11 @@ active window, one being the previously active window and so on.
 The field :code:`neighbor` refers to a neighbor of the active window in the specified direction, which can be:
 :code:`left`, :code:`right`, :code:`top` or :code:`bottom`.
 
-The field :code:`session` matches windows that were created in the specified session.
-Use the expression :code:`^$` to match windows that were not created in a session and
+The field :code:`session` matches windows that belong to the specified session.
+A window belongs to the session it was created in or, if it was not created in a session,
+to the session its tab was created in. Windows in OS window docks and floats do not belong to the
+session of their tab.
+Use the expression :code:`^$` to match windows that do not belong to a session and
 :code:`.` to match the currently active session and :code:`~` to match either the currently
 active session or the last active session when no session is active.
 
@@ -120,14 +123,24 @@ as with the :code:`env` field.
 The field :code:`state` matches on the state of the window. Supported states
 are: :code:`active`, :code:`focused`, :code:`needs_attention`,
 :code:`parent_active`, :code:`parent_focused`, :code:`focused_os_window`,
-:code:`self`, :code:`overlay_parent`.  Active windows are the windows that are
+:code:`self`, :code:`overlay_parent`, :code:`floating`, :code:`hidden`,
+:code:`visible`.  Active windows are the windows that are
 active in their parent tab. There is only one focused window and it is the
 window to which keyboard events are delivered. If no window is focused, the
 last focused window is matched. The value :code:`focused_os_window` matches
 all windows in the currently focused OS window. The value :code:`self` matches
 the window in which the remote control command is run. The value
 :code:`overlay_parent` matches the window that is under the :code:`self`
-window, when the self window is an overlay.
+window, when the self window is an overlay. The value :code:`floating` matches
+:ref:`floating windows <floats>`. The value :code:`hidden` matches floating
+windows that have been explicitly hidden, for example with
+:ac:`toggle_floating_window` or :code:`hidden=yes` in :option:`launch
+--float-spec`. It does *not* match windows that merely happen to not be shown,
+such as windows covered by an overlay, the inactive windows in the
+:doc:`Stack layout </layouts>` or windows in inactive tabs. Use :code:`not
+state:visible` for those. The value :code:`visible` matches windows that are
+currently shown: they are not covered by an overlay, hidden by the layout or
+explicitly hidden, and are in the active tab of their OS window.
 
 Note that you can use the :ref:`kitten @ ls <at-ls>` command to get a list of windows.
 """
@@ -156,7 +169,7 @@ The :code:`recent` number matches recently active tabs in the currently active O
 active tab, one the previously active tab and so on.
 
 The field :code:`session` matches tabs that were created in the specified session.
-Use the expression :code:`^$` to match windows that were not created in a session and
+Use the expression :code:`^$` to match tabs that were not created in a session and
 :code:`.` to match the currently active session and :code:`~` to match either the currently
 active session or the last active session when no session is active.
 
@@ -293,41 +306,46 @@ class ArgsHandling:
 
 
 class StreamInFlight:
+    # The maximum amount of data buffered for a single stream and for all in
+    # flight streams of a command
+    max_stream_data = 128 * 1024 * 1024
+    max_buffered_data = 2 * max_stream_data
+
     def __init__(self) -> None:
-        self.stream_id = ''
-        self.tempfile: BytesIO | None = None
+        # Data received so far on streams that have not completed, by stream id.
+        # Streams from different clients can be interleaved, so each has its own buffer.
+        self.buffers: dict[str, BytesIO] = {}
 
     def discard(self, stream_id: str) -> None:
         # Drop any data received for the specified stream, if it is in flight
-        if stream_id and stream_id == self.stream_id:
-            self.stream_id = ''
-            if self.tempfile is not None:
-                self.tempfile.close()
-                self.tempfile = None
+        if (t := self.buffers.pop(stream_id, None)) is not None:
+            t.close()
 
     def handle_data(self, stream_id: str, data: bytes) -> AsyncResponse | BytesIO:
-        from ..remote_control import close_active_stream
+        from ..remote_control import active_streams, close_active_stream
 
-        def abort_stream() -> None:
-            close_active_stream(self.stream_id)
-            self.discard(self.stream_id)
+        def is_registered(sid: str) -> bool:
+            s = active_streams.get(sid)
+            return s is not None and command_for_name(s.cmd).stream_in_flight is self
 
-        if stream_id != self.stream_id:
-            abort_stream()
-            self.stream_id = stream_id
-        if self.tempfile is None:
-            self.tempfile = BytesIO()
-        t = self.tempfile
+        t = self.buffers.get(stream_id)
+        if t is None:
+            # Buffers of registered streams are discarded when the stream is
+            # aborted. Unregistered streams, such as those from remote control
+            # mappings, which are sent synchronously, are never aborted, so
+            # drop any left over from a stream that did not complete.
+            for sid in [sid for sid in self.buffers if not is_registered(sid)]:
+                self.discard(sid)
+            t = self.buffers[stream_id] = BytesIO()
         if data:
-            if (t.tell() + len(data)) > 128 * 1024 * 1024:
-                abort_stream()
+            if t.tell() + len(data) > self.max_stream_data or sum(b.tell() for b in self.buffers.values()) + len(data) > self.max_buffered_data:
+                close_active_stream(stream_id)
+                self.discard(stream_id)
                 raise StreamError('Too much data being sent')
             t.write(data)
             return AsyncResponse()
-        close_active_stream(self.stream_id)
-        self.stream_id = ''
-        self.tempfile = None
-        t.flush()
+        close_active_stream(stream_id)
+        del self.buffers[stream_id]
         return t
 
 

@@ -81,10 +81,8 @@ uti_to_mime(NSString *uti) {
         buf[j] = 0;
         return buf;
     }
-    if (@available(macOS 11.0, *)) {
-        UTType *t = [UTType typeWithIdentifier:uti]; // auto-released
-        if (t.preferredMIMEType != nil) return [t.preferredMIMEType UTF8String];
-    }
+    UTType *t = [UTType typeWithIdentifier:uti]; // auto-released
+    if (t.preferredMIMEType != nil) return [t.preferredMIMEType UTF8String];
     return "";
 }
 
@@ -475,6 +473,17 @@ releaseMonitor(_GLFWwindow *window) {
     _glfwRestoreVideoModeNS(window->monitor);
 }
 
+// Converts the time of an event, in seconds since system startup, to
+// monotonic() time. The clocks differ, so only the age of the event is used. See
+// MAX_INPUT_EVENT_AGE_SECONDS for implausible ages.
+static monotonic_t
+event_timestamp_to_monotonic(NSEvent *event) {
+    const monotonic_t now = monotonic();
+    const NSTimeInterval age = [[NSProcessInfo processInfo] systemUptime] - [event timestamp];
+    if (!(age >= 0 && age <= MAX_INPUT_EVENT_AGE_SECONDS)) return now;
+    return now - s_double_to_monotonic_t(age);
+}
+
 // Translates macOS key modifiers into GLFW ones
 //
 static int
@@ -679,7 +688,7 @@ static void flush_focus_loss_text(_GLFWwindow *window);
     }
     [currentScreenStates release];
 
-    if (window->context.client != GLFW_NO_API) [window->context.nsgl.object update];
+    _glfwInputNativeSurfaceChanged(window);
 
     if (_glfw.ns.disabledCursorWindow == window) _glfwCenterCursorInContentArea(window);
 
@@ -711,7 +720,7 @@ static void flush_focus_loss_text(_GLFWwindow *window);
 
 - (void)windowDidMove:(NSNotification *)notification {
     (void)notification;
-    if (window->context.client != GLFW_NO_API) [window->context.nsgl.object update];
+    _glfwInputNativeSurfaceChanged(window);
 
     if (_glfw.ns.disabledCursorWindow == window) _glfwCenterCursorInContentArea(window);
 
@@ -751,7 +760,7 @@ static void flush_focus_loss_text(_GLFWwindow *window);
     if (_glfw.ns.disabledCursorWindow != window && cursorInContentArea(window)) {
         double x = 0, y = 0;
         _glfwPlatformGetCursorPos(window, &x, &y);
-        _glfwInputCursorPos(window, x, y);
+        _glfwInputCursorPos(window, x, y, 0);
     }
     // macOS will send a delayed event to update the cursor to arrow after switching desktops.
     // So we need to delay and update the cursor once after that.
@@ -777,7 +786,7 @@ static void flush_focus_loss_text(_GLFWwindow *window);
 - (void)windowDidChangeScreen:(NSNotification *)notification {
     (void)notification;
     if (window->ns.renderFrameRequested && window->ns.renderFrameCallback) {
-        // Ensure that if the window changed its monitor, CVDisplayLink
+        // Ensure that if the window changed its monitor, the display link
         // is running for the new monitor
         requestRenderFrame(window, window->ns.renderFrameCallback);
     }
@@ -1024,13 +1033,7 @@ static void flush_focus_loss_text(_GLFWwindow *window);
 
 - (void)updateLayer {
     if (!window) return;
-    if (window->context.client != GLFW_NO_API) {
-        @try {
-            [window->context.nsgl.object update];
-        } @catch (NSException *e) {
-            _glfwInputError(GLFW_PLATFORM_ERROR, "Failed to update NSGL Context object with error: %s (%s)", [[e name] UTF8String], [[e reason] UTF8String]);
-        }
-    }
+    _glfwInputNativeSurfaceChanged(window);
 
     _glfwInputWindowDamage(window);
 }
@@ -1047,7 +1050,7 @@ static void flush_focus_loss_text(_GLFWwindow *window);
 
 - (void)mouseDown:(NSEvent *)event {
     if (!window) return;
-    _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, translateFlags([event modifierFlags]));
+    _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, translateFlags([event modifierFlags]), event_timestamp_to_monotonic(event));
 }
 
 - (void)mouseDragged:(NSEvent *)event {
@@ -1056,7 +1059,7 @@ static void flush_focus_loss_text(_GLFWwindow *window);
 
 - (void)mouseUp:(NSEvent *)event {
     if (!window) return;
-    _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, translateFlags([event modifierFlags]));
+    _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, translateFlags([event modifierFlags]), event_timestamp_to_monotonic(event));
 }
 
 - (void)mouseMoved:(NSEvent *)event {
@@ -1065,13 +1068,13 @@ static void flush_focus_loss_text(_GLFWwindow *window);
         const double dx = [event deltaX] - window->ns.cursorWarpDeltaX;
         const double dy = [event deltaY] - window->ns.cursorWarpDeltaY;
 
-        _glfwInputCursorPos(window, window->virtualCursorPosX + dx, window->virtualCursorPosY + dy);
+        _glfwInputCursorPos(window, window->virtualCursorPosX + dx, window->virtualCursorPosY + dy, event_timestamp_to_monotonic(event));
     } else {
         const NSRect contentRect = [window->ns.view frame];
         // NOTE: The returned location uses base 0,1 not 0,0
         const NSPoint pos = [event locationInWindow];
 
-        _glfwInputCursorPos(window, pos.x, contentRect.size.height - pos.y);
+        _glfwInputCursorPos(window, pos.x, contentRect.size.height - pos.y, event_timestamp_to_monotonic(event));
     }
 
     window->ns.cursorWarpDeltaX = 0;
@@ -1085,7 +1088,7 @@ static void flush_focus_loss_text(_GLFWwindow *window);
 
 - (void)rightMouseDown:(NSEvent *)event {
     if (!window) return;
-    _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_RIGHT, GLFW_PRESS, translateFlags([event modifierFlags]));
+    _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_RIGHT, GLFW_PRESS, translateFlags([event modifierFlags]), event_timestamp_to_monotonic(event));
 }
 
 - (void)rightMouseDragged:(NSEvent *)event {
@@ -1094,12 +1097,12 @@ static void flush_focus_loss_text(_GLFWwindow *window);
 
 - (void)rightMouseUp:(NSEvent *)event {
     if (!window) return;
-    _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_RIGHT, GLFW_RELEASE, translateFlags([event modifierFlags]));
+    _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_RIGHT, GLFW_RELEASE, translateFlags([event modifierFlags]), event_timestamp_to_monotonic(event));
 }
 
 - (void)otherMouseDown:(NSEvent *)event {
     if (!window) return;
-    _glfwInputMouseClick(window, (int)[event buttonNumber], GLFW_PRESS, translateFlags([event modifierFlags]));
+    _glfwInputMouseClick(window, (int)[event buttonNumber], GLFW_PRESS, translateFlags([event modifierFlags]), event_timestamp_to_monotonic(event));
 }
 
 - (void)otherMouseDragged:(NSEvent *)event {
@@ -1108,7 +1111,7 @@ static void flush_focus_loss_text(_GLFWwindow *window);
 
 - (void)otherMouseUp:(NSEvent *)event {
     if (!window) return;
-    _glfwInputMouseClick(window, (int)[event buttonNumber], GLFW_RELEASE, translateFlags([event modifierFlags]));
+    _glfwInputMouseClick(window, (int)[event buttonNumber], GLFW_RELEASE, translateFlags([event modifierFlags]), event_timestamp_to_monotonic(event));
 }
 
 - (void)mouseExited:(NSEvent *)event {
@@ -1427,7 +1430,10 @@ is_modifier_pressed(NSUInteger flags, NSUInteger target_mask, NSUInteger other_m
 
 - (void)scrollWheel:(NSEvent *)event {
     GLFWScrollEvent ev = {
-        .keyboard_modifiers = translateFlags([event modifierFlags]), .unscaled.x = [event scrollingDeltaX], .unscaled.y = [event scrollingDeltaY]};
+        .keyboard_modifiers = translateFlags([event modifierFlags]),
+        .unscaled.x = [event scrollingDeltaX],
+        .unscaled.y = [event scrollingDeltaY],
+        .timestamp = event_timestamp_to_monotonic(event)};
     ev.x_offset = ev.unscaled.x;
     ev.y_offset = ev.unscaled.y;
     if ([event hasPreciseScrollingDeltas]) {
@@ -1447,6 +1453,21 @@ is_modifier_pressed(NSUInteger flags, NSUInteger target_mask, NSUInteger other_m
         case NSEventPhaseMayBegin: ev.momentum_type = GLFW_MOMENTUM_PHASE_MAY_BEGIN; break;
         case NSEventPhaseNone: break;
     }
+    switch ([event phase]) {
+        case NSEventPhaseBegan: ev.phase = GLFW_SCROLL_PHASE_BEGAN; break;
+        case NSEventPhaseStationary:
+        case NSEventPhaseChanged: ev.phase = GLFW_SCROLL_PHASE_CHANGED; break;
+        case NSEventPhaseEnded: ev.phase = GLFW_SCROLL_PHASE_ENDED; break;
+        case NSEventPhaseCancelled: ev.phase = GLFW_SCROLL_PHASE_CANCELLED; break;
+        case NSEventPhaseMayBegin: ev.phase = GLFW_SCROLL_PHASE_MAY_BEGIN; break;
+        case NSEventPhaseNone: break;
+    }
+    // Only gesture based devices, trackpads and the Magic Mouse, have phases.
+    // Precise deltas without phases come from devices such as high resolution
+    // wheels that macOS does not identify.
+    if (ev.phase != GLFW_SCROLL_PHASE_NONE || ev.momentum_type != GLFW_NO_MOMENTUM_DATA) ev.source = GLFW_SCROLL_SOURCE_FINGER;
+    else ev.source = [event hasPreciseScrollingDeltas] ? GLFW_SCROLL_SOURCE_UNKNOWN : GLFW_SCROLL_SOURCE_WHEEL;
+    ev.direction_inverted = [event isDirectionInvertedFromDevice];
 
     _glfwInputScroll(window, &ev);
 }
@@ -1903,6 +1924,7 @@ _glfwPlatformRequestDropUpdate(_GLFWwindow *window UNUSED) {
 
 int
 _glfwPlatformRequestDropData(_GLFWwindow *window, const char *mime) {
+    GLFW_GUARD_BEGIN;
     _GLFWDropData *d = &window->ns.drop_data;
     if (d->in_progress_drop.data_map[@(mime)] != nil) {
         send_data_available_event_on_next_event_loop_tick(window->id, mime);
@@ -1918,6 +1940,7 @@ _glfwPlatformRequestDropData(_GLFWwindow *window, const char *mime) {
         return 0;
     }
     return ENOENT;
+    GLFW_GUARD_END(EIO);
 }
 
 static NSString *
@@ -1937,6 +1960,7 @@ NSStringFromStreamStatus(NSStreamStatus status) {
 
 ssize_t
 _glfwPlatformReadAvailableDropData(GLFWwindow *w, GLFWDropEvent *ev, char *buffer, size_t capacity) {
+    GLFW_GUARD_BEGIN;
     _GLFWwindow *window = (_GLFWwindow *)w;
     const char *mime = ev->mimes[0];
     _GLFWDropData *d = &window->ns.drop_data;
@@ -1963,11 +1987,14 @@ _glfwPlatformReadAvailableDropData(GLFWwindow *w, GLFWDropEvent *ev, char *buffe
         return -EIO;
     }
     return -ENOENT;
+    GLFW_GUARD_END(-EIO);
 }
 
 void
 _glfwPlatformEndDrop(GLFWwindow *w UNUSED, GLFWDragOperationType op UNUSED) {
+    GLFW_GUARD_BEGIN;
     free_drop_data((_GLFWwindow *)w);
+    GLFW_GUARD_END();
 }
 
 // Transfer ownership of the temporary directory holding the files fulfilled
@@ -1978,6 +2005,7 @@ _glfwPlatformEndDrop(GLFWwindow *w UNUSED, GLFWDragOperationType op UNUSED) {
 // finished.
 GLFWAPI const char *
 glfwCocoaPreserveDroppedFilePromises(GLFWwindow *w) {
+    GLFW_GUARD_BEGIN;
     static char path_buf[4096];
     path_buf[0] = 0;
     @autoreleasepool {
@@ -2000,6 +2028,7 @@ glfwCocoaPreserveDroppedFilePromises(GLFWwindow *w) {
         debug("Preserving dropped file promises in: %s\n", path_buf);
     }
     return path_buf;
+    GLFW_GUARD_END(NULL);
 }
 // }}}
 
@@ -2135,7 +2164,9 @@ flush_focus_loss_text(_GLFWwindow *window) {
 
 void
 _glfwPlatformUpdateIMEState(_GLFWwindow *w, const GLFWIMEUpdateEvent *ev) {
+    GLFW_GUARD_BEGIN;
     [w->ns.view updateIMEStateFor:ev->type focused:(bool)ev->focused];
+    GLFW_GUARD_END();
 }
 
 - (void)commitMarkedText {
@@ -2358,13 +2389,9 @@ _glfwPlatformUpdateIMEState(_GLFWwindow *w, const GLFWIMEUpdateEvent *ev) {
     return NO;
 }
 
-#if (TARGET_OS_OSX && __MAC_OS_X_VERSION_MIN_REQUIRED >= 101400)
-
 - (NSAccessibilityRole)accessibilityRole {
     return NSAccessibilityTextAreaRole;
 }
-
-#endif
 
 - (NSString *)accessibilitySelectedText {
     NSString *text = nil;
@@ -2705,8 +2732,8 @@ createNativeWindow(_GLFWwindow *window, const _GLFWwndconfig *wndconfig, const _
 //////////////////////////////////////////////////////////////////////////
 
 int
-_glfwPlatformCreateWindow(
-    _GLFWwindow *window, const _GLFWwndconfig *wndconfig, const _GLFWctxconfig *ctxconfig, const _GLFWfbconfig *fbconfig, const GLFWLayerShellConfig *lsc) {
+_glfwPlatformCreateWindow(_GLFWwindow *window, const _GLFWwndconfig *wndconfig, const _GLFWfbconfig *fbconfig, const GLFWLayerShellConfig *lsc) {
+    GLFW_GUARD_BEGIN;
     window->ns.deadKeyState = 0;
     if (lsc) {
         window->ns.layer_shell.is_active = true;
@@ -2724,24 +2751,6 @@ _glfwPlatformCreateWindow(
         case DEFAULT_COLORSPACE: break;
     }
 
-    if (ctxconfig->client != GLFW_NO_API) {
-        if (ctxconfig->source == GLFW_NATIVE_CONTEXT_API) {
-            if (!_glfwInitNSGL()) return false;
-            if (!_glfwCreateContextNSGL(window, ctxconfig, fbconfig)) return false;
-        } else if (ctxconfig->source == GLFW_EGL_CONTEXT_API) {
-            // EGL implementation on macOS use CALayer* EGLNativeWindowType so we
-            // need to get the layer for EGL window surface creation.
-            [window->ns.view setWantsLayer:YES];
-            window->ns.layer = [window->ns.view layer];
-
-            if (!_glfwInitEGL()) return false;
-            if (!_glfwCreateContextEGL(window, ctxconfig, fbconfig)) return false;
-        } else if (ctxconfig->source == GLFW_OSMESA_CONTEXT_API) {
-            if (!_glfwInitOSMesa()) return false;
-            if (!_glfwCreateContextOSMesa(window, ctxconfig, fbconfig)) return false;
-        }
-    }
-
     if (window->monitor) {
         // Do not show the window here until after setting the window size, maximized state, and full screen
         // _glfwPlatformShowWindow(window);
@@ -2750,10 +2759,12 @@ _glfwPlatformCreateWindow(
     }
 
     return true;
+    GLFW_GUARD_END(false);
 }
 
 void
 _glfwPlatformDestroyWindow(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     GLFWWindow *w = window->ns.object;
     _glfwPlatformSetWindowAttention(window, false);
     if (_glfw.ns.disabledCursorWindow == window) _glfw.ns.disabledCursorWindow = NULL;
@@ -2768,8 +2779,6 @@ _glfwPlatformDestroyWindow(_GLFWwindow *window) {
     [w orderOut:nil];
 
     if (window->monitor) releaseMonitor(window);
-
-    if (window->context.destroy) window->context.destroy(window);
 
     [w setDelegate:nil];
     [window->ns.delegate cleanup];
@@ -2797,6 +2806,7 @@ _glfwPlatformDestroyWindow(_GLFWwindow *window) {
     }
     [w close]; // sends a release to NSWindow so we dont release it
     window->ns.object = nil;
+    GLFW_GUARD_END();
 }
 
 static bool
@@ -2955,6 +2965,7 @@ screen_for_name(const char *name) {
 
 bool
 _glfwPlatformSetLayerShellConfig(_GLFWwindow *window, const GLFWLayerShellConfig *value) {
+    GLFW_GUARD_BEGIN;
 #define config window->ns.layer_shell.config
 #define nswindow window->ns.object
     window->resizable = false;
@@ -3071,10 +3082,12 @@ _glfwPlatformSetLayerShellConfig(_GLFWwindow *window, const GLFWLayerShellConfig
     return true;
 #undef config
 #undef nswindow
+    GLFW_GUARD_END(false);
 }
 
 void
 _glfwPlatformSetWindowTitle(_GLFWwindow *window, const char *title) {
+    GLFW_GUARD_BEGIN;
     if (!title) return;
     NSString *string = @(title);
     if (!string) return; // the runtime failed to convert title to an NSString
@@ -3082,6 +3095,7 @@ _glfwPlatformSetWindowTitle(_GLFWwindow *window, const char *title) {
     // HACK: Set the miniwindow title explicitly as setTitle: doesn't update it
     //       if the window lacks NSWindowStyleMaskTitled
     [window->ns.object setMiniwindowTitle:string];
+    GLFW_GUARD_END();
 }
 
 void
@@ -3091,30 +3105,37 @@ _glfwPlatformSetWindowIcon(_GLFWwindow *window UNUSED, int count UNUSED, const G
 
 void
 _glfwPlatformGetWindowPos(_GLFWwindow *window, int *xpos, int *ypos) {
+    GLFW_GUARD_BEGIN;
     const NSRect contentRect = get_window_size_without_border_in_logical_pixels(window);
 
     if (xpos) *xpos = (int)contentRect.origin.x;
     if (ypos) *ypos = (int)_glfwTransformYNS(contentRect.origin.y + contentRect.size.height - 1);
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetWindowPos(_GLFWwindow *window, int x, int y) {
+    GLFW_GUARD_BEGIN;
     const NSRect contentRect = get_window_size_without_border_in_logical_pixels(window);
     const NSRect dummyRect = NSMakeRect(x, _glfwTransformYNS(y + contentRect.size.height - 1), 0, 0);
     const NSRect frameRect = [window->ns.object frameRectForContentRect:dummyRect];
     [window->ns.object setFrameOrigin:frameRect.origin];
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformGetWindowSize(_GLFWwindow *window, int *width, int *height) {
+    GLFW_GUARD_BEGIN;
     const NSRect contentRect = get_window_size_without_border_in_logical_pixels(window);
 
     if (width) *width = (int)contentRect.size.width;
     if (height) *height = (int)contentRect.size.height;
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetWindowSize(_GLFWwindow *window, int width, int height) {
+    GLFW_GUARD_BEGIN;
     if (window->ns.layer_shell.is_active) return;
     if (window->monitor) {
         if (window->monitor->window == window) acquireMonitor(window);
@@ -3126,25 +3147,31 @@ _glfwPlatformSetWindowSize(_GLFWwindow *window, int width, int height) {
         contentRect.size = NSMakeSize(width, height);
         [window->ns.object setFrame:[window->ns.object frameRectForContentRect:contentRect] display:YES];
     }
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetWindowSizeLimits(_GLFWwindow *window, int minwidth, int minheight, int maxwidth, int maxheight) {
+    GLFW_GUARD_BEGIN;
     if (minwidth == GLFW_DONT_CARE || minheight == GLFW_DONT_CARE) [window->ns.object setContentMinSize:NSMakeSize(0, 0)];
     else [window->ns.object setContentMinSize:NSMakeSize(minwidth, minheight)];
 
     if (maxwidth == GLFW_DONT_CARE || maxheight == GLFW_DONT_CARE) [window->ns.object setContentMaxSize:NSMakeSize(DBL_MAX, DBL_MAX)];
     else [window->ns.object setContentMaxSize:NSMakeSize(maxwidth, maxheight)];
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetWindowAspectRatio(_GLFWwindow *window, int numer, int denom) {
+    GLFW_GUARD_BEGIN;
     if (numer == GLFW_DONT_CARE || denom == GLFW_DONT_CARE) [window->ns.object setResizeIncrements:NSMakeSize(1.0, 1.0)];
     else [window->ns.object setContentAspectRatio:NSMakeSize(numer, denom)];
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetWindowSizeIncrements(_GLFWwindow *window, int widthincr, int heightincr) {
+    GLFW_GUARD_BEGIN;
     if (widthincr != GLFW_DONT_CARE && heightincr != GLFW_DONT_CARE) {
         float xscale = 1, yscale = 1;
         _glfwPlatformGetWindowContentScale(window, &xscale, &yscale);
@@ -3152,19 +3179,23 @@ _glfwPlatformSetWindowSizeIncrements(_GLFWwindow *window, int widthincr, int hei
     } else {
         [window->ns.object setResizeIncrements:NSMakeSize(1.0, 1.0)];
     }
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformGetFramebufferSize(_GLFWwindow *window, int *width, int *height) {
+    GLFW_GUARD_BEGIN;
     const NSRect contentRect = get_window_size_without_border_in_logical_pixels(window);
     const NSRect fbRect = [window->ns.view convertRectToBacking:contentRect];
 
     if (width) *width = (int)fbRect.size.width;
     if (height) *height = (int)fbRect.size.height;
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformGetWindowFrameSize(_GLFWwindow *window, int *left, int *top, int *right, int *bottom) {
+    GLFW_GUARD_BEGIN;
     const NSRect contentRect = get_window_size_without_border_in_logical_pixels(window);
     const NSRect frameRect = [window->ns.object frameRectForContentRect:contentRect];
 
@@ -3172,46 +3203,60 @@ _glfwPlatformGetWindowFrameSize(_GLFWwindow *window, int *left, int *top, int *r
     if (top) *top = (int)(frameRect.origin.y + frameRect.size.height - contentRect.origin.y - contentRect.size.height);
     if (right) *right = (int)(frameRect.origin.x + frameRect.size.width - contentRect.origin.x - contentRect.size.width);
     if (bottom) *bottom = (int)(contentRect.origin.y - frameRect.origin.y);
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformGetWindowContentScale(_GLFWwindow *window, float *xscale, float *yscale) {
+    GLFW_GUARD_BEGIN;
     const NSRect points = get_window_size_without_border_in_logical_pixels(window);
     const NSRect pixels = [window->ns.view convertRectToBacking:points];
 
     if (xscale) *xscale = (float)(pixels.size.width / points.size.width);
     if (yscale) *yscale = (float)(pixels.size.height / points.size.height);
+    GLFW_GUARD_END();
 }
 
 monotonic_t
 _glfwPlatformGetDoubleClickInterval(_GLFWwindow *window UNUSED) {
+    GLFW_GUARD_BEGIN;
     return s_double_to_monotonic_t([NSEvent doubleClickInterval]);
+    GLFW_GUARD_END(s_double_to_monotonic_t(0.5));
 }
 
 void
 _glfwPlatformGetKeyboardRepeatDelay(monotonic_t *delay, monotonic_t *interval) {
+    GLFW_GUARD_BEGIN;
     if (delay) *delay = s_double_to_monotonic_t([NSEvent keyRepeatDelay]);
     if (interval) *interval = s_double_to_monotonic_t([NSEvent keyRepeatInterval]);
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformIconifyWindow(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     [window->ns.object miniaturize:nil];
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformRestoreWindow(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     if ([window->ns.object isMiniaturized]) [window->ns.object deminiaturize:nil];
     else if ([window->ns.object isZoomed]) [window->ns.object zoom:nil];
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformMaximizeWindow(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     if (![window->ns.object isZoomed]) { [window->ns.object zoom:nil]; }
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformShowWindow(_GLFWwindow *window, bool move_to_active_screen) {
+    GLFW_GUARD_BEGIN;
     const bool is_background = window->ns.layer_shell.is_active && window->ns.layer_shell.config.type == GLFW_LAYER_SHELL_BACKGROUND;
     NSWindow *nw = window->ns.object;
     if (move_to_active_screen) {
@@ -3257,10 +3302,12 @@ _glfwPlatformShowWindow(_GLFWwindow *window, bool move_to_active_screen) {
         __block __typeof__(nw) weakSelf = nw;
         dispatch_async(dispatch_get_main_queue(), ^{ weakSelf.collectionBehavior = old; });
     }
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformHideWindow(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     [window->ns.object orderOut:nil];
     pid_t prev_app_pid = _glfw.ns.previous_front_most_application;
     _glfw.ns.previous_front_most_application = 0;
@@ -3271,25 +3318,20 @@ _glfwPlatformHideWindow(_GLFWwindow *window) {
             if (_glfwPlatformWindowVisible(w)) num_visible++;
         }
         if (!num_visible) {
-            // yieldActivationToApplication was introduced in macOS 14 (Sonoma)
-            SEL selector = NSSelectorFromString(@"yieldActivationToApplication:");
-            if ([NSApp respondsToSelector:selector]) {
-                [NSApp performSelector:selector withObject:app];
-                [app activateWithOptions:0];
-            } else {
-#define NSApplicationActivateIgnoringOtherApps 2
-                [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-#undef NSApplicationActivateIgnoringOtherApps
-            }
+            [NSApp yieldActivationToApplication:app];
+            [app activateWithOptions:0];
         }
     }
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetWindowAttention(_GLFWwindow *window, bool requested) {
+    GLFW_GUARD_BEGIN;
     if (window->ns.attention_requested) [NSApp cancelUserAttentionRequest:window->ns.attention_request_id];
     window->ns.attention_requested = requested && ![NSApp isActive];
     if (window->ns.attention_requested) window->ns.attention_request_id = [NSApp requestUserAttention:NSInformationalRequest];
+    GLFW_GUARD_END();
 }
 
 int
@@ -3300,6 +3342,7 @@ _glfwPlatformWindowBell(_GLFWwindow *window UNUSED) {
 
 void
 _glfwPlatformFocusWindow(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     if (_glfwPlatformWindowIconified(window)) {
         // miniaturized windows return false in canBecomeKeyWindow therefore
         // unminiaturize first
@@ -3310,10 +3353,12 @@ _glfwPlatformFocusWindow(_GLFWwindow *window) {
         [NSApp activateIgnoringOtherApps:YES];
         [window->ns.object makeKeyAndOrderFront:nil];
     }
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetWindowMonitor(_GLFWwindow *window, _GLFWmonitor *monitor, int xpos, int ypos, int width, int height, int refreshRate UNUSED) {
+    GLFW_GUARD_BEGIN;
     if (window->monitor == monitor) {
         if (monitor) {
             if (monitor->window == window) acquireMonitor(window);
@@ -3366,78 +3411,105 @@ _glfwPlatformSetWindowMonitor(_GLFWwindow *window, _GLFWmonitor *monitor, int xp
         //       title property but the miniwindow title property is unaffected
         [window->ns.object setTitle:[window->ns.object miniwindowTitle]];
     }
+    GLFW_GUARD_END();
 }
 
 int
 _glfwPlatformWindowFocused(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     return [window->ns.object isKeyWindow];
+    GLFW_GUARD_END(false);
 }
 
 int
 _glfwPlatformWindowOccluded(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     return !([window->ns.object occlusionState] & NSWindowOcclusionStateVisible);
+    GLFW_GUARD_END(false);
 }
 
 int
 _glfwPlatformWindowIconified(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     return [window->ns.object isMiniaturized];
+    GLFW_GUARD_END(false);
 }
 
 int
 _glfwPlatformWindowVisible(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     return [window->ns.object isVisible];
+    GLFW_GUARD_END(false);
 }
 
 int
 _glfwPlatformWindowMaximized(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     return [window->ns.object isZoomed];
+    GLFW_GUARD_END(false);
 }
 
 int
 _glfwPlatformWindowHovered(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     const NSPoint point = [NSEvent mouseLocation];
 
     if ([NSWindow windowNumberAtPoint:point belowWindowWithWindowNumber:0] != [window->ns.object windowNumber]) { return false; }
 
     return NSMouseInRect(point, [window->ns.object convertRectToScreen:[window->ns.view frame]], NO);
+    GLFW_GUARD_END(false);
 }
 
 int
 _glfwPlatformFramebufferTransparent(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     return ![window->ns.object isOpaque] && ![window->ns.view isOpaque];
+    GLFW_GUARD_END(false);
 }
 
 void
 _glfwPlatformSetWindowResizable(_GLFWwindow *window, bool enabled UNUSED) {
+    GLFW_GUARD_BEGIN;
     [window->ns.object setStyleMask:getStyleMask(window)];
     [window->ns.object makeFirstResponder:window->ns.view];
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetWindowDecorated(_GLFWwindow *window, bool enabled UNUSED) {
+    GLFW_GUARD_BEGIN;
     [window->ns.object setStyleMask:getStyleMask(window)];
     [window->ns.object makeFirstResponder:window->ns.view];
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetWindowFloating(_GLFWwindow *window, bool enabled) {
+    GLFW_GUARD_BEGIN;
     if (enabled) [window->ns.object setLevel:NSFloatingWindowLevel];
     else [window->ns.object setLevel:NSNormalWindowLevel];
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetWindowMousePassthrough(_GLFWwindow *window, bool enabled) {
+    GLFW_GUARD_BEGIN;
     [window->ns.object setIgnoresMouseEvents:enabled];
+    GLFW_GUARD_END();
 }
 
 float
 _glfwPlatformGetWindowOpacity(_GLFWwindow *window) {
+    GLFW_GUARD_BEGIN;
     return (float)[window->ns.object alphaValue];
+    GLFW_GUARD_END(1.f);
 }
 
 void
 _glfwPlatformSetWindowOpacity(_GLFWwindow *window, float opacity) {
+    GLFW_GUARD_BEGIN;
     [window->ns.object setAlphaValue:opacity];
+    GLFW_GUARD_END();
 }
 
 void
@@ -3452,16 +3524,19 @@ _glfwPlatformRawMouseMotionSupported(void) {
 
 void
 _glfwPlatformGetCursorPos(_GLFWwindow *window, double *xpos, double *ypos) {
+    GLFW_GUARD_BEGIN;
     const NSRect contentRect = [window->ns.view frame];
     // NOTE: The returned location uses base 0,1 not 0,0
     const NSPoint pos = [window->ns.object mouseLocationOutsideOfEventStream];
 
     if (xpos) *xpos = pos.x;
     if (ypos) *ypos = contentRect.size.height - pos.y;
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetCursorPos(_GLFWwindow *window, double x, double y) {
+    GLFW_GUARD_BEGIN;
     updateCursorImage(window);
 
     const NSRect contentRect = [window->ns.view frame];
@@ -3480,15 +3555,19 @@ _glfwPlatformSetCursorPos(_GLFWwindow *window, double x, double y) {
 
         CGWarpMouseCursorPosition(CGPointMake(globalPoint.x, _glfwTransformYNS(globalPoint.y)));
     }
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetCursorMode(_GLFWwindow *window, int mode UNUSED) {
+    GLFW_GUARD_BEGIN;
     if (_glfwPlatformWindowFocused(window)) updateCursorMode(window);
+    GLFW_GUARD_END();
 }
 
 const char *
 _glfwPlatformGetNativeKeyName(int keycode) {
+    GLFW_GUARD_BEGIN;
     UInt32 deadKeyState = 0;
     UniChar characters[8];
     UniCharCount characterCount = 0;
@@ -3511,6 +3590,7 @@ _glfwPlatformGetNativeKeyName(int keycode) {
 
     convert_utf16_to_utf8(characters, characterCount, _glfw.ns.keyName, sizeof(_glfw.ns.keyName));
     return _glfw.ns.keyName;
+    GLFW_GUARD_END(NULL);
 }
 
 int
@@ -3583,6 +3663,7 @@ _glfwPlatformGetNativeKeyForKey(uint32_t glfw_key) {
 
 int
 _glfwPlatformCreateCursor(_GLFWcursor *cursor, const GLFWimage *image, int xhot, int yhot, int count) {
+    GLFW_GUARD_BEGIN;
     NSImage *native;
     NSBitmapImageRep *rep;
 
@@ -3617,6 +3698,7 @@ _glfwPlatformCreateCursor(_GLFWcursor *cursor, const GLFWimage *image, int xhot,
     [native release];
     if (cursor->ns.object == nil) return false;
     return true;
+    GLFW_GUARD_END(false);
 }
 
 static NSCursor *
@@ -3629,13 +3711,19 @@ load_hidden_system_cursor(NSString *name, SEL fallback) {
     const int frames = (int)[[info valueForKey:@"frames"] integerValue];
     NSCursor *cursor;
     NSImage *image = [[NSImage alloc] initWithContentsOfFile:[cursorPath stringByAppendingPathComponent:@"cursor.pdf"]];
-    if ((image == nil) || (image.isValid == NO)) { return [NSCursor performSelector:fallback]; }
+    if ((image == nil) || (image.isValid == NO)) {
+        [image release];
+        return [NSCursor performSelector:fallback];
+    }
 
     if (frames > 1) {
         const NSCompositingOperation operation = NSCompositingOperationCopy;
         const NSSize cropped_size = NSMakeSize(image.size.width, (int)(image.size.height / frames));
         NSImage *cropped = [[NSImage alloc] initWithSize:cropped_size];
-        if (cropped == nil) { return [NSCursor performSelector:fallback]; }
+        if (cropped == nil) {
+            [image release];
+            return [NSCursor performSelector:fallback];
+        }
 
         [cropped lockFocus];
         {
@@ -3643,21 +3731,25 @@ load_hidden_system_cursor(NSString *name, SEL fallback) {
             [image drawInRect:cropped_rect fromRect:cropped_rect operation:operation fraction:1];
         }
         [cropped unlockFocus];
+        [image release];
         image = cropped;
     }
 
     cursor = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint([[info valueForKey:@"hotx"] doubleValue], [[info valueForKey:@"hoty"] doubleValue])];
-    return cursor;
+    [image release];
+    if (cursor == nil) { return [NSCursor performSelector:fallback]; }
+    return [cursor autorelease];
 }
 
 int
 _glfwPlatformCreateStandardCursor(_GLFWcursor *cursor, GLFWCursorShape shape) {
+    GLFW_GUARD_BEGIN;
 #define C(name, val) \
     case name: cursor->ns.object = [NSCursor val]; break;
 #define U(name, val) \
     case name: cursor->ns.object = [NSCursor performSelector:@selector(val)]; break;
 #define S(name, val, fallback) \
-    case name: cursor->ns.object = load_hidden_system_cursor(@ #val, @selector(val)); break;
+    case name: cursor->ns.object = load_hidden_system_cursor(@ #val, @selector(fallback)); break;
     switch (shape) {
         /* start glfw to cocoa (auto generated by gen-key-constants.py do not edit) */
         C(GLFW_DEFAULT_CURSOR, arrowCursor);
@@ -3703,27 +3795,32 @@ _glfwPlatformCreateStandardCursor(_GLFWcursor *cursor, GLFWCursorShape shape) {
 
     [cursor->ns.object retain];
     return true;
+    GLFW_GUARD_END(false);
 }
 
 void
 _glfwPlatformDestroyCursor(_GLFWcursor *cursor) {
+    GLFW_GUARD_BEGIN;
     if (cursor->ns.object) [(NSCursor *)cursor->ns.object release];
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformSetCursor(_GLFWwindow *window, _GLFWcursor *cursor UNUSED) {
+    GLFW_GUARD_BEGIN;
     if (cursorInContentArea(window)) updateCursorImage(window);
+    GLFW_GUARD_END();
 }
 
 bool
 _glfwPlatformIsFullscreen(_GLFWwindow *w, unsigned int flags) {
+    GLFW_GUARD_BEGIN;
     NSWindow *window = w->ns.object;
     bool traditional = !(flags & 1);
-    if (traditional) {
-        if (@available(macOS 10.15.7, *)) return w->ns.in_traditional_fullscreen;
-    }
+    if (traditional) return w->ns.in_traditional_fullscreen;
     NSWindowStyleMask sm = [window styleMask];
     return sm & NSWindowStyleMaskFullScreen;
+    GLFW_GUARD_END(false);
 }
 
 static void
@@ -3750,94 +3847,76 @@ _glfwUpdateNotchCover(_GLFWwindow *w) {
         w->ns.notch_cover_window = nil;
     }
     if (!w->ns.in_traditional_fullscreen) return;
-    if (@available(macOS 12.0, *)) {
-        CGFloat insetTop = window.screen.safeAreaInsets.top;
-        if (insetTop <= 0) return;
-        NSRect sf = [window.screen frame];
-        NSWindow *bg_window = [[NSWindow alloc] initWithContentRect:sf styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
-        [bg_window setBackgroundColor:[NSColor clearColor]];
-        [bg_window setHasShadow:NO];
-        [bg_window setOpaque:NO];
-        [bg_window setIgnoresMouseEvents:YES];
-        [bg_window setReleasedWhenClosed:NO];
-        [bg_window setColorSpace:[window colorSpace]];
-        // Add a colored subview only in the notch strip area
-        NSView *notchView = [[NSView alloc] initWithFrame:NSMakeRect(0, sf.size.height - insetTop, sf.size.width, insetTop)];
-        notchView.wantsLayer = YES;
-        unsigned int c = w->ns.notch_cover_color;
-        float a = w->ns.notch_cover_opacity;
-        notchView.layer.backgroundColor =
-            [NSColor colorWithSRGBRed:((c >> 16) & 0xFF) / 255.0 green:((c >> 8) & 0xFF) / 255.0 blue:(c & 0xFF) / 255.0 alpha:a].CGColor;
-        [bg_window.contentView addSubview:notchView];
-        // must be above otherwise shadow of main window is rendered over bg_window
-        [window addChildWindow:bg_window ordered:NSWindowAbove];
-        w->ns.notch_cover_window = bg_window;
-        [notchView release];
-    }
+    CGFloat insetTop = window.screen.safeAreaInsets.top;
+    if (insetTop <= 0) return;
+    NSRect sf = [window.screen frame];
+    NSWindow *bg_window = [[NSWindow alloc] initWithContentRect:sf styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    [bg_window setBackgroundColor:[NSColor clearColor]];
+    [bg_window setHasShadow:NO];
+    [bg_window setOpaque:NO];
+    [bg_window setIgnoresMouseEvents:YES];
+    [bg_window setReleasedWhenClosed:NO];
+    [bg_window setColorSpace:[window colorSpace]];
+    // Add a colored subview only in the notch strip area
+    NSView *notchView = [[NSView alloc] initWithFrame:NSMakeRect(0, sf.size.height - insetTop, sf.size.width, insetTop)];
+    notchView.wantsLayer = YES;
+    unsigned int c = w->ns.notch_cover_color;
+    float a = w->ns.notch_cover_opacity;
+    notchView.layer.backgroundColor =
+        [NSColor colorWithSRGBRed:((c >> 16) & 0xFF) / 255.0 green:((c >> 8) & 0xFF) / 255.0 blue:(c & 0xFF) / 255.0 alpha:a].CGColor;
+    [bg_window.contentView addSubview:notchView];
+    // must be above otherwise shadow of main window is rendered over bg_window
+    [window addChildWindow:bg_window ordered:NSWindowAbove];
+    w->ns.notch_cover_window = bg_window;
+    [notchView release];
 }
 
 bool
 _glfwPlatformToggleFullscreen(_GLFWwindow *w, unsigned int flags) {
+    GLFW_GUARD_BEGIN;
     NSWindow *window = w->ns.object;
     bool made_fullscreen = true;
     bool traditional = !(flags & 1);
     bool ignore_safe_area_insets = flags & 2;
     NSWindowStyleMask sm = [window styleMask];
     if (traditional) {
-        if (@available(macOS 10.15.7, *)) {
-            // As of Big Turd NSWindowStyleMaskFullScreen is no longer usable
-            // Also no longer compatible after a minor release of macOS 10.15.7
-            if (!w->ns.in_traditional_fullscreen) {
-                // Apple throws NSGenericException if setStyleMask: clears
-                // NSWindowStyleMaskFullScreen outside a transition (see #9572).
-                // Split View sets this flag via the system, so fall back to
-                // Cocoa fullscreen toggle instead of the traditional path.
-                if (sm & NSWindowStyleMaskFullScreen) {
-                    [window toggleFullScreen:nil];
-                    return false;
-                }
-                w->ns.pre_full_screen_style_mask = sm;
-                w->ns.pre_traditional_fullscreen_frame = [window frame];
-                [window setStyleMask:NSWindowStyleMaskBorderless];
-                [[NSApplication sharedApplication] setPresentationOptions:NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideDock];
-                NSRect screenFrame = [window.screen frame];
-                if (!ignore_safe_area_insets) {
-                    if (@available(macOS 12.0, *)) { screenFrame.size.height -= window.screen.safeAreaInsets.top; }
-                }
-                [window setFrame:screenFrame display:YES];
-                w->ns.in_traditional_fullscreen = true;
-                if (!ignore_safe_area_insets) _glfwUpdateNotchCover(w);
-            } else {
-                made_fullscreen = false;
-                if (sm & NSWindowStyleMaskFullScreen) {
-                    // Split View added NSWindowStyleMaskFullScreen on top of our
-                    // traditional fullscreen. We can't clear that flag directly
-                    // (NSGenericException), so trigger a Cocoa exit and defer the
-                    // traditional fullscreen cleanup to windowDidExitFullScreen:
-                    // which fires after macOS finishes its async transition (#9572).
-                    // Return true to prevent the caller from setting the window
-                    // frame during the Cocoa exit animation.
-                    [[NSApplication sharedApplication] setPresentationOptions:NSApplicationPresentationDefault];
-                    [window toggleFullScreen:nil];
-                    return true;
-                } else {
-                    [window setStyleMask:w->ns.pre_full_screen_style_mask];
-                    [[NSApplication sharedApplication] setPresentationOptions:NSApplicationPresentationDefault];
-                    w->ns.in_traditional_fullscreen = false;
-                    _glfwUpdateNotchCover(w);
-                }
+        if (!w->ns.in_traditional_fullscreen) {
+            // Apple throws NSGenericException if setStyleMask: clears
+            // NSWindowStyleMaskFullScreen outside a transition (see #9572).
+            // Split View sets this flag via the system, so fall back to
+            // Cocoa fullscreen toggle instead of the traditional path.
+            if (sm & NSWindowStyleMaskFullScreen) {
+                [window toggleFullScreen:nil];
+                return false;
             }
+            w->ns.pre_full_screen_style_mask = sm;
+            w->ns.pre_traditional_fullscreen_frame = [window frame];
+            [window setStyleMask:NSWindowStyleMaskBorderless];
+            [[NSApplication sharedApplication] setPresentationOptions:NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideDock];
+            NSRect screenFrame = [window.screen frame];
+            if (!ignore_safe_area_insets) screenFrame.size.height -= window.screen.safeAreaInsets.top;
+            [window setFrame:screenFrame display:YES];
+            w->ns.in_traditional_fullscreen = true;
+            if (!ignore_safe_area_insets) _glfwUpdateNotchCover(w);
         } else {
-            bool in_fullscreen = sm & NSWindowStyleMaskFullScreen;
-            if (!(in_fullscreen)) {
-                sm |= NSWindowStyleMaskBorderless | NSWindowStyleMaskFullScreen;
-                [[NSApplication sharedApplication] setPresentationOptions:NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideDock];
-            } else {
-                made_fullscreen = false;
-                sm &= ~(NSWindowStyleMaskBorderless | NSWindowStyleMaskFullScreen);
+            made_fullscreen = false;
+            if (sm & NSWindowStyleMaskFullScreen) {
+                // Split View added NSWindowStyleMaskFullScreen on top of our
+                // traditional fullscreen. We can't clear that flag directly
+                // (NSGenericException), so trigger a Cocoa exit and defer the
+                // traditional fullscreen cleanup to windowDidExitFullScreen:
+                // which fires after macOS finishes its async transition (#9572).
+                // Return true to prevent the caller from setting the window
+                // frame during the Cocoa exit animation.
                 [[NSApplication sharedApplication] setPresentationOptions:NSApplicationPresentationDefault];
+                [window toggleFullScreen:nil];
+                return true;
+            } else {
+                [window setStyleMask:w->ns.pre_full_screen_style_mask];
+                [[NSApplication sharedApplication] setPresentationOptions:NSApplicationPresentationDefault];
+                w->ns.in_traditional_fullscreen = false;
+                _glfwUpdateNotchCover(w);
             }
-            [window setStyleMask:sm];
         }
         // Changing the style mask causes the first responder to be cleared
         [window makeFirstResponder:w->ns.view];
@@ -3859,6 +3938,7 @@ _glfwPlatformToggleFullscreen(_GLFWwindow *w, unsigned int flags) {
     }
     update_titlebar_button_visibility_after_fullscreen_transition(w, traditional, made_fullscreen);
     return made_fullscreen;
+    GLFW_GUARD_END(false);
 }
 
 // Clipboard {{{
@@ -3928,6 +4008,7 @@ get_text_plain(GLFWclipboardwritedatafun write_data, void *object) {
 
 void
 _glfwPlatformGetClipboard(GLFWClipboardType clipboard_type, const char *mime_type, GLFWclipboardwritedatafun write_data, void *object) {
+    GLFW_GUARD_BEGIN;
     if (clipboard_type != GLFW_CLIPBOARD) return;
     if (mime_type == NULL) {
         list_clipboard_mimetypes(write_data, object);
@@ -3946,6 +4027,7 @@ _glfwPlatformGetClipboard(GLFWClipboardType clipboard_type, const char *mime_typ
         /* NSLog(@"data: %@", data); */
         if (data != nil && data.length > 0) { write_data(object, data.bytes, data.length); }
     }
+    GLFW_GUARD_END();
 }
 
 static NSMutableData *
@@ -3968,6 +4050,7 @@ get_clipboard_data(const _GLFWClipboardData *cd, const char *mime) {
 
 void
 _glfwPlatformSetClipboard(GLFWClipboardType t) {
+    GLFW_GUARD_BEGIN;
     if (t != GLFW_CLIPBOARD) return;
     NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
     NSMutableArray<NSPasteboardType> *ptypes = [NSMutableArray arrayWithCapacity:_glfw.clipboard.num_mime_types]; // auto-released
@@ -3978,46 +4061,16 @@ _glfwPlatformSetClipboard(GLFWClipboardType t) {
         /* NSLog(@"putting data: %@ for: %s with UTI: %@", data, _glfw.clipboard.mime_types[i], ptypes[i]); */
         if (data != nil) [pasteboard setData:data forType:ptypes[i]];
     }
+    GLFW_GUARD_END();
 }
 // }}}
 
-EGLenum
-_glfwPlatformGetEGLPlatform(EGLint **attribs) {
-    if (_glfw.egl.ANGLE_platform_angle) {
-        int type = 0;
-
-        if (_glfw.egl.ANGLE_platform_angle_opengl) {
-            if (_glfw.hints.init.angleType == GLFW_ANGLE_PLATFORM_TYPE_OPENGL) type = EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE;
-        }
-
-        if (_glfw.egl.ANGLE_platform_angle_metal) {
-            if (_glfw.hints.init.angleType == GLFW_ANGLE_PLATFORM_TYPE_METAL) type = EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE;
-        }
-
-        if (type) {
-            *attribs = calloc(3, sizeof(EGLint));
-            (*attribs)[0] = EGL_PLATFORM_ANGLE_TYPE_ANGLE;
-            (*attribs)[1] = type;
-            (*attribs)[2] = EGL_NONE;
-            return EGL_PLATFORM_ANGLE_ANGLE;
-        }
-    }
-
-    return 0;
-}
-
-EGLNativeDisplayType
-_glfwPlatformGetEGLNativeDisplay(void) {
-    return EGL_DEFAULT_DISPLAY;
-}
-
-EGLNativeWindowType
-_glfwPlatformGetEGLNativeWindow(_GLFWwindow *window) {
-    return window->ns.layer;
-}
+void
+_glfwPlatformWindowContentsPresented(_GLFWwindow *window UNUSED) {}
 
 void
 _glfwPlatformGetRequiredInstanceExtensions(char **extensions) {
+    GLFW_GUARD_BEGIN;
     if (_glfw.vk.KHR_surface && _glfw.vk.EXT_metal_surface) {
         extensions[0] = "VK_KHR_surface";
         extensions[1] = "VK_EXT_metal_surface";
@@ -4025,6 +4078,7 @@ _glfwPlatformGetRequiredInstanceExtensions(char **extensions) {
         extensions[0] = "VK_KHR_surface";
         extensions[1] = "VK_MVK_macos_surface";
     }
+    GLFW_GUARD_END();
 }
 
 int
@@ -4034,6 +4088,7 @@ _glfwPlatformGetPhysicalDevicePresentationSupport(VkInstance instance UNUSED, Vk
 
 VkResult
 _glfwPlatformCreateWindowSurface(VkInstance instance, _GLFWwindow *window, const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface) {
+    GLFW_GUARD_BEGIN;
 #if MAC_OS_X_VERSION_MAX_ALLOWED >= 101100
     // HACK: Dynamically load Core Animation to avoid adding an extra
     //       dependency for the majority who don't use MoltenVK
@@ -4095,10 +4150,12 @@ _glfwPlatformCreateWindowSurface(VkInstance instance, _GLFWwindow *window, const
 #else
     return VK_ERROR_EXTENSION_NOT_PRESENT;
 #endif
+    GLFW_GUARD_END(VK_ERROR_INITIALIZATION_FAILED);
 }
 
 int
 _glfwPlatformSetWindowBlur(_GLFWwindow *window, int radius) {
+    GLFW_GUARD_BEGIN;
     int orig = window->ns.blur_radius;
     if (radius > -1 && radius != window->ns.blur_radius) {
         extern OSStatus CGSSetWindowBackgroundBlurRadius(void *connection, NSInteger windowNumber, int radius);
@@ -4107,6 +4164,7 @@ _glfwPlatformSetWindowBlur(_GLFWwindow *window, int radius) {
         window->ns.blur_radius = radius;
     }
     return orig;
+    GLFW_GUARD_END(0);
 }
 
 
@@ -4121,6 +4179,15 @@ glfwGetCocoaWindow(GLFWwindow *handle) {
 
     _GLFW_REQUIRE_INIT_OR_RETURN(nil);
     return window->ns.object;
+}
+
+GLFWAPI id
+glfwGetCocoaView(GLFWwindow *handle) {
+    _GLFWwindow *window = (_GLFWwindow *)handle;
+    assert(window != NULL);
+
+    _GLFW_REQUIRE_INIT_OR_RETURN(nil);
+    return window->ns.view;
 }
 
 GLFWAPI GLFWcocoatextinputfilterfun
@@ -4151,7 +4218,9 @@ glfwSetCocoaToggleFullscreenIntercept(GLFWwindow *handle, GLFWcocoatogglefullscr
 
 GLFWAPI void
 glfwCocoaRequestRenderFrame(GLFWwindow *w, GLFWcocoarenderframefun callback) {
+    GLFW_GUARD_BEGIN;
     requestRenderFrame((_GLFWwindow *)w, callback);
+    GLFW_GUARD_END();
 }
 
 GLFWAPI GLFWcocoarenderframefun
@@ -4248,10 +4317,12 @@ apply_titlebar_color_settings(_GLFWwindow *window) {
 
 GLFWAPI void
 glfwCocoaSetWindowLevel(GLFWwindow *w, const char *level_spec) {
+    GLFW_GUARD_BEGIN;
     @autoreleasepool {
         _GLFWwindow *window = (_GLFWwindow *)w;
         apply_ns_window_layer(window, level_spec);
     }
+    GLFW_GUARD_END();
 }
 
 
@@ -4267,6 +4338,7 @@ glfwCocoaSetWindowChrome(
     int color_space,
     float background_opacity,
     bool resizable) {
+    GLFW_GUARD_BEGIN;
     @autoreleasepool {
         _GLFWwindow *window = (_GLFWwindow *)w;
         if (window->ns.layer_shell.is_active) return;
@@ -4397,6 +4469,7 @@ glfwCocoaSetWindowChrome(
         window->ns.notch_cover_opacity = background_opacity;
         if (window->ns.notch_cover_window) _glfwUpdateNotchCover(window);
     }
+    GLFW_GUARD_END();
 }
 
 GLFWAPI uint32_t
@@ -4417,6 +4490,7 @@ glfwIsLayerShellSupported(void) {
 
 GLFWAPI void
 glfwCocoaCycleThroughOSWindows(bool backwards) {
+    GLFW_GUARD_BEGIN;
     NSArray *allWindows = [NSApp windows];
     if (allWindows.count < 2) return;
     NSMutableArray<NSWindow *> *filteredWindows = [NSMutableArray array];
@@ -4440,11 +4514,13 @@ glfwCocoaCycleThroughOSWindows(bool backwards) {
     }
     NSWindow *nextWindow = filteredWindows[nextIndex];
     [nextWindow makeKeyAndOrderFront:nil];
+    GLFW_GUARD_END();
 }
 
 
 GLFWAPI void
 glfwCocoaRegisterMIMETypes(GLFWwindow *window, const char **mimes, size_t count) {
+    GLFW_GUARD_BEGIN;
     _GLFWwindow *w = (_GLFWwindow *)window;
     NSArray *currentTypes = [w->ns.view registeredDraggedTypes];
     NSMutableArray *updatedTypes = [NSMutableArray arrayWithArray:currentTypes];
@@ -4453,6 +4529,7 @@ glfwCocoaRegisterMIMETypes(GLFWwindow *window, const char **mimes, size_t count)
         if (![updatedTypes containsObject:uti]) [updatedTypes addObject:uti];
     }
     [w->ns.view registerForDraggedTypes:updatedTypes];
+    GLFW_GUARD_END();
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -4487,6 +4564,8 @@ static void fire_drag_finished(void);
 static void schedule_drag_finish_timer(void);
 static GLFWid drag_finish_window_id = 0;
 static GLFWDragOperationType drag_finish_action = 0;
+// Set when fulfilling a file promise of the current drag fails
+static bool drag_promise_failed = false;
 static NSTimer *drag_finish_timer = nil;
 static NSMutableArray<GLFWFilePromiseProviderDelegate *> *file_promise_providers = nil;
 #define DRAG_FINISH_TIMEOUT_SECONDS 2.0
@@ -4593,9 +4672,16 @@ fire_drag_finished(void) {
     GLFWDragOperationType action = drag_finish_action;
     drag_finish_window_id = 0;
     drag_finish_action = 0;
+    // The operation reported by AppKit is chosen by the target before it
+    // fulfills any file promises. If fulfilling one failed, the target did not
+    // get all the data. If some promises are still outstanding, the finish timer
+    // fired and whether the target will fulfill them is unknown.
+    bool confirmed = true;
+    if (drag_promise_failed) action = GLFW_DRAG_OPERATION_NONE;
+    else if (file_promise_providers && [file_promise_providers count] > 0) confirmed = false;
     _GLFWwindow *window = wid ? _glfwWindowForId(wid) : NULL;
     if (window) {
-        GLFWDragEvent ev = {.type = GLFW_DRAG_FINSHED, .action = action};
+        GLFWDragEvent ev = {.type = GLFW_DRAG_FINSHED, .action = action, .action_confirmed = confirmed};
         _glfwInputDragSourceRequest(window, &ev);
     }
     _glfwFreeDragSourceData();
@@ -4668,83 +4754,112 @@ set_image_for_dragging_item(NSDraggingItem *draggingItem, const GLFWimage *thumb
 }
 
 static int
-add_drag_item(_GLFWwindow *window, NSMutableArray<NSDraggingItem *> *dragItems, NSDraggingItem *dragItem, const GLFWimage *thumbnail) {
-    if (dragItems.count == 0 && thumbnail && thumbnail->pixels) {
-        int err = set_image_for_dragging_item(dragItem, thumbnail, window->ns.object);
-        if (err) return err;
-    } else {
-        [dragItem setDraggingFrame:NSMakeRect(0, 0, 32, 32) contents:nil];
-    }
+add_drag_item(NSMutableArray<NSDraggingItem *> *dragItems, id<NSPasteboardWriting> writer) {
+    NSDraggingItem *dragItem = [[[NSDraggingItem alloc] initWithPasteboardWriter:writer] autorelease];
+    [dragItem setDraggingFrame:NSMakeRect(0, 0, 32, 32) contents:nil];
     [dragItems addObject:dragItem];
     return 0;
 }
 
 static int
+add_promised_drag_item(
+    _GLFWwindow *window,
+    NSMutableArray<NSDraggingItem *> *dragItems,
+    NSMutableArray<GLFWFilePromiseProviderDelegate *> *delegates,
+    NSString *uti,
+    const char *mime_type,
+    const char *filename,
+    bool is_dir) {
+    GLFWFilePromiseProviderDelegate *delegate = [[[GLFWFilePromiseProviderDelegate alloc] initWithWindow:window
+                                                                                                mimeType:mime_type
+                                                                                                fileName:filename
+                                                                                                   isDir:is_dir
+                                                                                              instanceId:_glfw.drag.instance_id] autorelease];
+    if (!delegate) return ENOMEM;
+    // AppKit refuses to start a drag session if a file promise has a type that is not data or a
+    // directory, such as the undeclared UTIs used for custom MIME types. Use a dynamic UTI conforming
+    // to public.data instead, it still maps back to the MIME type on the drop side.
+    UTType *fileType = [UTType typeWithIdentifier:uti];
+    if (![fileType conformsToType:UTTypeData] && ![fileType conformsToType:UTTypeDirectory]) {
+        fileType = [UTType typeWithMIMEType:@(mime_type) conformingToType:UTTypeData];
+        if (!fileType) fileType = UTTypeData;
+    }
+    NSFilePromiseProvider *provider = [[[NSFilePromiseProvider alloc] initWithFileType:fileType.identifier delegate:delegate] autorelease];
+    int err = add_drag_item(dragItems, provider);
+    if (!err) [delegates addObject:delegate];
+    return err;
+}
+
+static int
 add_uri_list_drag_items(
-    _GLFWwindow *window, NSMutableArray<NSDraggingItem *> *dragItems, const char *uri_list, size_t uri_list_sz, bool use_promises, const GLFWimage *thumbnail) {
-    NSString *input = [[[NSString alloc] initWithBytes:uri_list length:uri_list_sz encoding:NSUTF8StringEncoding] autorelease];
-    NSArray *lines = [input componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    NSDraggingItem *dragItem;
-    int count = 0;
-    char buf[256];
-    for (NSString *rawLine in lines) {
-        NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if (line.length == 0 || [line hasPrefix:@"#"]) continue;
+    _GLFWwindow *window,
+    NSMutableArray<NSDraggingItem *> *dragItems,
+    NSMutableArray<GLFWFilePromiseProviderDelegate *> *delegates,
+    const char *uri_list,
+    size_t uri_list_sz,
+    bool use_promises) {
+    // Lines are split and indexed exactly as parse_uri_list() in kitty/dnd.c does, so that the
+    // indices in kitty-internal/uri-list-item-N refer to the same URIs. Invalid entries are skipped
+    // rather than failing the entire drag.
+    const char *p = uri_list, *limit = uri_list + uri_list_sz;
+    size_t count = 0;
+    while (p < limit) {
+        while (p < limit && (*p == '\r' || *p == '\n')) p++;
+        const char *line_start = p;
+        while (p < limit && *p != '\r' && *p != '\n') p++;
+        const char *line_end = p;
+        while (line_end > line_start && (line_end[-1] == ' ' || line_end[-1] == '\t')) line_end--;
+        if (line_end == line_start || *line_start == '#') continue;
+        const size_t idx = count++;
+        NSString *line = [[[NSString alloc] initWithBytes:line_start length:line_end - line_start encoding:NSUTF8StringEncoding] autorelease];
+        if (!line) continue;
         NSURL *url = [NSURL URLWithString:line];
-        if (use_promises && [[url scheme] caseInsensitiveCompare:@"file"] == NSOrderedSame) {
-            snprintf(buf, sizeof(buf), "kitty-internal/uri-list-item-%d", count);
-            NSString *filename = [url lastPathComponent];
+        // AppKit drops relative URLs from the pasteboard, but still counts their drag images.
+        if (!url || url.scheme.length == 0 || (url.isFileURL && ![url.path hasPrefix:@"/"])) continue;
+        int err;
+        if (use_promises && url.isFileURL) {
+            NSString *filename = url.lastPathComponent;
+            const char *name = filename.UTF8String;
+            if (!name || !*name || strlen(name) != [filename lengthOfBytesUsingEncoding:NSUTF8StringEncoding] || strchr(name, '/') || strcmp(name, ".") == 0 ||
+                strcmp(name, "..") == 0)
+                continue;
             NSURLComponents *components = [NSURLComponents componentsWithString:line];
             bool is_dir = [components.percentEncodedPath hasSuffix:@"/"];
-            GLFWFilePromiseProviderDelegate *delegate = [[[GLFWFilePromiseProviderDelegate alloc] initWithWindow:window
-                                                                                                        mimeType:buf
-                                                                                                        fileName:[filename UTF8String]
-                                                                                                           isDir:is_dir
-                                                                                                      instanceId:_glfw.drag.instance_id] autorelease];
-            NSFilePromiseProvider *provider = [[[NSFilePromiseProvider alloc] initWithFileType:UTTypeFileURL.identifier delegate:delegate] autorelease];
-            dragItem = [[[NSDraggingItem alloc] initWithPasteboardWriter:provider] autorelease];
-        } else dragItem = [[[NSDraggingItem alloc] initWithPasteboardWriter:url] autorelease];
-        int err = add_drag_item(window, dragItems, dragItem, thumbnail);
+            char buf[64];
+            snprintf(buf, sizeof(buf), "kitty-internal/uri-list-item-%zu", idx);
+            err = add_promised_drag_item(window, dragItems, delegates, UTTypeFileURL.identifier, buf, name, is_dir);
+        } else err = add_drag_item(dragItems, url);
         if (err) return err;
-        count++;
     }
     return 0;
 }
 
 static int
-add_drag_items(_GLFWwindow *window, NSMutableArray<NSDraggingItem *> *dragItems, GLFWDragSourceItem *mime_item, const GLFWimage *thumbnail) {
-    // URI list items get added directly to the clipboard for use by native apps since macOS does not support
-    // the text/uri-list MIME type
+add_drag_items(
+    _GLFWwindow *window,
+    NSMutableArray<NSDraggingItem *> *dragItems,
+    NSMutableArray<GLFWFilePromiseProviderDelegate *> *delegates,
+    const GLFWDragSourceItem *mime_item) {
+    // macOS uses individual URL writers for pre-sent URI lists, or file promises for remote files.
+    // A remote client that does not pre-send its URI list gets a generic promise, kitty reports
+    // the error once the drag has started.
     if (strcmp(mime_item->mime_type, "text/uri-list") == 0 && mime_item->optional_data && mime_item->data_size) {
-        return add_uri_list_drag_items(window, dragItems, mime_item->optional_data, mime_item->data_size, mime_item->is_remote_client, thumbnail);
+        return add_uri_list_drag_items(window, dragItems, delegates, mime_item->optional_data, mime_item->data_size, mime_item->is_remote_client);
     }
+    if (![NSString stringWithUTF8String:mime_item->mime_type]) return EINVAL;
     NSString *utiString = mime_to_uti(mime_item->mime_type);
-    id w;
-    // remote client URI list must be set a file promise so that the kitty drag
-    // source code receives a request for it and can then fetch the remote
-    // files.
-    if (mime_item->optional_data) {
-        NSPasteboardItem *pbItem = [[[NSPasteboardItem alloc] init] autorelease];
-        NSData *data = [NSData dataWithBytes:mime_item->optional_data length:mime_item->data_size];
-        [pbItem setData:data forType:utiString];
-        w = pbItem;
-    } else {
-        // Create file promise provider with our delegate
-        GLFWFilePromiseProviderDelegate *delegate = [[[GLFWFilePromiseProviderDelegate alloc] initWithWindow:window
-                                                                                                    mimeType:mime_item->mime_type
-                                                                                                    fileName:NULL
-                                                                                                       isDir:NO
-                                                                                                  instanceId:_glfw.drag.instance_id] autorelease];
-        NSFilePromiseProvider *provider = [[[NSFilePromiseProvider alloc] initWithFileType:utiString delegate:delegate] autorelease];
-        w = provider;
-    }
-    NSDraggingItem *dragItem = [[[NSDraggingItem alloc] initWithPasteboardWriter:w] autorelease];
-    return add_drag_item(window, dragItems, dragItem, thumbnail);
+    if (!mime_item->optional_data) return add_promised_drag_item(window, dragItems, delegates, utiString, mime_item->mime_type, NULL, false);
+
+    NSPasteboardItem *pbItem = [[[NSPasteboardItem alloc] init] autorelease];
+    NSData *data = [NSData dataWithBytes:mime_item->optional_data length:mime_item->data_size];
+    if (![pbItem setData:data forType:utiString]) return EINVAL;
+    return add_drag_item(dragItems, pbItem);
 }
 
 
 int
 _glfwPlatformStartDrag(_GLFWwindow *window, const GLFWimage *thumbnail) {
+    GLFW_GUARD_BEGIN;
     @autoreleasepool {
         if (file_promise_providers) {
             for (NSInteger i = [file_promise_providers count] - 1; i >= 0; i--) {
@@ -4752,7 +4867,16 @@ _glfwPlatformStartDrag(_GLFWwindow *window, const GLFWimage *thumbnail) {
                 [d end_transfer:EINVAL];
             }
         }
-        // Obtain the event and view early so we can position the drag image relative to the cursor
+        drag_promise_failed = false;
+        NSMutableArray<NSDraggingItem *> *dragItems = [NSMutableArray array];
+        NSMutableArray<GLFWFilePromiseProviderDelegate *> *delegates = [NSMutableArray array];
+        for (size_t i = 0; i < _glfw.drag.item_count; i++) {
+            int err = add_drag_items(window, dragItems, delegates, _glfw.drag.items + i);
+            if (err) return err;
+        }
+        if (!dragItems.count) return EINVAL;
+
+        // Obtain the event and view so we can position the drag image relative to the cursor
         NSEvent *event = [NSApp currentEvent];
         if (!event || ([event type] != NSEventTypeLeftMouseDown && [event type] != NSEventTypeLeftMouseDragged)) {
             // Create a synthetic left mouse down event using stored cursor position
@@ -4772,24 +4896,33 @@ _glfwPlatformStartDrag(_GLFWwindow *window, const GLFWimage *thumbnail) {
         }
 
         if (!event) return EIO;
-        GLFWContentView *v = window->ns.view;
-        NSMutableArray<NSDraggingItem *> *dragItems = [[[NSMutableArray alloc] init] autorelease];
-        for (size_t i = 0; i < _glfw.drag.item_count; i++) {
-            int err = add_drag_items(window, dragItems, _glfw.drag.items + i, thumbnail);
+        if (thumbnail && thumbnail->pixels) {
+            int err = set_image_for_dragging_item(dragItems[0], thumbnail, window->ns.object);
             if (err) return err;
         }
-
+        // Retain the delegates for the session only after the complete batch has been validated.
+        if (delegates.count) {
+            if (!file_promise_providers) file_promise_providers = [[NSMutableArray alloc] init];
+            [file_promise_providers addObjectsFromArray:delegates];
+        }
+        GLFWContentView *v = window->ns.view;
         NSDraggingSession *s = [v beginDraggingSessionWithItems:dragItems event:event source:[v draggingSource]];
+        if (!s) {
+            [file_promise_providers removeObjectsInArray:delegates];
+            return EIO;
+        }
         _glfw.ns.drag_session = [s retain];
         _glfw.ns.drag_view = [v retain];
         return 0;
     }
+    GLFW_GUARD_END(EIO);
 }
 
 
 @implementation GLFWFilePromiseProviderDelegate
 
 - (void)end_transfer_with_error:(NSError *)err {
+    if (err) drag_promise_failed = true;
     if (err && file_url) {
         NSError *error;
         NSFileManager *fileManager = [NSFileManager defaultManager];
@@ -4968,11 +5101,13 @@ _glfwPlatformStartDrag(_GLFWwindow *window, const GLFWimage *thumbnail) {
     if (self) {
         windowId = initWindow ? initWindow->id : 0;
         mimeType = _glfw_strdup(mime);
-        file_name = name ? _glfw_strdup(name) : nil;
+        file_name = name ? _glfw_strdup(name) : NULL;
+        if (!mimeType || (name && !file_name)) {
+            [self release];
+            return nil;
+        }
         is_directory = is_dir;
         instanceId = instance_id;
-        if (file_promise_providers == nil) file_promise_providers = [[NSMutableArray alloc] init];
-        [file_promise_providers addObject:self];
     }
     return self;
 }
@@ -4998,7 +5133,7 @@ _glfwPlatformStartDrag(_GLFWwindow *window, const GLFWimage *thumbnail) {
     NSString *extension = @"data";
     if (mimeType) {
         UTType *type = [UTType typeWithMIMEType:@(mimeType)];
-        if (type) extension = type.preferredFilenameExtension;
+        if (type.preferredFilenameExtension) extension = type.preferredFilenameExtension;
     }
     return [NSString stringWithFormat:@"kitty-drag-source-%@.%@", [[NSUUID UUID] UUIDString], extension];
 }
@@ -5041,6 +5176,7 @@ _glfwPlatformStartDrag(_GLFWwindow *window, const GLFWimage *thumbnail) {
 
 void
 _glfwPlatformCancelDrag(_GLFWwindow *window UNUSED) {
+    GLFW_GUARD_BEGIN;
     @autoreleasepool {
         if (!_glfw.drag.window_id) return;
         _GLFWwindow *drag_win = _glfwWindowForId(_glfw.drag.window_id);
@@ -5050,10 +5186,12 @@ _glfwPlatformCancelDrag(_GLFWwindow *window UNUSED) {
         }
         _glfwFreeDragSourceData();
     }
+    GLFW_GUARD_END();
 }
 
 void
 _glfwPlatformFreeDragSourceData(void) {
+    GLFW_GUARD_BEGIN;
     if (drag_finish_timer) {
         [drag_finish_timer invalidate];
         drag_finish_timer = nil;
@@ -5066,10 +5204,12 @@ _glfwPlatformFreeDragSourceData(void) {
     _glfw.ns.drag_view = nil;
     if (_glfw.ns.drag_image) [_glfw.ns.drag_image release];
     _glfw.ns.drag_image = nil;
+    GLFW_GUARD_END();
 }
 
 int
 _glfwPlatformChangeDragImage(const GLFWimage *thumbnail) {
+    GLFW_GUARD_BEGIN;
     @autoreleasepool {
         if (!_glfw.ns.drag_session || !_glfw.ns.drag_view) return 0;
         _GLFWwindow *window = _glfwWindowForId(_glfw.drag.window_id);
@@ -5085,17 +5225,25 @@ _glfwPlatformChangeDragImage(const GLFWimage *thumbnail) {
             }];
         return 0;
     }
+    GLFW_GUARD_END(EIO);
 }
 
 
 int
 _glfwPlatformDragDataReady(const char *mime_type, const char *data, size_t sz, int type) {
+    GLFW_GUARD_BEGIN;
     if (!file_promise_providers) return 0;
-    for (GLFWFilePromiseProviderDelegate *d in file_promise_providers) {
-        if ([d is_mimetype:mime_type]) {
-            if (type == -1) [d request_drag_data];
-            else [d promised_data_ready:data sz:sz type:type];
+    @autoreleasepool {
+        // Iterate over a copy as finishing a transfer removes the delegate from
+        // file_promise_providers. Mutating it during enumeration throws an exception
+        // that unwinds through the VT parser, which is our caller, corrupting its state.
+        for (GLFWFilePromiseProviderDelegate *d in [NSArray arrayWithArray:file_promise_providers]) {
+            if ([d is_mimetype:mime_type]) {
+                if (type == -1) [d request_drag_data];
+                else [d promised_data_ready:data sz:sz type:type];
+            }
         }
     }
     return 0;
+    GLFW_GUARD_END(EIO);
 }

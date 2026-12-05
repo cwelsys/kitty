@@ -35,6 +35,7 @@ from .constants import (
     config_dir,
     config_dir_files_ignored,
     is_macos,
+    is_wayland,
     kitten_exe,
     unserialize_launch_flag,
     wakeup_io_loop,
@@ -80,6 +81,7 @@ from .fast_data_types import (
     glfw_get_system_color_theme,
     is_css_pointer_name_valid,
     is_modifier_key,
+    is_os_window_focused,
     last_focused_os_window_id,
     mark_os_window_dirty,
     monotonic,
@@ -89,6 +91,8 @@ from .fast_data_types import (
     pt_to_px,
     remove_timer,
     replace_c0_codes_except_nl_space_tab,
+    run_with_activation_token,
+    seconds_since_last_user_input,
     set_redirect_keys_to_overlay,
     set_window_logo,
     set_window_padding,
@@ -482,6 +486,16 @@ class DeferredWatcherCalls:
 call_watchers = DeferredWatcherCalls()
 
 
+class SerializedChild(NamedTuple):
+    # The program a saved session will restart in a window
+    # A command other than the shell that the window was created with, run directly
+    cmd: tuple[str, ...] = ()
+    # Run by the shell at startup, either a command line as typed into the shell or as an argv
+    cmd_at_shell_startup: str | list[str] = ''
+    # The restarted program is the foreground process rather than the process the window was created with
+    needs_foreground_cwd: bool = False
+
+
 class WindowCreationSpec(NamedTuple):
     use_shell: bool = True
     cmd: list[str] | None = None
@@ -524,7 +538,8 @@ def as_text(
         f = screen.as_text_alternate
     else:
         f = screen.as_text_non_visual if add_history else screen.as_text
-    f(lines.append, as_ansi, add_wrap_markers)
+    # The history is put before the screen, see below, which continues its last bidi paragraph
+    f(lines.append, as_ansi, add_wrap_markers, add_history, False)
     ctext = ''
     if add_cursor:
         ctext += '\x1b[?25' + ('h' if screen.cursor_visible else 'l')
@@ -541,7 +556,7 @@ def as_text(
     if add_history:
         pht = pagerhist(screen, as_ansi, add_wrap_markers)
         h: list[str] = [pht] if pht else []
-        screen.as_text_for_history_buf(h.append, as_ansi, add_wrap_markers)
+        screen.as_text_for_history_buf(h.append, as_ansi, add_wrap_markers, bool(pht), True)
         if h:
             if as_ansi:
                 h[-1] += '\x1b[m'
@@ -767,13 +782,17 @@ class GlobalWatchers:
         raw_spec = get_options().watcher
         if raw_spec == self.options_spec:
             return self.ans
-        from .launch import load_watch_modules
-
         spec = raw_spec.copy()
         if self.extra:
             spec[self.extra] = self.extra
-        ans = load_watch_modules(spec.keys())
-        self.ans = Watchers() if ans is None else ans
+        if spec:
+            # Importing launch is slow, so do it only when there are watchers
+            from .launch import load_watch_modules
+
+            ans = load_watch_modules(spec.keys())
+            self.ans = Watchers() if ans is None else ans
+        else:
+            self.ans = Watchers()
         self.options_spec = raw_spec.copy()
         return self.ans
 
@@ -860,6 +879,17 @@ class Window:
         self.last_reported_pty_size = (-1, -1, -1, -1)
         self._pause_resize_notifications_to_child: tuple[int, int, int, int] | None = None
         self.needs_attention = False
+        # A popup that keeps the focus, and gets all the input to its OS
+        # window, while its tab is active, until it is closed
+        self.is_modal_popup = False
+        # One of the popups kitty uses for confirmations, choices and
+        # questions, see Boss.run_kitten_with_metadata()
+        self.is_kitty_popup = False
+        # The number of remaining steps of the flashing of the border, see flash_border()
+        self.border_flash_steps = 0
+        self.border_flash_timer_id: int | None = None
+        self.activation_token_request_pending = False
+        self.activation_token_invalid_request_logged = False
         self.ignore_focus_changes = self.initial_ignore_focus_changes
         self.override_title = override_title
         self.default_title = os.path.basename(child.argv[0] or appname)
@@ -919,6 +949,16 @@ class Window:
         self.os_window_id = tab.os_window_id
         self.tabref = weakref.ref(tab)
 
+    def uses_single_window_spacing(self) -> bool:
+        """
+        True if this window uses the single window margin and padding. Floating
+        windows never do, so that their size does not depend on the number of
+        windows in the tab they are in, and OS window floats have the same size
+        in every tab.
+        """
+        tab = self.tabref()
+        return tab is not None and tab.has_single_window_visible() and not tab.windows.is_in_float(self)
+
     def effective_margin(self, edge: EdgeLiteral) -> int:
         q = getattr(self.margin, edge)
         if q is not None:
@@ -928,8 +968,7 @@ class Window:
     def default_margin(self, edge: EdgeLiteral) -> int:
         "The margin from the options, ignoring any margin set for this window specifically"
         opts = get_options()
-        tab = self.tabref()
-        is_single_window = tab is not None and tab.has_single_window_visible()
+        is_single_window = self.uses_single_window_spacing()
         if is_single_window:
             q = getattr(opts.single_window_margin_width, edge)
             if q > -0.1:
@@ -938,12 +977,20 @@ class Window:
         return pt_to_px(q, self.os_window_id)
 
     def effective_padding(self, edge: EdgeLiteral) -> int:
+        ans = self.configured_padding(edge)
+        tab = self.tabref()
+        if tab is not None and (group := tab.windows.float_for_window_id(self.id)) is not None:
+            # Floating windows with rounded corners need some padding to keep their cells inside their border
+            ans = max(ans, group.float_corner_padding())
+        return ans
+
+    def configured_padding(self, edge: EdgeLiteral) -> int:
+        "The padding from the options or set for this window specifically"
         q = getattr(self.padding, edge)
         if q is not None:
             return pt_to_px(q, self.os_window_id)
         opts = get_options()
-        tab = self.tabref()
-        is_single_window = tab is not None and tab.has_single_window_visible()
+        is_single_window = self.uses_single_window_spacing()
         if is_single_window:
             q = getattr(opts.single_window_padding_width, edge)
             if q > -0.1:
@@ -1001,11 +1048,16 @@ class Window:
 
     @property
     def effective_session_name(self) -> str:
-        "The session this window belongs to: the one it was created in, or else the one its tab was created in"
+        """
+        The session this window belongs to: the one it was created in, or else the one its tab was created in.
+        OS window docks and floats move between the tabs of their OS window, so they do not belong to the session of a tab.
+        """
         if self.created_in_session_name:
             return self.created_in_session_name
         tab = self.tabref()
-        return '' if tab is None else tab.created_in_session_name
+        if tab is None or tab.windows.is_in_os_window_scope(self):
+            return ''
+        return tab.created_in_session_name
 
     @property
     def current_colors(self) -> dict[str, int | None | tuple[tuple[Color, float], ...]]:
@@ -1041,13 +1093,15 @@ class Window:
                     return True
             return False
         if field == 'session':
+            # Windows created in no session can belong to the session of their tab
+            session_name = self.effective_session_name
             match pat.pattern:
                 case '.':
-                    return self.created_in_session_name == active_session
+                    return session_name == active_session
                 case '~':
-                    return self.created_in_session_name == active_session or self.created_in_session_name == most_recent_session
+                    return session_name == active_session or session_name == most_recent_session
 
-            return pat.search(self.created_in_session_name) is not None
+            return pat.search(session_name) is not None
         return False
 
     def matches_query(
@@ -1092,6 +1146,18 @@ class Window:
                 return self is self_window
             if query == 'overlay_parent':
                 return self_window is not None and self is self_window.overlay_parent
+            if query == 'visible':
+                # Shown on screen: visible in the layout of its tab, which is the active tab of its OS window
+                tab = self.tabref()
+                if tab is None or not self.is_visible_in_layout:
+                    return False
+                tm = tab.tab_manager_ref()
+                return tm is not None and tm.active_tab is tab
+            if query in ('floating', 'hidden'):
+                tab = self.tabref()
+                if tab is None or (group := tab.windows.float_for_window_id(self.id)) is None or group.floating is None:
+                    return False
+                return query == 'floating' or group.floating.hidden
             return False
         if field == 'neighbor':
             t = get_boss().active_tab
@@ -1546,6 +1612,14 @@ class Window:
         action = get_options().mousemap.get(ev)
         if action is None:
             return False
+        if self.is_modal_popup:
+            from .options.utils import MapType
+            from .popups import is_allowed_in_modal_popup
+
+            if not is_allowed_in_modal_popup(action, MapType.MOUSE_MAP):
+                # Only the actions that act on the popup itself work in a modal popup
+                self.flash_border()
+                return True
         handled = False
         for _step in range(steps):
             handled = get_boss().combine(action, window_for_dispatch=self, dispatch_type='MouseEvent') or handled
@@ -1701,6 +1775,36 @@ class Window:
             # Cancel IME composition after loses focus
             update_ime_position_for_window(self.id, False, -1)
 
+    @property
+    def border_flash_on(self) -> bool:
+        "True while the border is shown in the bell color by flash_border()"
+        return self.border_flash_steps > 0 and self.border_flash_steps % 2 == 0
+
+    def flash_border(self) -> None:
+        "Flash the border, as when input is blocked by this window being a modal popup. Ignored while already flashing."
+        if self.border_flash_steps or self.destroyed:
+            return
+        # Two flashes, each on and then off, the steps count down from 4: on, off, on, off
+        self.border_flash_steps = 4
+        self._update_border_flash()
+        self.border_flash_timer_id = add_timer(self._border_flash_step, 0.1, True)
+
+    def _border_flash_step(self, timer_id: int | None) -> None:
+        self.border_flash_steps = max(0, self.border_flash_steps - 1)
+        if not self.border_flash_steps or self.destroyed:
+            self.border_flash_steps = 0
+            self._stop_border_flash_timer()
+        self._update_border_flash()
+
+    def _stop_border_flash_timer(self) -> None:
+        if self.border_flash_timer_id is not None:
+            remove_timer(self.border_flash_timer_id)
+            self.border_flash_timer_id = None
+
+    def _update_border_flash(self) -> None:
+        if not self.destroyed and (tab := self.tabref()) is not None:
+            tab.relayout_borders()
+
     def clear_needs_attention(self) -> None:
         if self.needs_attention:
             self.needs_attention = False
@@ -1727,6 +1831,90 @@ class Window:
 
     def osc_context(self, ctx_data: memoryview) -> None:
         pass  # this is systemd's useless OSC 3008 context protocol https://systemd.io/OSC_CONTEXT/
+
+    def activation_token_request(self, raw_data: memoryview) -> None:
+        # OSC 5524, see docs/misc-protocol.rst
+        from .activation_token import (
+            MAX_SECONDS_SINCE_INPUT,
+            REPLY_TIMEOUT,
+            InvalidRequest,
+            error_reply,
+            parse_request,
+            query_reply,
+            token_reply,
+        )
+
+        try:
+            req = parse_request(str(raw_data, 'utf-8', 'replace'))
+        except InvalidRequest as e:
+            if not self.activation_token_invalid_request_logged:
+                # log only once, so that programs cannot flood the log
+                self.activation_token_invalid_request_logged = True
+                log_error(f'Ignoring invalid OSC 5524 activation token request: {e}')
+            return
+
+        def send(payload: str) -> None:
+            self.screen.send_escape_code_to_child(ESC_OSC, payload)
+
+        if req.is_query:
+            send(query_reply(req))
+            return
+        if not is_wayland():
+            send(error_reply(req, 'EUNSUPPORTED'))
+            return
+        error = self.activation_token_denial(MAX_SECONDS_SINCE_INPUT)
+        if error:
+            send(error_reply(req, error))
+            return
+        if self.activation_token_request_pending:
+            send(error_reply(req, 'EFAILED'))
+            return
+        self.activation_token_request_pending = True
+        window_id = self.id
+        # Every request gets exactly one reply, the token or an error from the
+        # compositor, or ETIMEDOUT if the compositor does not respond in time,
+        # whichever comes first
+        done = False
+        timer_id = 0
+
+        def finish(reply: str) -> None:
+            nonlocal done
+            if done:
+                return
+            done = True
+            if timer_id:
+                remove_timer(timer_id)
+            w = get_boss().window_id_map.get(window_id)
+            if w is not None:
+                w.activation_token_request_pending = False
+                w.screen.send_escape_code_to_child(ESC_OSC, reply)
+
+        def on_token(token: str) -> None:
+            w = get_boss().window_id_map.get(window_id)
+            # the user might have switched to another window while the
+            # compositor was providing the token
+            error = w.activation_token_denial(MAX_SECONDS_SINCE_INPUT + REPLY_TIMEOUT) if w is not None else 'EFAILED'
+            if error:
+                finish(error_reply(req, error))
+            else:
+                finish(token_reply(req, token) if token else error_reply(req, 'EFAILED'))
+
+        timer_id = add_timer(lambda _: finish(error_reply(req, 'ETIMEDOUT')), REPLY_TIMEOUT, False)
+        if not run_with_activation_token(on_token, self.os_window_id):
+            finish(error_reply(req, 'EFAILED'))
+
+    def activation_token_denial(self, max_seconds_since_input: float) -> str:
+        # A token allows another program to take focus, so only grant it to
+        # the window the user is interacting with: the active window of the
+        # OS window that has keyboard focus, in which the user has recently
+        # pressed a key or mouse button. Returns the error code if not granted.
+        tm = get_boss().os_window_map.get(self.os_window_id)
+        if tm is None or tm.active_window is not self or not is_os_window_focused(self.os_window_id):
+            return 'ENOTFOCUSED'
+        since_input = seconds_since_last_user_input(self.id)
+        if since_input < 0 or since_input > max_seconds_since_input:
+            return 'ENOINPUT'
+        return ''
 
     def program_status_report(self, raw_data: memoryview) -> None:
         # OSC 7501 https://www.superlogical.com/rex/docs/build/program-status
@@ -2328,6 +2516,7 @@ class Window:
         if self.clear_progress_timer:
             remove_timer(self.clear_progress_timer)
             self.clear_progress_timer = 0
+        self._stop_border_flash_timer()
         self.clipboard_request_manager.close()
         del self.kitten_result_processors
         if hasattr(self, 'screen'):
@@ -2632,17 +2821,75 @@ class Window:
             ans['user_vars'] = self.user_vars
         return ans
 
-    @property
-    def cwd_for_serialization(self) -> str:
-        return self.resolved_cwd() or self.get_cwd_of_child(oldest=True) or self.child.cwd
+    def serialized_child(self, ser_opts: SaveAsSessionOptions) -> SerializedChild:
+        "Return what a saved session will restart in this window"
+        from kittens.ssh.utils import is_kitten_cmdline as is_ssh_kitten_cmdline
+        from kittens.ssh.utils import remove_env_var_from_cmdline, set_cwd_in_cmdline, set_single_env_var_in_cmdline
 
-    def as_launch_command(self, ser_opts: SaveAsSessionOptions, cwd: str, is_overlay: bool = False, extra_launch_args: Sequence[str] = ()) -> list[str]:
+        if self.creation_spec and self.creation_spec.cmd and self.creation_spec.cmd != resolved_shell(get_options()):
+            cmd = list(self.creation_spec.cmd)
+            if is_ssh_kitten_cmdline(cmd) and self.at_prompt and self.screen.last_reported_cwd:
+                set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), cmd)
+            return SerializedChild(cmd=tuple(cmd))
+        if not ser_opts.use_foreground_process:
+            return SerializedChild()
+        if kssh_cmdline := self.ssh_kitten_cmdline():
+            remove_env_var_from_cmdline('KITTY_SI_RUN_COMMAND_AT_STARTUP', kssh_cmdline)
+            if self.at_prompt:
+                if self.screen.last_reported_cwd:
+                    set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), kssh_cmdline)
+            elif self.last_cmd_cmdline:
+                set_single_env_var_in_cmdline('KITTY_SI_RUN_COMMAND_AT_STARTUP', self.last_cmd_cmdline, kssh_cmdline)
+            return SerializedChild(cmd_at_shell_startup=kssh_cmdline)
+        if self.at_prompt:
+            return SerializedChild()
+        if self.last_cmd_cmdline:
+            # The command is re-run as typed, so it must run in the shell's cwd
+            return SerializedChild(cmd_at_shell_startup=self.last_cmd_cmdline)
+        if self.child.root_pid != (pid := self.child.pid_for_cwd) and pid is not None:
+            # we have a shell running some command
+            if fcmd := self.child.cmdline_of_pid(pid):
+                if not os.path.isabs(fcmd[0]):
+                    from .child import abspath_of_exe
+
+                    try:
+                        fcmd[0] = abspath_of_exe(pid)
+                    except Exception as e:
+                        log_error(f'Failed to get absolute path of executable for process {pid} with error: {e}')
+                return SerializedChild(cmd_at_shell_startup=fcmd, needs_foreground_cwd=True)
+        return SerializedChild()
+
+    def cwd_for_serialization(self, serialized: SerializedChild) -> str:
+        if not serialized.needs_foreground_cwd:
+            # The process the window was created with is restarted, possibly
+            # re-running a command typed into it, so use its cwd rather than
+            # that of whatever it is running. The reported cwd is used only
+            # when it comes from a shell at its prompt or from the root
+            # process, as programs run by the shell can report their own cwd,
+            # for example, zsh reports it in subshells such as: (cd /tmp && cmd)
+            if self.screen.last_reported_cwd and (self.at_prompt or self.root_in_foreground_processes) and not self.child_is_remote:
+                if cwd := path_from_osc7_url(self.screen.last_reported_cwd):
+                    return cwd
+            if cwd := self.get_cwd_of_root_child():
+                return cwd
+        return self.get_cwd_of_child(oldest=False) or self.get_cwd_of_child(oldest=True) or self.child.cwd
+
+    def as_launch_command(
+        self,
+        ser_opts: SaveAsSessionOptions,
+        cwd: str,
+        is_overlay: bool = False,
+        extra_launch_args: Sequence[str] = (),
+        serialized: SerializedChild | None = None,
+    ) -> list[str]:
         "Return a launch command that can be used to serialize this window. Empty list indicates not serializable."
         if self.actions_on_close or self.actions_on_focus_change or self.actions_on_removal:
             # such windows are typically UI kittens. The actions are not
             # serializable anyway, so skip.
             return []
-        ans = ['launch']
+        from .session import escape_session_value
+
+        ans: list[str] = []
         if cwd:
             ans.append(f'--cwd={cwd}')
         if self.allow_remote_control:
@@ -2656,15 +2903,16 @@ class Window:
             if self.creation_spec.env:
                 for k, v in self.creation_spec.env:
                     if k not in ('KITTY_PIPE_DATA',):
-                        ans.append(f'--env={k}={v}')
+                        # Environment values are expanded again when launching the child.
+                        ans.append(f'--env={k}={escape_session_value(v)}')
             for cs in self.creation_spec.colors:
                 ans.append(f'--color={cs}')
             for wr in self.creation_spec.watchers:
+                # These are the paths as specified by the user, before expansion,
+                # so the expansion when loading the watcher must happen again.
                 ans.append(f'--watcher={wr}')
             if self.creation_spec.hold:
                 ans.append('--hold')
-            if self.creation_spec.hold_after_ssh:
-                ans.append('--hold-after-ssh')
         ans.extend(f'--var={k}={v}' for k, v in self.user_vars.items())
         ans.extend(self.padding.as_launch_args())
         ans.extend(self.margin.as_launch_args('margin'))
@@ -2673,7 +2921,8 @@ class Window:
         wl = get_window_logo_settings_if_not_default(self.os_window_id, self.tab_id, self.id)
         if wl is not None:
             logo_path, logo_alpha, logo_pos = wl
-            ans.extend((f'--logo={logo_path}', f'--logo-alpha={logo_alpha}'))
+            # set_logo() expands variables while resolving its path.
+            ans.extend((f'--logo={escape_session_value(logo_path)}', f'--logo-alpha={logo_alpha}'))
             xpos = ypos = ''
             if logo_pos[0] == logo_pos[2] != 0.5:
                 xpos = 'right' if logo_pos[0] else 'left'
@@ -2689,50 +2938,16 @@ class Window:
             ans.append(f'--type={t}')
         ans.extend(extra_launch_args)
 
-        from kittens.ssh.utils import is_kitten_cmdline as is_ssh_kitten_cmdline
-        from kittens.ssh.utils import remove_env_var_from_cmdline, set_cwd_in_cmdline, set_single_env_var_in_cmdline
-
-        cmd: list[str] = []
-        if self.creation_spec and self.creation_spec.cmd:
-            if self.creation_spec.cmd != resolved_shell(get_options()):
-                cmd = self.creation_spec.cmd
-                if is_ssh_kitten_cmdline(cmd):
-                    if self.at_prompt:
-                        if self.screen.last_reported_cwd:
-                            set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), cmd)
+        sc = self.serialized_child(ser_opts) if serialized is None else serialized
         unserialize_data: dict[str, int | list[str] | str] = {'id': self.id}
-        if not cmd and ser_opts.use_foreground_process:
-
-            def make_exe_absolute(cmd: list[str], pid: int) -> None:
-                if cmd and not os.path.isabs(cmd[0]):
-                    with suppress(Exception):
-                        from .child import abspath_of_exe
-
-                        cmd[0] = abspath_of_exe(pid)
-
-            kssh_cmdline = self.ssh_kitten_cmdline()
-            if kssh_cmdline:
-                remove_env_var_from_cmdline('KITTY_SI_RUN_COMMAND_AT_STARTUP', kssh_cmdline)
-                if self.at_prompt:
-                    if self.screen.last_reported_cwd:
-                        set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), kssh_cmdline)
-                else:
-                    if self.last_cmd_cmdline:
-                        set_single_env_var_in_cmdline('KITTY_SI_RUN_COMMAND_AT_STARTUP', self.last_cmd_cmdline, kssh_cmdline)
-                unserialize_data['cmd_at_shell_startup'] = kssh_cmdline
-            elif not self.at_prompt:
-                if self.last_cmd_cmdline:
-                    unserialize_data['cmd_at_shell_startup'] = self.last_cmd_cmdline
-                elif self.child.effective_pid != (pid := self.child.pid_for_cwd) and pid is not None:
-                    # we have a shell running some command
-                    with suppress(Exception):
-                        fcmd = self.child.cmdline_of_pid(pid)
-                        if fcmd:
-                            make_exe_absolute(fcmd, pid)
-                            unserialize_data['cmd_at_shell_startup'] = fcmd
-        ans.insert(1, unserialize_launch_flag + json.dumps(unserialize_data))
-        ans.extend(cmd)
-        return ans
+        if sc.cmd_at_shell_startup:
+            unserialize_data['cmd_at_shell_startup'] = sc.cmd_at_shell_startup
+        # Session parsing expands variables in options once, so every option
+        # is escaped once here. Options whose already expanded values are
+        # expanded again when the window is created, such as --env, must be
+        # escaped once more where they are added above. The metadata and
+        # command are read verbatim.
+        return ['launch', unserialize_launch_flag + json.dumps(unserialize_data), *map(escape_session_value, ans), *sc.cmd]
 
     # }}}
 

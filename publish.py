@@ -75,7 +75,7 @@ def call(*cmd: str, cwd: Optional[str] = None, echo: bool = False, timeout: floa
 
 
 def run_local_build(args: Any) -> None:
-    call('make debug')
+    call('make')
 
 
 def run_build(args: Any) -> None:
@@ -656,10 +656,13 @@ def main() -> None:
     args = parser.parse_args()
     require_penv()
     if args.nightly:
+        if os.path.exists('/t/disable-kitty-nightly'):
+            raise SystemExit('Building of nightly is currently disabled by /t/disable-kitty-nightly')
         with change_to_git_master():
             building_nightly = True
             exec_actions(NIGHTLY_ACTIONS, args)
-            subprocess.run(['make', 'clean', 'debug'])
+            subprocess.run(['make', 'clean'])
+            subprocess.run(['make'])
         return
     if args.action == 'all':
         actions = list(ALL_ACTIONS)
