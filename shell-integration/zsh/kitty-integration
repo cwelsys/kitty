@@ -248,8 +248,10 @@ _ksi_deferred_init() {
     fi
 
     _ksi_set_uservar() {
-        builtin local encoded
-        encoded=$(builtin printf '%s' "$2" | command base64 2>/dev/null) || builtin return
+        builtin local encoded=
+        if [[ -n "$2" ]]; then
+            encoded=$(builtin printf '%s' "$2" | command base64 2>/dev/null) || builtin return
+        fi
         builtin print -nu $_ksi_fd '\e]1337;SetUserVar='"$1"'='"${encoded}"'\a'
     }
 
