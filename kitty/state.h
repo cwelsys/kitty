@@ -134,6 +134,7 @@ typedef struct Options {
     int tab_title_max_length;
     DisableLigature disable_ligatures;
     bool force_ltr;
+    bool confirm_quit_on_logout;
     bool resize_in_steps;
     bool close_on_child_death;
     // remap_modifier: modifier_remap[i] is the mask that the modifier at bit i
@@ -501,7 +502,7 @@ typedef struct CursorTrail {
     bool prev_edge_valid;            // true once cursor_edge_* has been set at least once
     bool window_changed;             // set when the most recent cursor move was into a different window
     id_type window_id;               // the window whose cursor the trail last followed
-    monotonic_t command_finished_at; // command_state.finished_at of the window the cursor last moved in, when it moved
+    monotonic_t command_finished_at; // command_state.finished_at observed at the last cursor move or window change
     monotonic_t updated_at;
     monotonic_t cursor_changed_at; // time of most recent cursor position change (for custom shaders)
     float opacity;
@@ -671,7 +672,9 @@ typedef struct OSWindow {
     } indirect_output;
     gpu_texture_t persist_texture_id;
     gpu_render_target_t persist_fbo_id;
-    uint32_t persist_texture_generation;
+    int persist_texture_width, persist_texture_height;
+    // The size of the top left area of the persist texture that holds content written by shaders
+    int persist_valid_width, persist_valid_height;
     unsigned int active_tab, num_tabs, capacity, last_active_tab, last_num_tabs, last_active_window_id;
     bool focused_at_last_render, needs_render, needs_layers;
     unsigned keep_rendering_till_swap;
@@ -764,6 +767,9 @@ typedef struct OSWindow {
         // Bitmask of the groups whose pointer_map() functions data was computed
         // from, zero when there are none and so pointer events are not moved
         uint32_t groups;
+        // Render target, belonging to the context of this OS Window, for the
+        // pointer map texture shared by all OS Windows
+        gpu_render_target_t framebuffer_id;
     } pointer_map;
 } OSWindow;
 
@@ -792,6 +798,8 @@ typedef struct GlobalState {
     } background_images;
     OSWindow *os_windows;
     size_t num_os_windows, capacity;
+    // Incremented whenever OS Windows are added to or removed from os_windows, which can move all of them, see OSWindowRef
+    uint64_t os_windows_generation;
     OSWindow *callback_os_window;
     bool is_wayland, is_apple;
     bool has_render_frames;
@@ -859,17 +867,18 @@ typedef struct GlobalState {
         bool drag_started;
         double x, y;
     } window_being_dragged;
+    // Textures shared by all OS Windows, each of which renders into them with
+    // render targets of its own, see OSWindow.indirect_output and
+    // OSWindow.pointer_map for the pointer map texture. With OpenGL,
+    // render targets belong to the context they were created in, so they must
+    // never be global.
     struct {
         gpu_texture_t texture_id;
-        gpu_render_target_t framebuffer_id;
         uint32_t texture_generation;
         int width, height;
         gpu_texture_t extra_texture_id;
-        gpu_render_target_t extra_texture_setup_fbo_id;
         gpu_texture_t texture_a_id;
-        gpu_render_target_t texture_a_fbo_id;
         gpu_texture_t texture_b_id;
-        gpu_render_target_t texture_b_fbo_id;
     } layers_render_texture;
 } GlobalState;
 
@@ -898,8 +907,14 @@ sprite_index_to_pos(unsigned idx, unsigned xnum, unsigned ynum, unsigned *x, uns
 // Initialize the GPU driver, returns false on failure, with the error available from gpu_last_error()
 bool initialize_gpu(void);
 void free_vao(ssize_t vao_idx);
+void free_layers_render_texture(void);
+void free_render_targets_for_os_window(OSWindow *w);
+void create_render_targets_for_os_window(OSWindow *w);
+void recreate_gpu_resources_for_os_window(OSWindow *w);
+void free_pointer_map_texture(void);
 void cleanup_shader_resources_on_terminate(void);
 bool remove_os_window(id_type os_window_id);
+void release_gpu_resources_for_os_window(OSWindow *w);
 gpu_surface_t make_os_window_context_current(OSWindow *w);
 void set_os_window_size(OSWindow *os_window, int x, int y);
 void get_os_window_size(OSWindow *os_window, int *w, int *h, int *fw, int *fh);
@@ -923,6 +938,28 @@ void set_os_window_title(OSWindow *w, const char *title);
 OSWindow *os_window_for_kitty_window(id_type);
 OSWindow *os_window_for_id(id_type);
 OSWindow *add_os_window(void);
+
+// A reference to an OS Window that remains valid across calls into Python, which can add or remove OS Windows, moving the
+// others in global_state.os_windows
+typedef struct OSWindowRef {
+    OSWindow *os_window;
+    id_type id;
+    uint64_t generation;
+} OSWindowRef;
+
+static inline OSWindowRef
+os_window_ref(OSWindow *w) {
+    return (OSWindowRef){.os_window = w, .id = w->id, .generation = global_state.os_windows_generation};
+}
+
+// The OS Window referred to, looked up again only if OS Windows were added or removed since the reference was made. NULL
+// if it was removed.
+static inline OSWindow *
+os_window_deref(OSWindowRef r) {
+    if (LIKELY(r.generation == global_state.os_windows_generation)) return r.os_window;
+    return os_window_for_id(r.id);
+}
+
 OSWindow *current_os_window(void);
 void os_window_regions(const OSWindow *, Region *main, Region *tab_bar);
 bool drag_scroll(Window *, OSWindow *);

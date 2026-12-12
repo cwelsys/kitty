@@ -121,6 +121,11 @@ class TestFloats(BaseTest):
             'shadow-offset=1,2,3',
             'shadow-offset=1.5,2',
             'modal=maybe',
+            'cascade=maybe',
+            'cascade=2',
+            'cascade=1,2,3',
+            'cascade=a,1',
+            'cascade=1,nan',
             # A modal window keeps the focus, so it must be able to take it
             'modal=yes focusable=no',
             'focusable=no modal=yes',
@@ -166,6 +171,7 @@ class TestFloats(BaseTest):
                 'shadow_opacity': 0.4,
                 'shadow_offset': '0,0',
                 'modal': False,
+                'cascade': '0,0',
                 'spec': 'size=40x50% anchor=bottom offset=-3,2 opacity=0.75 focusable=no title-bar=yes',
             },
         )
@@ -186,6 +192,109 @@ class TestFloats(BaseTest):
         self.assertFalse(parse_float_spec('modal=yes', 'modal=no focusable=no').modal)
         opts = parse_launch_args(['--float-spec', 'size=10x5', '--float-spec', 'anchor=top'])[0]
         self.ae(parse_float_spec(*opts.float_spec), parse_float_spec('size=10x5 anchor=top'))
+
+    def test_cascade_parsing(self):
+        self.ae(FloatSpec().cascade, (0, 0))
+        for val in ('yes', 'Y', 'true'):
+            self.ae(parse_float_spec(f'cascade={val}').cascade, (2, 1))
+        self.ae(parse_float_spec('cascade=yes', 'cascade=no').cascade, (0, 0))
+        spec = parse_float_spec('cascade=1.5,-0.25')
+        self.ae(spec.cascade, (1.5, -0.25))
+        self.ae(spec.as_spec_string, 'cascade=1.5,-0.25')
+        self.ae(spec.as_dict()['cascade'], '1.5,-0.25')
+        self.ae(parse_float_spec(*parse_launch_args(spec.as_launch_args('tab'))[0].float_spec), spec)
+        self.ae(parse_float_spec('cascade=y').as_spec_string, 'cascade=2,1')
+
+    def test_cascade(self):
+        tab, q, windows = self.make_float_tab()
+        w, h = 10 * CELL_WIDTH + 2 * DECORATION, 5 * CELL_HEIGHT + 2 * DECORATION
+        cx, cy = (1000 - w) // 2, (600 - h) // 2
+
+        def add(win_id, spec='size=10x5 cascade=yes'):
+            f = self.add_tab_float(tab, win_id, spec)
+            return f, windows.group_for_window(f)
+
+        def pos(f):
+            return region_of(f)[:2]
+
+        def step(n, x=2, y=1):
+            return cx + n * x * CELL_WIDTH, cy + n * y * CELL_HEIGHT
+
+        (a, ag), (b, bg), (c, cg) = add(10), add(11), add(12)
+        self.ae([pos(x) for x in (a, b, c)], [step(0), step(1), step(2)])
+        # The steps are part of the offset, so they are kept in sessions and seen by kitten @ ls
+        self.ae([g.floating.offset_as_string for g in (ag, bg, cg)], ['0,0', '2,1', '4,2'])
+        self.ae(bg.floating.as_spec_string, 'size=10x5 offset=2,1 cascade=2,1')
+        # Floats that are placed elsewhere are not moved
+        o, og = add(20, 'size=11x5 cascade=yes')
+        self.ae(og.floating.as_spec_string, 'size=11x5 cascade=2,1')
+        # Closing a float frees its place for the next one and the others stay put
+        windows.remove_window(b)
+        tab.relayout()
+        self.ae(pos(c), step(2))
+        d, dg = add(13, 'size=10x5 cascade=1.5,0.5')
+        self.ae(pos(d), (cx + 15, cy + 10))
+        b, bg = add(11)
+        self.ae(pos(b), step(1))
+        # Floats that do not cascade are avoided, but are not moved themselves
+        tab.set_float_hidden(a, True)
+        plain, pg = add(14, 'size=10x5')
+        self.ae(pos(plain), step(0))
+        # Showing a float moves it, if it is over another one
+        tab.set_float_hidden(a, False)
+        self.ae(pos(a), step(3))
+        # Moving a float does not cascade it
+        self.assertTrue(tab.set_float_box(cg, *tab.float_box(ag)))
+        self.ae(pos(c), pos(a))
+        # Changing its placement or size cascades it, other changes do not
+        self.assertTrue(tab.set_float_spec(c, cg.floating._replace(opacity=0.5)))
+        self.ae(pos(c), pos(a))
+        self.assertTrue(tab.set_float_spec(c, parse_float_spec('size=10x5 cascade=yes')))
+        self.ae(pos(c), step(2))
+        self.ae(tab.resize_float(og, -1, True), None)
+        self.ae(pos(o), step(4))
+
+    def test_cascade_limits(self):
+        tab, q, windows = self.make_float_tab()
+        w, h = 10 * CELL_WIDTH + 2 * DECORATION, 5 * CELL_HEIGHT + 2 * DECORATION
+
+        def positions(spec, n=3):
+            for g in tuple(windows.tab_floats):
+                for x in tuple(g):
+                    windows.remove_window(x)
+            return [region_of(self.add_tab_float(tab, 10 + i, spec))[:2] for i in range(n)]
+
+        # Floats anchored at the right or bottom move away from that edge
+        self.ae(positions('size=10x5 anchor=bottom-right cascade=yes', 2), [(1000 - w, 600 - h), (1000 - w - 2 * CELL_WIDTH, 600 - h - CELL_HEIGHT)])
+        self.ae(positions('size=10x5 anchor=top-right cascade=yes', 2), [(1000 - w, 0), (1000 - w - 2 * CELL_WIDTH, CELL_HEIGHT)])
+        # Floats that are kept inside the area along one axis still move along the other
+        self.ae(positions('size=100%x5 cascade=yes'), [(0, (600 - h) // 2 + i * CELL_HEIGHT) for i in range(3)])
+        self.ae(positions('size=10x5 anchor=top-left offset=-3,0 cascade=yes'), [(0, 0), (0, CELL_HEIGHT), (CELL_WIDTH, 2 * CELL_HEIGHT)])
+        # Several steps may be needed to move off a clamped or rounded position
+        self.ae(positions('size=10x5 anchor=top-left offset=-4,-2 cascade=yes', 2), [(0, 0), (2 * CELL_WIDTH, CELL_HEIGHT)])
+        self.ae(positions('size=10x5 anchor=top-left cascade=0.06,0'), [(0, 0), (1, 0), (2, 0)])
+        self.ae(windows.tab_floats[-1].floating.offset_as_string, '0.18,0')
+        self.ae(positions('size=10x5 anchor=top-left offset=-1e308,0 cascade=0.06,0', 2), [(0, 0), (1, 0)])
+        # With no room to move, floats are not moved
+        self.ae(positions('size=10x5 anchor=top-left cascade=-2,-1', 2), [(0, 0), (0, 0)])
+        self.ae(positions('size=100%x100% cascade=yes', 2), [(0, 0), (0, 0)])
+        # The last step is cut short by the edge of the area, after that there is
+        # no room and the float is not moved
+        rows = (600 - h) // CELL_HEIGHT
+        self.ae(positions('size=10x5 anchor=top-left cascade=0,1', rows + 3)[-3:], [(0, rows * CELL_HEIGHT), (0, 600 - h), (0, 0)])
+
+    def test_cascade_in_window_floats(self):
+        tab, q, windows = self.make_float_tab(2)
+        owner = windows.groups[0]
+        spec = parse_float_spec('size=5x2 cascade=yes')
+        fs = [CountingWindow(10 + i) for i in range(3)]
+        for f in fs[:2]:
+            q.add_window(windows, f, floating=spec, dock_owner=owner)
+        # Floats over different things do not move each other, floats added
+        # together are moved in the order they were added
+        q.add_window(windows, fs[2], floating=spec)
+        q(windows)
+        self.ae([windows.group_for_window(f).floating.offset_as_string for f in fs], ['0,0', '2,1', '0,0'])
 
     def test_float_region(self):
         def region(size='50%x50%', anchor='center', offset='0,0', area=VIEWPORT):
@@ -1063,6 +1172,9 @@ class TestFloats(BaseTest):
             'drag_resize_target_windows',
             'move_window',
             'toggle_float_focus',
+            'focus_nth_next_float',
+            'next_float',
+            'previous_float',
             'set_float_hidden',
             'set_float_spec',
             'resize_window_by',
@@ -1711,6 +1823,179 @@ class TestFloats(BaseTest):
         # The topmost visible float that can be focused gets the focus
         tab.toggle_float_focus()
         self.assertIs(windows.active_window, a)
+
+    def test_next_and_previous_float(self):
+        tab, q, windows = self.make_float_tab(2)
+        normal = windows.id_map[1]
+        # Nothing happens without floats
+        self.assertFalse(tab.focus_nth_next_float(1))
+        self.assertIs(windows.active_window, normal)
+        a, b, c = (self.add_tab_float(tab, 10 + i) for i in range(3))
+        self.add_tab_float(tab, 13, 'focusable=no')
+        hidden = self.add_tab_float(tab, 14, 'hidden=yes')
+        owned = CountingWindow(15)
+        q.add_window(windows, owned, floating=parse_float_spec(), dock_owner=windows.groups[1])
+        q(windows)
+        windows.set_active_group_idx(0)
+        # With no float focused, the first or last one is focused
+        tab.next_float()
+        self.assertIs(windows.active_window, a)
+        windows.set_active_group_idx(0)
+        tab.previous_float()
+        self.assertIs(windows.active_window, owned)
+        # The order is the order of creation, regardless of the stacking order
+        # and of what the floats float over, wrapping around. Floats that cannot be
+        # focused or are hidden are skipped.
+        seen = []
+        for _ in range(5):
+            tab.next_float()
+            seen.append(windows.active_window)
+        self.ae(seen, [a, b, c, owned, a])
+        self.ae(windows.tab_floats[-1], windows.group_for_window(a))
+        for _ in range(2):
+            tab.previous_float()
+        self.assertIs(windows.active_window, c)
+        # Shown floats are included again, in their place in the order
+        tab.set_float_hidden(hidden, False)
+        self.assertIs(windows.active_window, hidden)
+        tab.next_float()
+        self.assertIs(windows.active_window, owned)
+        tab.previous_float()
+        tab.previous_float()
+        self.assertIs(windows.active_window, c)
+        # A modal float keeps the focus
+        m = self.add_tab_float(tab, 16, 'modal=yes')
+        m.is_modal_popup = True
+        self.assertFalse(tab.focus_nth_next_float(1))
+        self.assertIs(windows.active_window, m)
+
+    def test_next_float_details(self):
+        tab, q, windows = self.make_float_tab(2)
+        windows.set_active_group_idx(1)
+        a = self.add_tab_float(tab, 10)
+        b = self.add_tab_float(tab, 11, 'focusable=no hidden=yes')
+        ag, bg = windows.group_for_window(a), windows.group_for_window(b)
+        # A float that cannot be focused is shown over the focused float, which
+        # is the only one to cycle to, so it is raised without changing the focus
+        windows.set_float_hidden(bg, False)
+        self.ae(windows.tab_floats, [ag, bg])
+        self.assertIs(windows.active_window, a)
+        self.assertTrue(tab.focus_nth_next_float(1))
+        self.ae(windows.tab_floats, [bg, ag])
+        self.assertFalse(tab.focus_nth_next_float(1))
+        # An overlay in a float gets the focus along with its float
+        c = self.add_tab_float(tab, 12)
+        overlay = CountingWindow(13)
+        q.add_window(windows, overlay, overlay_for=c.id)
+        q(windows)
+        tab.next_float()
+        self.assertIs(windows.active_window, a)
+        tab.next_float()
+        self.assertIs(windows.active_window, overlay)
+        # toggle_float_focus still returns to the window that had the focus before
+        tab.toggle_float_focus()
+        self.assertIs(windows.active_window, windows.id_map[2])
+
+    def test_visual_select_char_rect(self):
+        from kitty.types import WindowGeometry
+        from kitty.window_list import visual_select_char_rect
+
+        def rect(left, top, right, bottom):
+            return visual_select_char_rect(WindowGeometry(left, top, right, bottom, 0, 0), CELL_WIDTH, CELL_HEIGHT)
+
+        # The character is centered and at most twelve cells tall, the area
+        # includes where it is with a title bar of up to two cells above it, and
+        # characters up to a quarter wider than they are tall
+        self.ae(rect(100, 50, 600, 650), (200, 230, 500, 490))
+        # It is limited by the size of the window
+        self.ae(rect(0, 0, 110, 600), (0, 250, 110, 370))
+        # No title bar is shown in short windows
+        self.ae(rect(0, 0, 500, 40), (237, 10, 262, 30))
+        self.assertIsNone(rect(0, 0, 12, 600))
+
+    def test_visual_select_chars_covered(self):
+        from kitty.window_list import visual_select_char_rect
+
+        tab, q, windows = self.make_float_tab(2)
+        normal = [windows.id_map[1], windows.id_map[2]]
+
+        def add(win_id, spec):
+            return self.add_tab_float(tab, win_id, spec)
+
+        def covered(ws):
+            return windows.visual_select_chars_covered(ws, CELL_WIDTH, CELL_HEIGHT)
+
+        self.assertFalse(covered(normal))
+        # A float that is away from the characters does not cover them
+        corner = add(10, 'size=5x2 anchor=top-left')
+        self.assertFalse(covered(normal))
+        self.assertFalse(covered([corner]))
+        # A float that touches the area of a character does not cover it, one that overlaps it does
+        r = visual_select_char_rect(normal[0].render_geometry, CELL_WIDTH, CELL_HEIGHT)
+        cg = windows.group_for_window(corner)
+        for dx, expected in ((0, False), (-1, True)):
+            margin = corner.effective_margin('left')
+            tab.set_float_box(cg, (r[2] - margin + dx) / CELL_WIDTH, r[1] / CELL_HEIGHT, 5, 2)
+            self.ae(cg.frame_edges()[0], r[2] + dx)
+            self.ae(covered([normal[0]]), expected)
+        tab.set_float_box(cg, 0, 0, 5, 2)
+        # The area in which the screen is drawn is used, without any title bar
+        render_geometry = normal[0].geometry._replace(top=normal[0].geometry.top + 300)
+        with patch.object(type(normal[0]), 'render_geometry', property(lambda w: render_geometry if w is normal[0] else w.geometry)):
+            rr = visual_select_char_rect(render_geometry, CELL_WIDTH, CELL_HEIGHT)
+            # The float placed at the top of the character without the change is clear of it
+            self.assertLess(r[1] + 3 * CELL_HEIGHT, rr[1])
+            tab.set_float_box(cg, r[0] / CELL_WIDTH, r[1] / CELL_HEIGHT, 5, 2)
+            self.assertFalse(covered([normal[0]]))
+            tab.set_float_box(cg, rr[0] / CELL_WIDTH, rr[1] / CELL_HEIGHT, 5, 2)
+            self.assertTrue(covered([normal[0]]))
+        tab.set_float_box(cg, 0, 0, 5, 2)
+        # A large float covers the characters of the windows below it, but not its own
+        big = add(11, 'size=50%x50%')
+        self.assertTrue(covered(normal))
+        self.assertTrue(covered([normal[0]]))
+        self.assertFalse(covered([big]))
+        # A float covers the character of a float below it, exactly or partly
+        top = add(12, 'size=50%x50% offset=1,1')
+        self.assertTrue(covered([big]))
+        self.assertFalse(covered([top]))
+        # Hidden floats cover nothing
+        tab.set_float_hidden(top, True)
+        tab.set_float_hidden(big, True)
+        self.assertFalse(covered(normal))
+        # Raising a float changes what it covers
+        a, b = add(13, 'size=40%x40%'), add(14, 'size=40%x40%')
+        self.assertTrue(covered([a]))
+        self.assertFalse(covered([b]))
+        tab.set_active_window(a)
+        self.assertFalse(covered([a]))
+        self.assertTrue(covered([b]))
+        # Floats over a window are below the floats over the tab
+        owned = CountingWindow(15)
+        q.add_window(windows, owned, floating=parse_float_spec('size=40%x40%'), dock_owner=windows.groups[0])
+        q(windows)
+        self.assertTrue(covered([owned]))
+
+    def test_float_border_when_overlay_behind_is_raised(self):
+        # Kittens that report when they are ready, such as hints, start as an
+        # overlay behind the window and are raised when ready. The borders must be
+        # computed after the raised overlay is visible, as a floating window is
+        # only drawn when the top window in its group is visible.
+        tab, q, windows = self.make_float_tab()
+        f = self.add_tab_float(tab, 10)
+        fg = windows.group_for_window(f)
+        overlay = CountingWindow(11)
+        q.add_window(windows, overlay, overlay_for=f.id, put_overlay_behind=True)
+        q(windows)
+        self.assertIs(fg.windows[-1], f)
+        float_visible_when_borders_computed = []
+        tab.relayout_borders = lambda: float_visible_when_borders_computed.append(fg.is_visible_in_layout)
+        tab.mark_tab_bar_dirty = Mock()
+        tab.active_window_changed = RealTab.active_window_changed.__get__(tab)
+        windows.tabref = lambda: tab
+        windows.move_window_to_top_of_group(overlay)
+        self.assertTrue(overlay.is_visible_in_layout)
+        self.ae(float_visible_when_borders_computed, [True])
 
     def test_toggle_float_focus_restores_previous_window(self):
         tab, q, windows = self.make_float_tab(2)

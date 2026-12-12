@@ -856,6 +856,15 @@ class TestMouse(BaseTest):
         send_mock_mouse_events(w, [], True)
         last_serial = 0
 
+        def check_serial(serial: int) -> None:
+            nonlocal last_serial
+            # Serials are from 1 to 2147483647 and increase by random amounts
+            # of at most 65536, wrapping around
+            self.assertTrue(1 <= serial <= 2147483647, serial)
+            if last_serial:
+                self.assertIn((serial - last_serial) % 2147483647, range(1, 65537), (last_serial, serial))
+            last_serial = serial
+
         # The mock window has cells 10x20 pixels, the first one at (20, 20),
         # and padding of 10 pixels, so it spans from (10, 10) to (130, 130).
         # t is in microseconds since the mode was turned on.
@@ -864,17 +873,12 @@ class TestMouse(BaseTest):
                 return (kind, x)
             return (kind, button, float(x), float(y), t, mods)
 
-        def ae(events, *expected, serials_restart=False):
-            nonlocal last_serial
+        def ae(events, *expected):
             s.callbacks.wtcbuf = b''
             send_mock_mouse_events(w, list(events))
             actual = s.callbacks.wtcbuf.decode()
-            if serials_restart:  # the mode was turned on again
-                last_serial = 0
-            # Every event has the next serial
             for serial in map(int, re.findall(r'\x1b\[>\d+:(\d+);', actual)):
-                self.ae(serial, last_serial + 1)
-                last_serial = serial
+                check_serial(serial)
             self.ae(re.sub(r'\x1b\[>?', ' ', strip_serials(actual)).split(), [x.rstrip('M') + 'M' for x in expected])
 
         # Without mouse tracking nothing is reported
@@ -1065,7 +1069,6 @@ class TestMouse(BaseTest):
             '3:S;1;2;15:1;30;1;1;14:200000',
             '2:S;1;2;15:1;30;0;1;14:300000;1;1',
             '6:S;1;2;15:1;30;0;1;14:300000',
-            serials_restart=True,
         )
         # Events simulated by kittens, buttons are numbered as in X11
         for args, expected in (

@@ -278,8 +278,17 @@ func (self *Loop) handle_dnd(data []byte) error {
 				if val, err := strconv.Atoi(utils.UnsafeBytesToString(v)); err == nil {
 					cmd.Yp = val
 				}
+			case 'T':
+				if val, err := strconv.Atoi(utils.UnsafeBytesToString(v)); err == nil {
+					cmd.SymlinkTargetType = val
+				}
 			}
 		}
+	}
+	// Query responses may arrive while a chunked transfer is in progress and
+	// must not disturb it
+	if cmd.Type == 'q' {
+		return self.OnDnDData(cmd)
 	}
 	if self.dnd_chunking.active {
 		self.dnd_chunking.metadata.Payload = cmd.Payload

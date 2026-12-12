@@ -339,6 +339,7 @@ option_names = (
     'color255',
     'command_on_bell',
     'confirm_os_window_close',
+    'confirm_quit_on_logout',
     'copy_on_select',
     'cursor',
     'cursor_beam_thickness',
@@ -427,7 +428,6 @@ option_names = (
     'padding_fill_strategy',
     'palette_generate',
     'paste_actions',
-    'persist_windows',
     'pixel_scroll',
     'placement_strategy',
     'pointer_shape_when_dragging',
@@ -595,6 +595,7 @@ class Options:
     collapse_window_margins: bool = False
     command_on_bell: list[str] = ['none']
     confirm_os_window_close: tuple[int, bool] = (-1, False)
+    confirm_quit_on_logout: bool = True
     copy_on_select: str = ''
     cursor: kitty.fast_data_types.Color | None = Color(204, 204, 204)
     cursor_beam_thickness: float = 1.5
@@ -672,7 +673,6 @@ class Options:
     padding_fill_strategy: choices_for_padding_fill_strategy = 'background'
     palette_generate: choices_for_palette_generate = 'fixed'
     paste_actions: frozenset[str] = frozenset({'confirm', 'quote-urls-at-prompt'})
-    persist_windows: bool = False
     pixel_scroll: bool = True
     placement_strategy: choices_for_placement_strategy = 'center'
     pointer_shape_when_dragging: tuple[str, str] = ('beam', 'crosshair')

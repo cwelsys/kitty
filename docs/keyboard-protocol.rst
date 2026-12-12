@@ -143,7 +143,9 @@ Spaces in the above definition are present for clarity and should be ignored.
 ``CSI`` is the bytes ``0x1b 0x5b``. All parameters are decimal numbers. Fields
 are separated by the semi-colon and sub-fields by the colon. Only the
 ``unicode-key-code`` field is mandatory, everything else is optional. The
-escape code is terminated by the ``u`` character (the byte ``0x75``).
+escape code is terminated by the ``u`` character (the byte ``0x75``). One more
+field, the serial of the event, can follow the text, when requested, see
+:ref:`report_serials`.
 
 
 .. _key_codes:
@@ -308,6 +310,7 @@ The value ``3`` means all set bits are reset, unset bits are left unchanged.
    "0b100 (4)", ":ref:`report_alternates`"
    "0b1000 (8)", ":ref:`report_all_keys`"
    "0b10000 (16)", ":ref:`report_text`"
+   "0b100000 (32)", ":ref:`report_serials`"
 
 The program running in the terminal can query the terminal for the
 current values of the flags by sending::
@@ -435,6 +438,68 @@ generate text to be reported as ``CSI u`` escape codes with the text embedded
 in the escape code. See :ref:`text_as_codepoints` above for details on the
 mechanism. Note that this flag is an enhancement to :ref:`report_all_keys`
 and is undefined if used without it.
+
+.. _report_serials:
+
+Report serials
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 1.0.0
+
+This progressive enhancement (``0b100000``) causes the terminal to report a
+serial identifying each key event, as a fourth field, after the text::
+
+    CSI unicode-key-code:alternate-key-codes ; modifiers:event-type ; text-as-codepoints ; serial u
+
+All the fields before it are then present. The modifiers field is always
+present, ``1`` when there are no modifiers, and the text field is empty when
+the event has no text, or its text is not reported. For example::
+
+    CSI 97 ; 5 ; ; 4711 u       ctrl+a
+    CSI 1 ; 1 ; ; 4712 A        the up arrow key
+    CSI 5 ; 2 ; ; 4713 ~        shift+page up
+    CSI 97 ; 1 ; 97 ; 4714 u    a, with all keys reported with their text
+
+Programs must still accept an empty modifiers field as ``1``, and must ignore
+any fields after the serial, which are reserved for future use.
+
+This is a pure enhancement to the form of the escape codes: turning it on
+changes nothing else. Exactly the key events that are reported as ``CSI``
+escape codes without it are reported with it, with the same fields, followed by
+the serial. In particular, it does not cause more events, such as
+releases or repeats, to be reported, nor lock modifiers to be added to the
+modifiers. Key events reported as text or as legacy bytes, such as :kbd:`Enter`
+as ``0x0d`` or the arrow keys as ``ESC O A`` in cursor key mode, have no
+serial. Programs that need the serial of every key event, including the keys
+that produce text, should use this with :ref:`report_all_keys`, and
+:ref:`report_text` to also get the text. As a press and a repeat look the same
+without the :ref:`event type <event_types>`, programs that need to tell them
+apart, for instance, because only presses can be used to :doc:`open URLs
+<open-url-protocol>`, should also use :ref:`report_events`.
+
+Terminals that limit the length of the escape codes they send must shorten the
+text, at a codepoint boundary, rather than leave out the serial, or send a
+partial field.
+
+The serial is an integer identifying the event, from ``1`` to ``2147483647``.
+Serials are the same as the :ref:`serials of mouse events
+<mouse_event_serials>` and the key and mouse events reported to a program share
+them, so that a serial identifies a single key or mouse event. Programs must
+treat them as opaque and only compare them for equality. They allow programs to
+refer to the event a request to the terminal is in response to, for instance,
+to :doc:`ask the terminal to open a URL <open-url-protocol>` the user chose by
+pressing a key.
+
+Only the serials of events are reported, not their times, as precise times of
+key presses can be used to identify users by the way they type.
+
+Programs can check whether the terminal supports this by setting the flag and
+then querying the :ref:`current flags <progressive_enhancement>`, terminals
+must only report the flags they support. Note that kitty versions before
+1.0.0 reported unsupported flags as set too, so programs that need to work
+with them should instead check that key events have a serial, or that the
+terminal supports the :doc:`protocol to open URLs <open-url-protocol>`, which
+was added at the same time.
 
 .. _detection:
 

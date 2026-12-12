@@ -143,6 +143,9 @@ pagerhist_clear(HistoryBuf *self) {
     if (self->pagerhist) pagerhist_forget_last_line(self->pagerhist);
     if (self->pagerhist && self->pagerhist->ringbuf) {
         self->pagerhist->bidi_open = 0;
+        self->pagerhist->active_hyperlink_id = 0;
+        // there is nothing to rewrap, and what is written after it is at the current width
+        self->pagerhist->rewrap_needed = false;
         ringbuf_reset(self->pagerhist->ringbuf);
         size_t rsz = initial_pagerhist_ringbuf_sz(self->pagerhist->maximum_size);
         void *rbuf = ringbuf_new(rsz);
@@ -393,12 +396,14 @@ pagerhist_push(HistoryBuf *self, ANSIBuf *as_ansi_buf) {
     HistoryNeighbourRows neighbours = {.historybuf = self, .lnum = self->count - 1};
     ANSILineState s = {.output_buf = as_ansi_buf, .bidi_open = ph->bidi_open, .neighbour_row = history_neighbour_row, .neighbour_row_ctx = &neighbours};
     as_ansi_buf->len = 0;
+    as_ansi_buf->active_hyperlink_id = ph->active_hyperlink_id;
     const bool continued = l.cpu_cells[l.xnum - 1].next_char_was_wrapped;
     ansi_bidi_row_start(&s, &l);
     line_as_ansi(&l, &s, 0, l.xnum, 0, true);
     ansi_bidi_row_end(&s, continued);
     pagerhist_write_bytes(ph, (const uint8_t *)"\x1b[m", 3);
     if (pagerhist_write_ucs4(ph, as_ansi_buf->buf, as_ansi_buf->len)) {
+        ph->active_hyperlink_id = as_ansi_buf->active_hyperlink_id;
         pagerhist_remember_last_line(ph, l.cpu_cells, l.xnum);
         ph->bidi_open = s.bidi_open;
         char line_end[2];
@@ -726,6 +731,18 @@ pagerhist_remove_char(PagerHistoryBuf *ph, unsigned *count, uint8_t record[8]) {
     return codep;
 }
 
+void
+historybuf_remap_pagerhist_hyperlink(HistoryBuf *self, const hyperlink_id_type *map, size_t map_sz) {
+    // The garbage collection of the hyperlink pool renumbers the hyperlinks of the cells, the hyperlink open at the end
+    // of the pager history must follow, otherwise its old id can be that of another hyperlink, which the line written
+    // next would then not open. A hyperlink no cell has is dropped from the pool while it is still open in the pager
+    // history, it gets an id no hyperlink has, so that the line written next closes it or opens its own.
+    PagerHistoryBuf *ph = self->pagerhist;
+    if (!ph || !ph->active_hyperlink_id) return;
+    const hyperlink_id_type new_id = ph->active_hyperlink_id < map_sz ? map[ph->active_hyperlink_id] : 0;
+    ph->active_hyperlink_id = new_id ? new_id : HYPERLINK_MAX_NUMBER;
+}
+
 static void
 pagerhist_rewrap_to(HistoryBuf *self, index_type cells_in_line) {
     PagerHistoryBuf *ph = self->pagerhist;
@@ -734,6 +751,7 @@ pagerhist_rewrap_to(HistoryBuf *self, index_type cells_in_line) {
     if (!nph) return;
     nph->maximum_size = ph->maximum_size;
     nph->bidi_open = ph->bidi_open;
+    nph->active_hyperlink_id = ph->active_hyperlink_id;
     nph->ringbuf = ringbuf_new(MIN(ph->maximum_size, ringbuf_capacity(ph->ringbuf) + 4096));
     if (!nph->ringbuf) {
         free(nph);
@@ -790,41 +808,50 @@ pagerhist_write(HistoryBuf *self, PyObject *what) {
     Py_RETURN_NONE;
 }
 
-static const uint8_t *
-reverse_find(const uint8_t *haystack, size_t haystack_sz, const uint8_t *needle) {
-    const size_t needle_sz = strlen((const char *)needle);
-    if (!needle_sz || needle_sz > haystack_sz) return NULL;
-    const uint8_t *p = haystack + haystack_sz - (needle_sz - 1);
-    while (--p >= haystack) {
-        if (*p == needle[0] && memcmp(p, needle, MIN(needle_sz, haystack_sz - (p - haystack))) == 0) return p;
-    }
-    return NULL;
+static const char command_output_start[] = "\x1b]133;C\x1b\\";
+
+static PagerHistoryBuf *
+pagerhist_for_export(HistoryBuf *self) {
+    PagerHistoryBuf *ph = self->pagerhist;
+    if (!ph || !ringbuf_bytes_used(ph->ringbuf)) return NULL;
+    pagerhist_ensure_start_is_valid_utf8(ph);
+    if (ph->rewrap_needed) pagerhist_rewrap_to(self, self->xnum);
+    return self->pagerhist;
+}
+
+hyperlink_id_type
+historybuf_pagerhist_hyperlink_open(HistoryBuf *self, bool upto_output_start) {
+    if (!self->pagerhist || !self->pagerhist->active_hyperlink_id) return 0;
+    const PagerHistoryBuf *ph = pagerhist_for_export(self);
+    if (!ph) return 0;
+    // Continue the link only if the exported part still contains its opening sequence. Searching only that part bounds
+    // the scan when the opening has been cut from the pager history, which is when the search finds nothing.
+    const size_t sz = ringbuf_bytes_used(ph->ringbuf);
+    size_t start = upto_output_start ? ringbuf_find_last(ph->ringbuf, command_output_start, 0) : 0;
+    if (start == sz) start = 0; // no output start mark, the whole pager history is exported, see pagerhist_as_bytes()
+    return ringbuf_find_last(ph->ringbuf, "\x1b]8;", start) == sz ? 0 : ph->active_hyperlink_id;
 }
 
 static PyObject *
 pagerhist_as_bytes(HistoryBuf *self, PyObject *args) {
     int upto_output_start = 0;
     if (!PyArg_ParseTuple(args, "|p", &upto_output_start)) return NULL;
-#define ph self->pagerhist
-    if (!ph || !ringbuf_bytes_used(ph->ringbuf)) return PyBytes_FromStringAndSize("", 0);
-    pagerhist_ensure_start_is_valid_utf8(ph);
-    if (ph->rewrap_needed) pagerhist_rewrap_to(self, self->xnum);
-
-    size_t sz = ringbuf_bytes_used(ph->ringbuf);
+    const PagerHistoryBuf *ph = pagerhist_for_export(self);
+    if (!ph) return PyBytes_FromStringAndSize("", 0);
+    const size_t sz = ringbuf_bytes_used(ph->ringbuf);
     PyObject *ans = PyBytes_FromStringAndSize(NULL, sz);
     if (!ans) return NULL;
-    uint8_t *buf = (uint8_t *)PyBytes_AS_STRING(ans);
+    char *buf = PyBytes_AS_STRING(ans);
     ringbuf_memcpy_from(buf, ph->ringbuf, sz);
     if (upto_output_start) {
-        const uint8_t *p = reverse_find(buf, sz, (const uint8_t *)"\x1b]133;C\x1b\\");
-        if (p) {
-            PyObject *t = PyBytes_FromStringAndSize((const char *)p, sz - (p - buf));
+        const size_t start = ringbuf_find_last(ph->ringbuf, command_output_start, 0);
+        if (start && start < sz) {
+            PyObject *t = PyBytes_FromStringAndSize(buf + start, sz - start);
             Py_DECREF(ans);
             ans = t;
         }
     }
     return ans;
-#undef ph
 }
 
 static PyObject *
@@ -868,12 +895,18 @@ pagerhist_bidi_above(void *x) {
     return historybuf_pagerhist_bidi_open(((GetLineWrapper *)x)->self);
 }
 
+static hyperlink_id_type
+pagerhist_hyperlink_above(void *x) {
+    return historybuf_pagerhist_hyperlink_open(((GetLineWrapper *)x)->self, false);
+}
+
 PyObject *
 as_text_history_buf(HistoryBuf *self, PyObject *args, ANSIBuf *output) {
     GetLineWrapper glw = {.self = self};
     glw.line.xnum = self->xnum;
     glw.line.text_cache = self->text_cache;
-    PyObject *ans = as_text_generic(args, &glw, get_line_wrapper, history_row_cells, self->count, output, true, pagerhist_bidi_above, false);
+    PyObject *ans =
+        as_text_generic(args, &glw, get_line_wrapper, history_row_cells, self->count, output, true, pagerhist_bidi_above, pagerhist_hyperlink_above, false);
     return ans;
 }
 

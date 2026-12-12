@@ -524,6 +524,7 @@ class TestRemoteControl(BaseTest):
                     window = Mock(id=1)
                     tab = Mock(tab_manager_ref=Mock(return_value=None), os_window_id=1)
                     tab.current_layout.only_active_window_visible = only_active_window_visible
+                    tab.visual_select_chars_covered.return_value = False
                     tab.windows.iter_windows_with_number.return_value = [(0, window)]
                     boss = Mock()
                     boss.select_window_in_tab_using_overlay = lambda *a: KittyBoss.select_window_in_tab_using_overlay(boss, *a)
@@ -531,6 +532,51 @@ class TestRemoteControl(BaseTest):
                         KittyBoss.visual_window_select_action(boss, tab, Mock(), 'Choose', only_window_ids=only_window_ids)
                     boss.visual_window_select_action_trigger.assert_called_once_with(expected)
                     boss.choose_entry.assert_not_called()
+
+    def test_visual_window_select_falls_back_to_list(self):
+        from kitty.boss import Boss as KittyBoss
+
+        self.set_options({'visual_window_select_characters': '12'})
+        for num_windows, covered, use_list in ((2, False, False), (2, True, True), (3, False, True)):
+            with self.subTest(num_windows=num_windows, covered=covered):
+                windows = [Mock(id=i + 1, title=f'w{i}') for i in range(num_windows)]
+                tab = Mock(tab_manager_ref=Mock(return_value=None), os_window_id=1)
+                tab.current_layout.only_active_window_visible = False
+                tab.visual_select_chars_covered.return_value = covered
+                tab.windows.iter_windows_with_number.return_value = list(enumerate(windows))
+                tab.windows.float_for_window_id.side_effect = lambda wid: object() if wid == 2 else None
+                boss = Mock(active_window=None)
+                boss.select_window_in_tab_using_overlay = lambda *a: KittyBoss.select_window_in_tab_using_overlay(boss, *a)
+                with patch('kitty.boss.current_os_window', return_value=1), patch('kitty.boss.redirect_mouse_handling'):
+                    KittyBoss.visual_window_select_action(boss, tab, Mock(), 'Choose')
+                if use_list:
+                    entries = boss.choose_entry.call_args.args[1]
+                    self.ae(entries[:2], [(1, 'w0'), (2, 'w1 (floating)')])
+                    for w in windows:
+                        w.screen.set_window_char.assert_not_called()
+                else:
+                    boss.choose_entry.assert_not_called()
+                    self.ae([w.screen.set_window_char.call_args.args[0] for w in windows], ['1', '2'])
+        # Only the windows that can be selected are checked, and nothing is checked for a single window
+        for characters, only_window_ids, checked in (('123', {2, 3}, [2, 3]), ('123', {2}, None), ('1', {2}, None), ('12', {3}, None)):
+            with self.subTest(characters=characters, only_window_ids=only_window_ids):
+                self.set_options({'visual_window_select_characters': characters})
+                windows = [Mock(id=i + 1, title=f'w{i}') for i in range(3)]
+                tab = Mock(tab_manager_ref=Mock(return_value=None), os_window_id=1)
+                tab.current_layout.only_active_window_visible = False
+                tab.visual_select_chars_covered.return_value = False
+                tab.windows.iter_windows_with_number.return_value = list(enumerate(windows))
+                boss = Mock(active_window=None)
+                with patch('kitty.boss.current_os_window', return_value=1), patch('kitty.boss.redirect_mouse_handling'):
+                    KittyBoss.visual_window_select_action(boss, tab, Mock(), 'Choose', only_window_ids=only_window_ids)
+                if checked is None:
+                    tab.visual_select_chars_covered.assert_not_called()
+                    boss.visual_window_select_action_trigger.assert_called_once_with(next(iter(only_window_ids)))
+                    boss.mappings._push_keyboard_mode.assert_not_called()
+                    for w in windows:
+                        w.screen.set_window_char.assert_not_called()
+                else:
+                    self.ae([w.id for w in tab.visual_select_chars_covered.call_args.args[0]], checked)
 
     def test_run_mapping_ignores_stdin(self):
         from kitty.boss import Boss as KittyBoss

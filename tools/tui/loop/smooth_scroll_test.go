@@ -3,6 +3,7 @@
 package loop
 
 import (
+	"math"
 	"testing"
 )
 
@@ -26,6 +27,22 @@ func TestIsSmoothScrollQueryResponse(t *testing.T) {
 	}
 }
 
+func TestIsHorizontalSmoothScrollQueryResponse(t *testing.T) {
+	for raw, expected := range map[string]bool{
+		"2254;a=q:e=d:o=h": true,
+		"2254;a=q:o=h:e=d": true,
+		// does not support horizontal regions
+		"2254;a=q:e=d": false,
+		// replies to other queries
+		"2254;a=q:e=s:P=0": false,
+		"2254;a=q:n=4":     false,
+	} {
+		if actual := IsHorizontalSmoothScrollQueryResponse([]byte(raw)); actual != expected {
+			t.Fatalf("IsHorizontalSmoothScrollQueryResponse(%#v) = %v != %v", raw, actual, expected)
+		}
+	}
+}
+
 func TestParseSmoothScrollRegionReply(t *testing.T) {
 	for raw, expected := range map[string]SmoothScrollRegionState{
 		"2254;a=q:i=1:P=-25:r=15:b=2:f=0":        {Id: 1, Exists: true, Position: -25, Offset: 15, KeptBefore: 2},
@@ -42,7 +59,7 @@ func TestParseSmoothScrollRegionReply(t *testing.T) {
 			t.Fatalf("ParseSmoothScrollRegionReply(%#v) succeeded", raw)
 		}
 	}
-	if ClampSmoothScrollPosition(1<<40) != MAX_SMOOTH_SCROLL_POSITION || ClampSmoothScrollPosition(-(1<<40)) != -MAX_SMOOTH_SCROLL_POSITION || ClampSmoothScrollPosition(-5) != -5 {
+	if ClampSmoothScrollPosition(math.MaxInt) != MAX_SMOOTH_SCROLL_POSITION || ClampSmoothScrollPosition(math.MinInt) != -MAX_SMOOTH_SCROLL_POSITION || ClampSmoothScrollPosition(-5) != -5 {
 		t.Fatalf("ClampSmoothScrollPosition() failed")
 	}
 }

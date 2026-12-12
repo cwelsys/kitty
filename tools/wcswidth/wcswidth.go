@@ -150,10 +150,16 @@ const MAX_SPACING_MARK_CELL_WIDTH = 4
 // cell of width zero means there is no previous cell, so the mark is in a cell
 // of its own.
 func CellWidthWithSpacingMark(cell_width int, spacing_mark CharProps) int {
+	return CellWidthWithSpacingWidth(cell_width, int(spacing_mark.Spacing_width()))
+}
+
+// The width of a cell of width cell_width after spacing marks with a total
+// spacing width of spacing_width are added to it.
+func CellWidthWithSpacingWidth(cell_width, spacing_width int) int {
 	if cell_width >= MAX_SPACING_MARK_CELL_WIDTH {
 		return cell_width
 	}
-	return min(MAX_SPACING_MARK_CELL_WIDTH, cell_width+int(spacing_mark.Spacing_width()))
+	return min(MAX_SPACING_MARK_CELL_WIDTH, cell_width+spacing_width)
 }
 
 func (self *WCWidthIterator) ParseByte(b byte) (ans int) {
@@ -163,9 +169,14 @@ func (self *WCWidthIterator) ParseByte(b byte) (ans int) {
 
 func (self *WCWidthIterator) Parse(b []byte) (ans int) {
 	self.current_width = 0
+	// the start of an escape code is not handled until it is complete, but it is not added to the previous cell
+	self.combined = false
 	self.parser.Parse(b)
 	return self.current_width
 }
+
+// Whether the last rune parsed was added to the cell before it, rather than starting a new cell
+func (self *WCWidthIterator) LastCombined() bool { return self.combined }
 
 func (self *WCWidthIterator) CurrentWidth() int {
 	return self.current_width

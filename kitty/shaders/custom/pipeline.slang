@@ -6,28 +6,10 @@ import kitty_custom_shader_types;
 
 // IMPORTS
 
-public struct BlitOutput {
-    float2 texcoord;
-    float2 position;
-};
-
 #define left 0
 #define top 1
 #define right 2
 #define bottom 3
-
-// Static constant array mapping vertex IDs
-static const int2 vertex_pos_map[4] = { { right, top }, { right, bottom }, { left, bottom }, { left, top } };
-
-BlitOutput
-get_coords_for_blit(uint vertex_id, float4 src_rect, float4 dest_rect) {
-    int2 pos = vertex_pos_map[vertex_id];
-    BlitOutput output;
-    output.texcoord = float2(src_rect[pos.x], src_rect[pos.y]);
-    output.position = float2(dest_rect[pos.x], dest_rect[pos.y]);
-    return output;
-}
-
 
 [[vk::binding(10)]]
 public ConstantBuffer<KittyCustomShaderData> csd; // binding slots: see SHADER_BINDING_SLOTS in slang.py
@@ -35,8 +17,7 @@ public ConstantBuffer<KittyCustomShaderData> csd; // binding slots: see SHADER_B
 
 public float4
 pipeline_vertex_main(uint vertex_id) {
-    BlitOutput ans = get_coords_for_blit(vertex_id, csd.src_rect, csd.dest_rect);
-    return float4(ans.texcoord[0], ans.texcoord[1], ans.position[0], ans.position[1]);
+    return kitty_blit_vertex(vertex_id, csd.src_rect, csd.dest_rect);
 }
 
 float4
@@ -96,6 +77,19 @@ encode_pointer_map(float2 texel_pos, uint active_groups) {
     return float4(hi / 255.f, (q - hi * 256.f) / 255.f);
 }
 
+// The size of a combined texture sampler, see texture_size() in
+// kitty/shaders/utils.slang for why this is needed.
+int2
+kitty_texture_size(Sampler2D s) {
+    __target_switch {
+    case metal: __intrinsic_asm "int2($0.get_width(), $0.get_height())";
+    default:
+        int w, h;
+        s.GetDimensions(w, h);
+        return int2(w, h);
+    }
+}
+
 public float4
 pipeline_fragment_main(float2 backbuffer_pos, int group, float4 viewport, float animation_progress, bool convert_to_srgb, uint active_groups) {
     float4 color = backbuffer.Sample(backbuffer_pos); // pre multiplied linear RGB
@@ -119,7 +113,9 @@ pipeline_fragment_main(float2 backbuffer_pos, int group, float4 viewport, float 
         { backbuffer, src_scale, max_pos },
         { a, src_scale, max_pos },
         { b, src_scale, max_pos },
-        { persist, src_scale, max_pos },
+        // persist is per OS Window, so its size differs from that of the shared textures, unless
+        // the backbuffer stands in for it, so compute its scale from the bound texture
+        { persist, float2(csd.viewport_size_pixels) / float2(kitty_texture_size(persist)), max_pos },
         { csd.num_windows, kitty_windows, csd.viewport_size_pixels, csd.timestamp_seconds, csd.timestamp_fraction },
         viewport_pos,
         viewport,

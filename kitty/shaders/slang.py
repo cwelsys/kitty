@@ -784,7 +784,7 @@ class SlangFile(NamedTuple):
     disable_warnings: frozenset[str] = frozenset()
 
     def asdict(self, skip_source: bool = False) -> dict[str, Any]:
-        "Return a dict useable for serialization to JSON"
+        "Return a dict usable for serialization to JSON"
         ans = self._asdict()
         ans['imports'] = tuple(ans['imports'])
         ans['entry_points'] = tuple(ep.asdict() for ep in ans['entry_points'])
@@ -1899,8 +1899,13 @@ def main() -> None:
                 needed.append(Command(desc, cmd, lambda: True))
         parallel_run(needed, verbose)
 
-    with slangc.keep_alive():
-        compile_builtin_shaders(sys.argv[-2], sys.argv[-1], partial(run_slangc_commands, verbose=verbose, emphasis=emphasis), run_tools, targets)
+    # slangc.version() above does not check that the compiler works, so a
+    # broken install is reported here
+    try:
+        with slangc.keep_alive():
+            compile_builtin_shaders(sys.argv[-2], sys.argv[-1], partial(run_slangc_commands, verbose=verbose, emphasis=emphasis), run_tools, targets)
+    except slangc.SlangcNotAvailable as e:
+        raise SystemExit(str(e))
 
 
 class SlangFailed(Exception):
@@ -2434,6 +2439,7 @@ class PipelineIR(NamedTuple):
     import_dirs: tuple[str, ...]
     module_path: str
     pointer_map_shaders: tuple[tuple[int, int], ...]
+    types_module_path: str  # the kitty_custom_shader_types module
 
 
 def build_custom_shader_pipeline_ir(pipeline: Pipeline, cache_dir: str, invocation_tracker: set[tuple[str, ...]]) -> PipelineIR:
@@ -2456,11 +2462,12 @@ def build_custom_shader_pipeline_ir(pipeline: Pipeline, cache_dir: str, invocati
         return f'{name}_{g_idx}_{s_idx}'
 
     j = partial(os.path.join, libdir)
+    types_module = j('kitty-custom-shader-types.slang-module')
     with suppress(FileNotFoundError), open(j('ct.key'), 'rb') as f:
         cache_ok = f.read() == ct_key
         mtime = max(mtime, os.fstat(f.fileno()).st_mtime_ns)
     if not cache_ok:
-        cmd = bc + ['-module-name', 'kitty_custom_shader_types', '-o', j('kitty-custom-shader-types.slang-module'), '--', '-']
+        cmd = bc + ['-module-name', 'kitty_custom_shader_types', '-o', types_module, '--', '-']
         invocation_tracker.add(tuple(cmd))
         cp = slangc.run(cmd, input=ct_shader)
         if cp.returncode != 0:
@@ -2490,7 +2497,7 @@ def build_custom_shader_pipeline_ir(pipeline: Pipeline, cache_dir: str, invocati
                 with suppress(OSError, ValueError, KeyError, TypeError), open(slot_info_file) as f:
                     info = json.load(f)
                     pm = tuple((int(g), int(s)) for g, s in info['pointer_map_shaders'])
-                    return PipelineIR(tuple(import_dirs), ans, pm)
+                    return PipelineIR(tuple(import_dirs), ans, pm, types_module)
 
     j = partial(os.path.join, slot_dir)
     imports = []
@@ -2557,14 +2564,13 @@ def build_custom_shader_pipeline_ir(pipeline: Pipeline, cache_dir: str, invocati
         json.dump({'pointer_map_shaders': pm}, f)
     with open(slot_key_file, 'wb') as f:
         f.write(slot_key)
-    return PipelineIR(tuple(import_dirs), ans, pm)
+    return PipelineIR(tuple(import_dirs), ans, pm, types_module)
 
 
-def module_wrapper_for_slot(slot: str) -> bytes:
+def vertex_entry_point(vertex_main: str) -> str:
+    # The vertex shader entry point of custom shader pipelines. vertex_main
+    # must evaluate to the output of kitty_blit_vertex() from types.slang.
     return """
-#language slang 2026
-import MODULE;
-
 struct VertexOutput {
     float2 texcoord : TEXCOORD;
     float4 position : SV_Position;
@@ -2572,10 +2578,20 @@ struct VertexOutput {
 
 [shader("vertex")]
 VertexOutput vmain_wrap(uint vertex_id : SV_VertexID) {
-    float4 c = pipeline_vertex_main(vertex_id);
+    float4 c = VERTEX_MAIN;
     return {float2(c[0], c[1]), float4(c[2], c[3], 0, 1)};
 }
+""".replace('VERTEX_MAIN', vertex_main)
 
+
+def module_wrapper_for_slot(slot: str) -> bytes:
+    return (
+        """
+#language slang 2026
+import MODULE;
+""".replace('MODULE', slot.replace('-', '_'))
+        + vertex_entry_point('pipeline_vertex_main(vertex_id)')
+        + """
 // The uniform parameters of the program, see PUSH_CONSTANTS_MAX_SIZE in slang.py
 struct Params {
     int group;
@@ -2592,7 +2608,26 @@ float4 fmain_wrap(float2 texcoord : TEXCOORD) : SV_Target {
     return pipeline_fragment_main(
         texcoord, uniforms.group, uniforms.viewport, uniforms.animation_progress, uniforms.convert_to_srgb, uniforms.active_groups);
 }
-        """.replace('MODULE', slot.replace('-', '_')).encode()
+"""
+    ).encode()
+
+
+def custom_vertex_wrapper() -> bytes:
+    # Standalone vertex shader for two-stage targets (GLSL). It depends only on
+    # kitty_custom_shader_types so compiling it does not load the pipeline module
+    # and its custom shaders, and the compiled output can be reused across pipelines.
+    # csd must be declared exactly as in pipeline.slang, its binding slot is
+    # verified against SHADER_BINDING_SLOTS when generating the program metadata.
+    return (
+        """
+#language slang 2026
+import kitty_custom_shader_types;
+
+[[vk::binding(10)]]
+ConstantBuffer<KittyCustomShaderData> csd; // binding slots: see SHADER_BINDING_SLOTS in slang.py
+"""
+        + vertex_entry_point('kitty_blit_vertex(vertex_id, csd.src_rect, csd.dest_rect)')
+    ).encode()
 
 
 def build_custom_shader_pipeline(
@@ -2630,7 +2665,8 @@ def build_custom_shader_pipeline(
         inc = []
         for x in import_dirs:
             inc.extend(('-I', x))
-        cmd = inc + ['-warnings-as-errors', 'all', '-line-directive-mode', 'none', '-lang', 'slang'] + target.slangc_args
+        base_cmd = ['-warnings-as-errors', 'all', '-line-directive-mode', 'none', '-lang', 'slang'] + target.slangc_args
+        cmd = inc + base_cmd
         src = module_wrapper_for_slot(slot)
         if target.is_single_module:
             # A single module containing both entry points
@@ -2652,9 +2688,31 @@ def build_custom_shader_pipeline(
             fragment = os.path.join(out_dir, f'{slot}.frag.glsl')
             if module_mtime > safe_mtime(metadata):
                 vrefl, frefl = reflection_path(target, out_dir, vertex), reflection_path(target, out_dir, fragment)
-                vcmd = cmd + ['-stage', 'vertex', '-entry', 'vmain_wrap', '-o', vertex, '-reflection-json', vrefl, '--', '-']
+                # The vertex shader does not depend on the pipeline, so it is compiled once per
+                # target and reused. The key file is written only after a successful compile.
+                raw_vertex = os.path.join(out_dir, target.id, '_custom_vertex.vert.glsl')
+                raw_vrefl = reflection_path(target, out_dir, raw_vertex)
+                raw_key_file = raw_vertex + '.key'
+                vsrc = custom_vertex_wrapper()
+                raw_key = key(custom_shader()[3], vsrc, *base_cmd)
+                existing_key = b''
+                with suppress(FileNotFoundError), open(raw_key_file, 'rb') as kf:
+                    existing_key = kf.read()
+                if existing_key != raw_key:
+                    with suppress(FileNotFoundError):
+                        os.remove(raw_key_file)
+                    vcmd = (
+                        ['-I', os.path.dirname(pipeline_ir.types_module_path)]
+                        + base_cmd
+                        + ['-stage', 'vertex', '-entry', 'vmain_wrap', '-o', raw_vertex, '-reflection-json', raw_vrefl, '--', '-']
+                    )
+                    run((('_custom_vertex.vert.glsl', vcmd),), vsrc)
+                    with open(raw_key_file, 'wb') as kf:
+                        kf.write(raw_key)
+                shutil.copyfile(raw_vertex, vertex)
+                shutil.copyfile(raw_vrefl, vrefl)
                 fcmd = cmd + ['-stage', 'fragment', '-entry', 'fmain_wrap', '-o', fragment, '-reflection-json', frefl, '--', '-']
-                run(((f'{slot}.vert.glsl', vcmd), (f'{slot}.frag.glsl', fcmd)), src)
+                run(((f'{slot}.frag.glsl', fcmd),), src)
                 fixup_opengl_files((fragment, vertex), target, out_dir)
             with open(vertex) as vf, open(fragment) as ff:
                 vcode, fcode = vf.read(), ff.read()

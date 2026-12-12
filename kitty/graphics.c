@@ -19,6 +19,9 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <stdlib.h>
+#ifdef __OpenBSD__
+#include <sha2.h>
+#endif
 #include <math.h>
 
 #include <zlib.h>
@@ -411,8 +414,15 @@ read_img_file(GraphicsManager *self, int fd, size_t sz, off_t offset, size_t max
     // The graphics protocol specification mandates that only regular files be
     // read. Reading from FIFOs/devices/etc. can block forever or have
     // side-effects. POSIX shared memory fds on macOS do not report as regular
-    // files via fstat(), so skip this check for them.
-    if (!is_shm && !S_ISREG(s.st_mode)) FABRT("The image file with fd: %d is not a regular file", fd);
+    // files via fstat(), so skip this check for them. Elsewhere shared memory
+    // objects are regular files, or are reported as such.
+#ifdef __APPLE__
+    const bool must_be_regular = !is_shm;
+#else
+    (void)is_shm;
+    const bool must_be_regular = true;
+#endif
+    if (must_be_regular && !S_ISREG(s.st_mode)) FABRT("The image file with fd: %d is not a regular file", fd);
     const size_t available = offset < s.st_size ? (size_t)(s.st_size - offset) : 0;
     if (!sz) sz = available;
     if (sz > max_to_read) sz = max_to_read;
@@ -729,6 +739,52 @@ is_ok_to_read_image_fd(const char *path, int fd) {
     return ret == Py_True;
 }
 
+// Open the POSIX shared memory object name for reading. Where shared memory
+// objects are files, opening one must not block if it is a FIFO and the name
+// must not be able to refer to files outside the shared memory directory.
+static int
+open_shm_for_reading(const char *name) {
+#if defined(__OpenBSD__)
+    // shm_open() refuses O_NONBLOCK, so open the file it would, with the
+    // checks it does, see lib/libc/gen/shm_open.c in OpenBSD. The name is
+    // hashed, so it cannot refer to other files.
+    char digest[SHA256_DIGEST_STRING_LENGTH], path[5 + SHA256_DIGEST_STRING_LENGTH + 4];
+    SHA256Data((const uint8_t *)name, strlen(name), digest);
+    snprintf(path, sizeof(path), "/tmp/%s.shm", digest);
+    int fd = safe_open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd == -1) return -1;
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_uid != geteuid()) {
+        safe_close(fd, __FILE__, __LINE__);
+        errno = EINVAL;
+        return -1;
+    }
+    return fd;
+#else
+#if defined(__DragonFly__)
+    // shm_open() opens the name relative to its directory, following
+    // symlinks and .. so the name must be a single component, see
+    // lib/libc/gen/posixshm.c in DragonFly
+    const char *base = name;
+    while (*base == '/') base++;
+    if (!*base || strchr(base, '/') || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const int flags = O_RDONLY | O_NONBLOCK | O_NOFOLLOW;
+#elif defined(__linux__) || defined(__NetBSD__)
+    // Shared memory objects are files, in /dev/shm and /var/shm, and the libc
+    // passes the flags on to open(). The libc refuses names with slashes or
+    // dot components (glibc, musl) or with slashes (NetBSD)
+    const int flags = O_RDONLY | O_NONBLOCK;
+#else
+    // Shared memory objects are not files (macOS, FreeBSD)
+    const int flags = O_RDONLY;
+#endif
+    return safe_shm_open(name, flags, 0);
+#endif
+}
+
 // Read image data from a file or a POSIX shared memory object. The fd is
 // closed on all code paths, not just the successful one, otherwise a client
 // can exhaust the process wide file descriptor limit, taking down the entire
@@ -742,7 +798,7 @@ load_image_data_from_file(
     if (is_shm) {
         // Names without a leading slash are allowed, as, for example, macOS
         // sandboxed applications can only use names of the form group-id/name
-        fd = safe_shm_open(fname, O_RDONLY, 0);
+        fd = open_shm_for_reading(fname);
     } else {
         // The policy check has to happen before the file is opened. Merely
         // opening a file can have side-effects and whether the open succeeds
@@ -3301,6 +3357,11 @@ image_as_dict(GraphicsManager *self, Image *img) {
         frames,
         U(indexed_px_sz));
     free(cfd.buf);
+    if (ans) {
+        PyObject *root_frame_id = PyLong_FromUnsignedLong(img->root_frame.id);
+        if (!root_frame_id || PyDict_SetItemString(ans, "root_frame_id", root_frame_id) != 0) Py_CLEAR(ans);
+        Py_XDECREF(root_frame_id);
+    }
     return ans;
 #undef B
 #undef U
@@ -3312,15 +3373,14 @@ image_as_dict(GraphicsManager *self, Image *img) {
 
 W(image_for_client_id) {
     unsigned long id = PyLong_AsUnsignedLong(args);
-    bool existing = false;
-    Image *img = find_or_create_image(self, id, &existing);
-    if (!existing) { Py_RETURN_NONE; }
+    Image *img = id ? img_by_client_id(self, id) : NULL;
+    if (!img) { Py_RETURN_NONE; }
     return image_as_dict(self, img);
 }
 
 W(image_for_client_number) {
     unsigned long num = PyLong_AsUnsignedLong(args);
-    Image *img = img_by_client_number(self, num);
+    Image *img = num ? img_by_client_number(self, num) : NULL;
     if (!img) Py_RETURN_NONE;
     return image_as_dict(self, img);
 }

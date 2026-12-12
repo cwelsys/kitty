@@ -125,6 +125,16 @@ Detailed list of changes
 1.0.0 [future]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+- A new escape code :doc:`protocol <open-url-protocol>` for programs to ask
+  kitty to open URLs, exactly as if the user clicked on a hyperlink, respecting
+  :opt:`allow_hyperlinks` and the other settings for opening URLs, and working
+  over SSH. URLs are only opened in response to a key press or click by the
+  user, identified by the serials of events, which the keyboard protocol can now
+  also :ref:`report <report_serials>`
+
+- Keyboard protocol: When querying the progressive enhancement flags, report
+  only the flags kitty supports
+
 - New rendering engine: kitty now renders with **Metal** on macOS and
   **Vulkan** on Linux and BSD, falling back to OpenGL and, on systems with no
   usable GPU such as virtual machines, to CPU rendering. Use the new
@@ -135,9 +145,13 @@ Detailed list of changes
   with :code:`launch --type=float-window`, :code:`--type=float-tab` and
   :code:`--type=float-os-window`. Floating windows can be moved and resized
   with the mouse, the keyboard and :ref:`kitten @ set-float-spec
-  <at-set-float-spec>`, shown and hidden as scratch pads, and have their own
-  borders and drop shadows, see :ref:`floats`. Docked windows are now placed
-  with :option:`launch --dock-spec`, the :code:`--dock-edge`,
+  <at-set-float-spec>`, shown and hidden as scratch pads, cascaded so that they
+  do not hide each other, cycled through with :ac:`next_float` and
+  :ac:`previous_float`, and have their own borders and drop shadows, see
+  :ref:`floats`. :ac:`focus_visible_window` and the other actions that select
+  windows visually show a list of windows when floating windows would cover the
+  window numbers, or windows would have no number. Docked windows are
+  now placed with :option:`launch --dock-spec`, the :code:`--dock-edge`,
   :code:`--dock-size` and :code:`--dock-skip-focus` options are deprecated
 
 - The confirmations and questions kitty asks, such as when closing a tab or OS
@@ -236,14 +250,33 @@ Detailed list of changes
 
 - Fix a crash when pressing a key immediately after clicking a hyperlink that
   opens an overlay window (:iss:`10953`) and rare crashes when mappings,
-  watchers or bell handlers create or resize windows
+  watchers, bell handlers or custom tab bars create or resize windows
+
+- Fix a crash when a soft reset of the terminal causes a watcher to shrink the
+  window, leaving the cursor below the bottom of the screen (:iss:`11083`)
 
 - Fix selections jumping to other text when only part of the screen scrolls
   (:iss:`10930`)
 
+- Fix visual window selection failing when the only eligible window has no
+  character in :opt:`visual_window_select_characters`
+
+- Fix clipboard writes being lost when permission is granted before all the
+  data has been received
+
+- Close the clipboard write permission dialog when its write request is
+  abandoned, for example, because the program started a new write request or
+  sent invalid data
+
+- Remove control codes from the program name shown in the OSC 5522 clipboard
+  permission dialog, to prevent programs from spoofing the dialog
+
 - OpenGL: Report the error and exit cleanly instead of crashing when the
   driver fails to map a GPU buffer, for example when it is out of memory
   (:iss:`10976`)
+
+- OpenGL: Fix the GPU memory of a closed OS window not being freed until kitty
+  exits
 
 - Fix various text rendering issues: pointed Hebrew and Arabic lam-alef
   ligatures being grouped with the wrong cells (:iss:`10891`), combining chars
@@ -262,6 +295,10 @@ Detailed list of changes
 - :doc:`launch <launch>`: Fix the :code:`app-id` and :code:`name` settings in
   :option:`launch --os-panel` being ignored for desktop panels (:iss:`10959`)
 
+- :doc:`transfer kitten </kittens/transfer>`: Fix a hang when sending only
+  directories or when the receiver rejects all files before data transfer starts
+  (:pull:`11088`)
+
 - :doc:`transfer kitten </kittens/transfer>`: Fix receiving directory trees
   containing read-only directories, preserve directory modification times
   (:pull:`10958`) and don't lose the existing destination when creating a link
@@ -279,6 +316,18 @@ Detailed list of changes
 - :doc:`dnd kitten </kittens/dnd>`: Preserve an existing destination file when
   replacing it with a dropped directory fails (:pull:`10963`)
 
+- :doc:`DnD protocol </dnd-protocol>`: Indicate whether the target of a dropped
+  symlink is a file or a directory using a new ``T`` key, needed to recreate
+  symlinks on platforms such as Windows (:iss:`11025`). Terminals that accept
+  this key in data sent by drag sources advertise it in their response to the
+  protocol support query. The :doc:`dnd kitten </kittens/dnd>` uses it when
+  dragging symlinks to remote machines. kitty now ignores unknown keys in DnD
+  protocol escape codes, as required by the specification
+
+- :doc:`DnD protocol </dnd-protocol>`: Fix queries for protocol support sent
+  while a chunked transfer is in progress being treated as part of the transfer
+  instead of being answered
+
 - :doc:`DnD protocol </dnd-protocol>`: Report the action the drop target
   actually performed when a drag finishes, so that programs only delete moved
   data once the target confirms the move. The :doc:`dnd kitten </kittens/dnd>`
@@ -287,6 +336,10 @@ Detailed list of changes
 
 - Wayland: Fix programs that dragged data into kitty never being told the
   drop was successful
+
+- Wayland: Fix the shadow of the client side window decorations being left
+  behind on top of the window after maximizing it on some compositors such as
+  WSLg (:iss:`11074`)
 
 - X11: Fix programs that dragged data into kitty always being told it would be
   copied, even when it would be moved, and being told the drop succeeded when
@@ -401,6 +454,85 @@ Detailed list of changes
 - URL detection: Fix short URLs followed by a space or other character that is
   not part of them, not being detected under the mouse at some characters of
   their prefix, such as the ``p`` of ``http://ab.de``
+
+- Fix programs that set their own background color not being notified of
+  light/dark color scheme preference changes via mode 2031. The reported
+  preference is now always that of the configured background color, ignoring
+  any background set by the program or by :ref:`at-set-colors` without
+  :option:`--configured <kitten @ set-colors --configured>`, and programs are
+  notified only when it changes (:pull:`11040`). When the system theme changes,
+  kitty applies both the automatic theme and the SSH session colors before
+  reporting the new preference.
+
+- Linux: Add translations of the names and descriptions in the desktop files
+  for many languages
+
+- Fix text following a hyperlink at the end of a line being shown as part of
+  that link, or of a different link, when viewing the scrollback in a pager or
+  getting it, or the output of a command, as ANSI text
+
+- Fix text drawn while a hyperlink is open, or shown while rendering is paused,
+  sometimes linking to a different URL, or to none, after unused hyperlinks are
+  freed
+
+- Bash integration: Fix :ref:`clone-in-kitty <clone_shell>` on bash >= 5.2
+  dropping all environment variables that sort after an exported variable
+  without a value, such as ``OLDPWD`` before the first ``cd``, so that
+  ``PATH`` and ``VIRTUAL_ENV`` were not cloned
+
+- Preserve scrollback hyperlinks in ANSI exports when their opening sequence
+  has been cut from the pager history being exported
+
+- The escape codes to set the foreground, background, cursor and selection
+  colors (OSC 10, 11, 12, 17 and 19) now ignore a value that is not a color,
+  instead of resetting the color, as is done for the other color escape codes
+
+- The escape codes to reset colors (OSC 110, 111, 112, 117 and 119) no longer
+  reply to a ``?`` value with the color, they reset the color
+
+- Graphics protocol: Fix images with :ref:`indexed color data
+  <indexed_color_data>` not using the new foreground, background, cursor or
+  selection colors after they were reset by an escape code
+
+- OSC 21: Report the opacity of transparent background colors as it was set,
+  instead of after rounding it down to 8 bits, so that ``0.5`` is no longer
+  reported as ``0.4980``. An opacity of ``nan`` now means the opacity of the
+  background, as does any other value that is not a number
+
+- The color escape codes now accept only decimal numbers for color indices and
+  opacities, as specified, instead of the numbers accepted by Python, with
+  underscores, signs for indices, non-ASCII digits, ``inf`` and so on
+
+- OSC 21: Notify watchers, the tab bar and the window decorations about
+  changes to the background color, as is done for OSC 11
+
+- OSC 21: ``transparent_background_color8`` is now an unknown field, as
+  documented only seven transparent background colors are supported and the
+  eighth could be set but was never used
+
+- OSC 21: Preserve palette colors when a value contains only an opacity
+
+- Cursor trail: Animate the trail when the cursor moves to a different window
+  after kitty has been idle, instead of jumping straight to the new cursor
+
+- Cursor trail: Respect :opt:`cursor_trail_start_threshold` after switching
+  between tabs whose cursors are at the same position
+
+- Graphics protocol: Only delete temporary image files that are inside a
+  temporary directory, not in directories whose names merely start with the
+  name of one, such as :file:`/tmpdata`
+
+- Graphics protocol: Fix a program being able to hang kitty by transmitting an
+  image in shared memory whose name is that of a FIFO in the shared memory
+  directory, and on DragonFly BSD to read and remove files outside of it with
+  a name containing :file:`..`
+
+- macOS: A new option :opt:`confirm_quit_on_logout` to have kitty quit without
+  asking for confirmation when logging out, restarting or shutting down
+  (:iss:`11076`)
+
+- Fix ``~`` not being expanded in :ref:`include <include>` paths in the config
+  files of kittens, such as :file:`ssh.conf`
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -873,6 +1005,11 @@ Detailed list of changes
   "maximum nested function level reached" error at every prompt after
   interrupting a command run at shell startup, for example via a session file
   (:iss:`10748`, :iss:`10768`)
+
+- :doc:`diff kitten </kittens/diff>`: Fix mouse selections within a single
+  cell or passing the middle of only a single cell selecting nothing and
+  selections started beyond the end of a line not including its last character
+  (:pull:`11078`)
 
 
 0.49.2 [2026-10-01]

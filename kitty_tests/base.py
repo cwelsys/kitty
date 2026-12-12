@@ -31,6 +31,7 @@ from kitty.fast_data_types import (
     CURSOR_UNDERLINE,
     NO_CURSOR_SHAPE,
     TEXT_SIZE_CODE,
+    ColorProfile,
     Cursor,
     HistoryBuf,
     Line,
@@ -101,12 +102,13 @@ class Callbacks:
         from kitty.fast_data_types import base64_decode
         from kitty.window import color_control
 
-        response = color_control(self.color_profile, code, data)
+        response, _ = color_control(self.color_profile, code, data)
         if response:
+            self.write_osc(response)
 
             def p(x):
                 if '@' in x:
-                    return (to_color(x.partition('@')[0]), int(255 * float(x.partition('@')[2])))
+                    return (to_color(x.partition('@')[0]), float(x.partition('@')[2]))
                 ans = to_color(x)
                 if ans is None:
                     ans = x
@@ -137,17 +139,33 @@ class Callbacks:
     def activation_token_request(self, data):
         self.activation_token_requests.append(str(data, 'utf-8'))
 
+    def open_url_request(self, data):
+        self.open_url_requests.append(str(data, 'utf-8'))
+
     def icon_changed(self, data) -> None:
         self.iconbuf += str(data, 'utf-8')
+
+    def write_osc(self, payload: str) -> None:
+        self.write(b'\x1b]' + payload.encode() + b'\x1b\\')
 
     def set_dynamic_color(self, code, data='') -> None:
         if code == 22:
             self.set_pointer_shape(data)
         else:
-            self.colorbuf += str(data or b'', 'utf-8')
+            from kitty.window import dynamic_color_control
+
+            responses: list[str] = []
+            dynamic_color_control(self.color_profile, code, str(data or b'', 'utf-8', 'replace'), responses)
+            for payload in responses:
+                self.write_osc(payload)
 
     def set_color_table_color(self, code, data='') -> None:
-        self.ctbuf += ''
+        from kitty.window import color_table_control
+
+        responses: list[str] = []
+        color_table_control(self.color_profile, code, str(data or b'', 'utf-8', 'replace'), responses)
+        for payload in responses:
+            self.write_osc(payload)
 
     def color_profile_popped(self, x) -> None:
         pass
@@ -188,7 +206,7 @@ class Callbacks:
 
     def clear(self) -> None:
         self.wtcbuf = b''
-        self.iconbuf = self.colorbuf = self.ctbuf = ''
+        self.iconbuf = ''
         self.titlebuf = []
         self.cwd_changes = []
         self.printbuf = []
@@ -196,6 +214,7 @@ class Callbacks:
         self.notifications = []
         self.program_status_reports = []
         self.activation_token_requests = []
+        self.open_url_requests = []
         self.open_urls = []
         self.cc_buf = []
         self.bell_count = 0
@@ -356,6 +375,7 @@ class SharedTestScreen(TypedDict, total=False):
     cell_width: int
     cell_height: int
     options: dict[str, object]
+    colors: dict[str, str]
 
 
 class SharedTestLine(TypedDict):
@@ -375,6 +395,8 @@ class SharedTestStep(TypedDict, total=False):
     ops: list[list[object]]
     result: object
     input: str
+    graphics: str
+    payload: str
     events: list[object]
     lines: dict[str, str]
     chars: dict[str, str]
@@ -392,10 +414,17 @@ class SharedTestStep(TypedDict, total=False):
     history: str
     cursor: dict[str, object]
     cells: list[list[object]]
+    style_table: dict[str, object]
     cpu_cells: list[list[object]]
     wcswidth: dict[str, int]
     written: str
     written_params: list[object]
+    current_colors: dict[str, str | None]
+    response_code: str | None
+    images: dict[str, dict[str, object] | None]
+    layer_count: int
+    layers: list[dict[str, object]]
+    numbered_images: dict[str, dict[str, object] | None]
     callbacks: dict[str, object]
     clear_callbacks: bool
     multiline_chars: Literal['in_bounds', 'not_torn']
@@ -509,11 +538,46 @@ def load_shared_tests(name: str) -> tuple[SharedTest, ...]:
 SMOOTH_SCROLL_NO_POSITION = -(2**31)
 
 
+# The attributes of the images checked by the shared tests, besides data, frames and displayed_frame
+IMAGE_KEYS = ('width', 'height', 'client_id', 'client_number', 'is_4byte_aligned', 'indexed_px_sz', 'root_frame_gap', 'current_frame_index')
+
+
+# The attributes of the layers checked by the shared tests, besides src_rect and dest_rect
+LAYER_KEYS = ('group_count', 'z_index', 'image_id', 'ref_id', 'indexed_px_sz', 'is_unscaled')
+
+
+class GraphicsFrame(TypedDict):
+    # A frame after the root frame, as returned by GraphicsManager.image_for_client_id()
+    gap: int
+    id: int
+    data: bytes
+
+
+class GraphicsImage(TypedDict):
+    # The parts of the image returned by GraphicsManager.image_for_client_id() that are not in IMAGE_KEYS
+    data: bytes
+    root_frame_id: int
+    displayed_frame_id: int
+    extra_frames: tuple[GraphicsFrame, ...]
+
+
+def graphics_command_escape_code(keys: str, payload: str) -> str:
+    # The input of the graphics command with the given keys and the payload, a byte string, base64 encoded
+    data = unescape_bytes(payload)
+    ans = '\\x1b_G' + keys
+    if data:
+        ans += ';' + fast_data_types.base64_encode(data).decode('ascii')
+    return ans + '\\x1b\\\\'
+
+
 def command_fields(event: str, fields: dict[str, object]) -> dict[str, object]:
     # command structs as their specified fields with flags as strings. A field
     # is specified when non-zero, except for the position of smooth scroll
-    # commands, for which zero is a valid position
+    # commands, for which zero is a valid position. Glyph protocol commands
+    # have all the fields that were parsed, as zero is a valid value for them.
     ans: dict[str, object] = {}
+    if event == 'glyph_command':
+        return {k: v.decode() if isinstance(v, bytes) else as_json(v) for k, v in fields.items()}
     for k, v in fields.items():
         k = k or 'payload'
         if isinstance(v, bytes):
@@ -533,7 +597,12 @@ class EventDump(list[str | list[object]]):
         if not a or a[0] == 'bytes':
             return
         event = str(a[0])
-        args = [command_fields(event, x) if isinstance(x, dict) else cnv(x) for x in a[1:]]
+        try:
+            args = [command_fields(event, x) if isinstance(x, dict) else cnv(x) for x in a[1:]]
+        except UnicodeDecodeError:
+            # events with strings that are not valid UTF-8 are not recorded,
+            # as the C parser fails to build the arguments of some of them
+            return
         if event == 'draw':
             text = str(args[0])
             if self and isinstance(self[-1], str):
@@ -560,6 +629,29 @@ CURSOR_SHAPE_NAMES: dict[int, str | None] = {
     CURSOR_UNDERLINE: 'underline',
     CURSOR_HOLLOW: 'hollow',
 }
+
+
+# the colors of the program running in the terminal, by the names of the kitty
+# options that configure them
+DYNAMIC_COLOR_OPTIONS = {
+    'foreground': 'default_fg',
+    'background': 'default_bg',
+    'cursor': 'cursor_color',
+    'cursor_text_color': 'cursor_text_color',
+    'selection_foreground': 'highlight_fg',
+    'selection_background': 'highlight_bg',
+    'visual_bell_color': 'visual_bell_color',
+}
+
+
+def current_color(cp: ColorProfile, name: str) -> str | None:
+    if attr := DYNAMIC_COLOR_OPTIONS.get(name):
+        c = getattr(cp, attr)
+    elif name.startswith('color') and name[5:].isdigit():
+        c = cp.as_color((int(name[5:]) << 8) | 1)
+    else:
+        raise KeyError(f'Unknown color name: {name}')
+    return None if c is None else f'#{c.red:02x}{c.green:02x}{c.blue:02x}'
 
 
 def as_test_value(attr: str, val: object) -> object:
@@ -664,6 +756,53 @@ class BaseTest(TestCase):
             else:
                 with self.subTest(test['name']):
                     self.run_shared_test(test)
+
+    def check_image(self, expected: dict[str, object] | None, img: GraphicsImage | None, msg: str) -> None:
+        # The images and numbered_images checks of the shared tests, see kitty_tests/parser_tests.json
+        if expected is None:
+            self.assertIsNone(img, msg)
+            return
+        self.assertIsNotNone(img, msg)
+        assert img is not None
+        # frames after the root frame, as {gap, data} and the id of every frame, the root frame first
+        frames: list[dict[str, object]] = [{'gap': f['gap'], 'data': f['data']} for f in img['extra_frames']]
+        frame_ids = [img['root_frame_id'], *(f['id'] for f in img['extra_frames'])]
+        attrs: dict[str, object] = dict(img)
+        for key, val in expected.items():
+            if key == 'data':
+                self.ae(unescape_bytes(val), img['data'], f'{msg} {key}')
+            elif key == 'frames':
+                if not isinstance(val, list):
+                    raise TypeError(f'{msg}: invalid frames: {val!r}')
+                self.ae(len(val), len(frames), f'{msg} number of frames')
+                for i, (want, got) in enumerate(zip(val, frames)):
+                    check_keys(f'{msg} frame {i}', want, ('gap', 'data'))
+                    for k, v in want.items():
+                        self.ae(unescape_bytes(v) if k == 'data' else v, got[k], f'{msg} frame {i} {k}')
+            elif key == 'displayed_frame':
+                displayed = img['displayed_frame_id']
+                self.assertIn(displayed, frame_ids, f'{msg} {key}: the displayed frame {displayed} is not a frame of the image')
+                self.ae(val, frame_ids.index(displayed), f'{msg} {key}')
+            elif key in IMAGE_KEYS:
+                self.ae(val, attrs[key], f'{msg} {key}')
+            else:
+                raise KeyError(f'{msg}: unknown image key: {key}')
+
+    def check_layers(self, expected: list[dict[str, object]], layers: tuple[dict[str, object], ...], msg: str) -> None:
+        # The layers check of the shared tests, see kitty_tests/parser_tests.json
+        self.ae(len(expected), len(layers), f'{msg}: number of layers')
+        for i, (want, got) in enumerate(zip(expected, layers)):
+            for key, val in want.items():
+                if key in ('src_rect', 'dest_rect'):
+                    if not isinstance(val, list) or len(val) != 4:
+                        raise TypeError(f'{msg}: invalid {key}: {val!r}')
+                    rect = cast(dict[str, float], got[key])
+                    for side, x in zip(('left', 'top', 'right', 'bottom'), cast(list[float], val)):
+                        self.assertAlmostEqual(x, rect[side], delta=0.0001, msg=f'{msg} {i} {key} {side}')
+                elif key in LAYER_KEYS:
+                    self.ae(val, got[key], f'{msg} {i} {key}')
+                else:
+                    raise KeyError(f'{msg}: unknown layer key: {key}')
 
     def check_multiline_chars(self, s: Screen, not_torn: bool, msg: str) -> None:
         # The multiline_chars check of the shared tests, see kitty_tests/parser_tests.json
@@ -782,8 +921,9 @@ class BaseTest(TestCase):
                     scrollback=sc.get('scrollback', 5),
                     cell_width=sc.get('cell_width', 10),
                     cell_height=sc.get('cell_height', 20),
-                    options=sc.get('options'),
+                    options={**sc.get('options', {}), **{k: to_color(v, True) for k, v in sc.get('colors', {}).items()}},
                 )
+                cell_size = sc.get('cell_width', 10), sc.get('cell_height', 20)
             c: Callbacks = s.callbacks
             result: object = None
             for name, *args in step.get('ops', ()):
@@ -811,6 +951,11 @@ class BaseTest(TestCase):
                 result = cast(Callable[..., object], func)(*args)
             if 'result' in step:
                 self.ae(step['result'], as_json(result), msg)
+            if 'graphics' in step or 'payload' in step:
+                if 'input' in step or 'graphics' not in step:
+                    raise KeyError(f'{msg}: payload and input need a graphics command, and are alternatives')
+                step = {**step, 'input': graphics_command_escape_code(step['graphics'], step.get('payload', ''))}
+                c.clear()  # so that written is the response to the command
             if 'input' in step:
                 events = EventDump()
                 parse_bytes(s, unescape_bytes(step['input']), events)
@@ -860,9 +1005,12 @@ class BaseTest(TestCase):
                 if not isinstance(attrs, dict):
                     raise TypeError(f'{msg}: invalid cell attributes: {attrs!r}')
                 for x, y in cells_in(pos):
-                    cell = s.line(y).cursor_from(x)
+                    cell = line_at(s, y).cursor_from(x)
                     for attr, val in attrs.items():
                         self.ae(val, as_test_value(attr, getattr(cell, attr)), f'{msg} cell: {x}, {y} {attr}')
+            if 'style_table' in step:
+                info = s.style_table_info()
+                self.ae(step['style_table'], {k: info[k] for k in step['style_table']}, f'{msg} style_table')
             for *pos, attrs in step.get('cpu_cells', ()):
                 if not isinstance(attrs, dict):
                     raise TypeError(f'{msg}: invalid cell attributes: {attrs!r}')
@@ -878,6 +1026,8 @@ class BaseTest(TestCase):
                 self.ae(width, fast_data_types.wcswidth(text), msg)
             if 'written' in step:
                 self.ae(unescape_bytes(step['written']), c.wtcbuf, msg)
+            if 'current_colors' in step:
+                self.ae(step['current_colors'], {name: current_color(s.color_profile, name) for name in step['current_colors']}, msg)
             if 'written_params' in step:
                 prefix, params, suffix = step['written_params']
                 if not isinstance(params, list):
@@ -886,6 +1036,18 @@ class BaseTest(TestCase):
                 self.assertTrue(w.startswith(pb) and w.endswith(sb) and len(w) >= len(pb) + len(sb), f'{msg} written: {w!r}')
                 middle = w[len(pb) : len(w) - len(sb)]
                 self.ae(sorted(str(x).encode() for x in params), sorted(middle.split(b';')) if middle else [], msg)
+            if 'response_code' in step:
+                response = c.wtcbuf.decode('ascii')
+                self.ae(step['response_code'], response.partition(';')[2].partition('\x1b')[0].partition(':')[0] if response else None, msg)
+            for key, lookup in (('images', s.grman.image_for_client_id), ('numbered_images', s.grman.image_for_client_number)):
+                for ident, expected in step.get(key, {}).items():
+                    self.check_image(expected, cast(GraphicsImage | None, lookup(int(ident))), f'{msg} {key}: {ident}')
+            if 'layer_count' in step or 'layers' in step:
+                layers = s.grman.update_layers(s.scrolled_by, -1, -1, 2 / s.columns, 2 / s.lines, s.columns, s.lines, *cell_size)
+                if 'layer_count' in step:
+                    self.ae(step['layer_count'], len(layers), f'{msg} layer_count')
+                if 'layers' in step:
+                    self.check_layers(step['layers'], layers, f'{msg} layers')
             for attr, val in step.get('callbacks', {}).items():
                 self.ae(val, as_json(getattr(c, attr)), msg)
             if 'multiline_chars' in step:

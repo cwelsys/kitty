@@ -400,6 +400,16 @@ floated over. It is placed using its :code:`anchor`, such as :code:`center` or
 fractional, given by its :code:`offset`. Floating windows are always kept inside the area they float
 over, being moved and made smaller as needed when the area shrinks.
 
+Floating windows with the same size and placement hide each other, so that
+only the topmost one is visible. With :code:`cascade=yes` in :option:`launch
+--float-spec`, a floating window that would be placed exactly over another one
+is instead moved diagonally away from it, in steps of two cells across and one
+cell down, or some other step, for example, :code:`cascade=4,1.5`. The steps
+are added to its :code:`offset`. For example, to create a new cascaded shell
+each time F1 is pressed::
+
+    map f1 launch --type=float-tab --float-spec "size=60%x60% cascade=yes"
+
 A :code:`float-window` belongs to the window it floats over. It is placed
 within the area of that window, including the area of the windows docked to
 it, see :ref:`docks`. It is shown whenever that window is shown, moves with it when it is moved to another tab
@@ -433,6 +443,13 @@ Floating windows can be focused like other windows, by clicking on them, with
 :ac:`nth_window` with a negative number or with :ac:`toggle_float_focus`, which
 switches the focus between the floating windows and the other windows, unless
 they were created with :code:`focusable=no` in :option:`launch --float-spec`.
+:ac:`next_float` and :ac:`previous_float` cycle the focus through the visible
+floating windows in the order they were added to the tab, which makes it easy
+to reach floating windows that are covered by others, for example::
+
+    map kitty_mod+f9 next_float
+    map kitty_mod+shift+f9 previous_float
+
 Focusing a floating window, or grabbing it with the mouse, raises it above the
 other floating windows floating over the same thing. As with other windows,
 the title of the focused floating window becomes the title of its tab and OS

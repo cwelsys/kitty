@@ -36,7 +36,8 @@ func (self *SelectionBoundary) LessThan(other *SelectionBoundary) bool {
 		return false
 	}
 	if self.x == other.x {
-		return !self.in_first_half_of_cell && other.in_first_half_of_cell
+		// the first half of a cell is before its second half
+		return self.in_first_half_of_cell && !other.in_first_half_of_cell
 	}
 	return self.x < other.x
 }
@@ -68,11 +69,14 @@ func (self *MouseSelection) IsActive() bool { return self.is_active }
 func (self *MouseSelection) Finish()        { self.is_active = false }
 func (self *MouseSelection) Clear()         { *self = MouseSelection{} }
 
+// Make a selection that is not empty active again, so that Update() moves its end
+func (self *MouseSelection) Resume() { self.is_active = !self.IsEmpty() }
+
 func (ms *MouseSelection) StartNewSelection(ev *loop.MouseEvent, line LinePos, min_y, max_y, cell_width, cell_height int) {
 	*ms = MouseSelection{cell_width: cell_width, cell_height: cell_height, min_y: min_y, max_y: max_y}
 	ms.start.line = line
 	ms.start.x = max(line.MinX(), min(ev.Cell.X, line.MaxX()))
-	cell_start := cell_width * ev.Cell.X
+	cell_start := cell_width * ms.start.x
 	ms.start.in_first_half_of_cell = ev.Pixel.X <= cell_start+cell_width/2
 	ms.end = ms.start
 	ms.is_active = true
@@ -127,7 +131,7 @@ func (ms *MouseSelection) LineBounds(line_pos LinePos) (start_x, end_x int) {
 		} else {
 			if b.in_first_half_of_cell {
 				s, e := a.x+1, b.x-1
-				if e <= s {
+				if e < s {
 					return -1, -1
 				}
 				return s, e
@@ -236,7 +240,7 @@ func (c CellRegion) Contains(x, y int) bool { // 0-based
 
 type MouseState struct {
 	Cell, Pixel Point
-	Pressed     struct{ Left, Right, Middle, Fourth, Fifth, Sixth, Seventh bool }
+	Pressed     struct{ Left, Right, Middle, Fourth, Fifth, Sixth, Seventh, Eighth bool }
 
 	regions           []*CellRegion
 	region_id_map     map[string][]*CellRegion
@@ -409,6 +413,9 @@ func (m *MouseState) UpdateState(ev *loop.MouseEvent) (hovered_ids_changed bool)
 		}
 		if ev.Buttons&loop.SEVENTH_MOUSE_BUTTON != 0 {
 			m.Pressed.Seventh = pressed
+		}
+		if ev.Buttons&loop.EIGHTH_MOUSE_BUTTON != 0 {
+			m.Pressed.Eighth = pressed
 		}
 	}
 	return m.UpdateHoveredIds()

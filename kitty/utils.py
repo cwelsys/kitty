@@ -635,7 +635,8 @@ def is_path_in_temp_dir(path: str) -> bool:
     path = abspath(path)
     candidates = frozenset(map(abspath, ('/tmp', '/dev/shm', os.environ.get('TMPDIR', None), tempfile.gettempdir())))
     for q in candidates:
-        if q and path.startswith(q):
+        # Whole components are compared so that /tmp does not match /tmpdata
+        if q and (path == q or path.startswith(q.rstrip(os.sep) + os.sep)):
             return True
     return False
 
@@ -1137,6 +1138,19 @@ def sanitize_for_bracketed_paste(text: bytes) -> bytes:
     return text
 
 
+@lru_cache(maxsize=2)
+def unsafe_for_display_pat() -> 're.Pattern[str]':
+    # Control characters, which can be escape codes that change what is
+    # displayed, and the bidi controls, which can reorder it
+    return re.compile('[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]')
+
+
+def escape_for_display_to_user(text: str) -> str:
+    # Shows the characters that could change how text is displayed, such as in a
+    # prompt, as escapes, so that the text is displayed as it is
+    return unsafe_for_display_pat().sub(lambda m: f'\\x{ord(m.group()):02x}' if ord(m.group()) < 256 else f'\\u{ord(m.group()):04x}', text)
+
+
 @lru_cache(maxsize=64)
 def sanitize_url_for_display_to_user(url: str) -> str:
     from urllib.parse import unquote, urlparse, urlunparse
@@ -1151,7 +1165,8 @@ def sanitize_url_for_display_to_user(url: str) -> str:
     except Exception as e:
         log_error(e)
         url = 'Unparseable URL: ' + url
-    return url
+    # Unquoting can produce control characters
+    return escape_for_display_to_user(url)
 
 
 def extract_all_from_tarfile_safely(tf: 'tarfile.TarFile', dest: str) -> None:

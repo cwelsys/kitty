@@ -3,10 +3,176 @@
 
 
 import sys
+from functools import partial
 
-from kitty.simple_cli_definitions import CompletionSpec
+from kitty.conf.types import Definition
+from kitty.constants import appname
+from kitty.simple_cli_definitions import CONFIG_HELP, CompletionSpec
 
-OPTIONS = """
+definition = Definition(
+    '!kittens.pager',
+)
+
+agr = definition.add_group
+egr = definition.end_group
+opt = definition.add_option
+map = definition.add_map
+mma = definition.add_mouse_map
+
+# pager {{{
+agr('pager', 'Pager')
+
+opt(
+    'wheel_scroll_multiplier',
+    '5.0',
+    option_type='positive_float',
+    long_text="""
+The number of lines to scroll for a click of a mouse wheel. Wheels and
+touchpads that scroll by pixels scroll by the lines the pixels cover instead.
+""",
+)
+
+opt(
+    'pygments_style',
+    'default',
+    long_text="""
+The pygments color scheme to highlight the syntax of files with when the colors
+of the terminal are light. See :link:`pygments builtin styles
+<https://pygments.org/styles/>` for a list of schemes.
+""",
+)
+
+opt(
+    'dark_pygments_style',
+    'github-dark',
+    long_text="""
+The pygments color scheme to highlight the syntax of files with when the colors
+of the terminal are dark.
+""",
+)
+
+opt('search_fg', 'black', option_type='to_color', long_text='The colors of the matches of a search')
+opt('search_bg', '#9a9a9a', option_type='to_color')
+opt('current_match_fg', 'black', option_type='to_color', long_text='The colors of the match of a search that was gone to')
+opt('current_match_bg', '#f9d71c', option_type='to_color')
+opt('select_fg', 'white', option_type='to_color', long_text='The colors of the text that is selected')
+opt('select_bg', '#2c599c', option_type='to_color')
+egr()  # }}}
+
+# mouse {{{
+agr(
+    'mouse',
+    'Mouse actions',
+    """
+Map mouse buttons to actions, as :opt:`mouse_map <kitty.mouse_map>` does in :file:`kitty.conf`,
+without its modes. The text selected is copied to the primary selection, and
+also to the clipboard if :opt:`copy_on_select <kitty.copy_on_select>` is set to
+:code:`clipboard` in :file:`kitty.conf`, as kitty does.
+""",
+)
+
+mma('Click a hyperlink', 'click_link left click mouse_handle_click link')
+mma('Select text', 'start_selection left press mouse_selection normal')
+mma('Select a word', 'select_word left doublepress mouse_selection word')
+mma('Select a line', 'select_line left triplepress mouse_selection line')
+mma('Extend the selection', 'extend_selection right press mouse_selection extend')
+egr()  # }}}
+
+# shortcuts {{{
+agr('shortcuts', 'Keyboard shortcuts')
+
+map('Quit', 'quit --allow-fallback=shifted,ascii q quit')
+map('Quit', 'quit esc clear_selection_or_quit')
+map('Quit', 'quit --allow-fallback=shifted,ascii ctrl+c quit')
+
+map('Scroll down', 'scroll_down --allow-fallback=shifted,ascii j scroll_by 1')
+map('Scroll down', 'scroll_down down scroll_by 1')
+map('Scroll down', 'scroll_down enter scroll_by 1')
+map('Scroll down', 'scroll_down --allow-fallback=shifted,ascii ctrl+n scroll_by 1')
+map('Scroll down', 'scroll_down --allow-fallback=shifted,ascii ctrl+e scroll_by 1')
+
+map('Scroll up', 'scroll_up --allow-fallback=shifted,ascii k scroll_by -1')
+map('Scroll up', 'scroll_up up scroll_by -1')
+map('Scroll up', 'scroll_up --allow-fallback=shifted,ascii ctrl+p scroll_by -1')
+map('Scroll up', 'scroll_up --allow-fallback=shifted,ascii ctrl+y scroll_by -1')
+
+map('Scroll to top', 'scroll_top home scroll_to start')
+map('Scroll to top', 'scroll_top --allow-fallback=shifted,ascii g scroll_to start')
+map('Scroll to top', 'scroll_top < scroll_to start')
+
+map('Scroll to bottom', 'scroll_bottom end scroll_to end')
+map('Scroll to bottom', 'scroll_bottom --allow-fallback=shifted,ascii shift+g scroll_to end')
+map('Scroll to bottom', 'scroll_bottom > scroll_to end')
+
+map('Scroll to next page', 'scroll_page_down page_down scroll_to next-page')
+map('Scroll to next page', 'scroll_page_down space scroll_to next-page')
+map('Scroll to next page', 'scroll_page_down --allow-fallback=shifted,ascii f scroll_to next-page')
+map('Scroll to next page', 'scroll_page_down --allow-fallback=shifted,ascii ctrl+f scroll_to next-page')
+
+map('Scroll to previous page', 'scroll_page_up page_up scroll_to prev-page')
+map('Scroll to previous page', 'scroll_page_up --allow-fallback=shifted,ascii b scroll_to prev-page')
+map('Scroll to previous page', 'scroll_page_up --allow-fallback=shifted,ascii ctrl+b scroll_to prev-page')
+
+map('Scroll down half page', 'scroll_half_page_down --allow-fallback=shifted,ascii d scroll_to next-half-page')
+map('Scroll down half page', 'scroll_half_page_down --allow-fallback=shifted,ascii ctrl+d scroll_to next-half-page')
+
+map('Scroll up half page', 'scroll_half_page_up --allow-fallback=shifted,ascii u scroll_to prev-half-page')
+map('Scroll up half page', 'scroll_half_page_up --allow-fallback=shifted,ascii ctrl+u scroll_to prev-half-page')
+
+map(
+    'Scroll right half page',
+    'scroll_right right scroll_sideways half-page-right',
+    long_text="""
+Scroll sideways, when lines are not wrapped. Use, for example,
+:code:`scroll_sideways 4` to scroll by a number of columns, to the left if negative.
+""",
+)
+map('Scroll right half page', 'scroll_right --allow-fallback=shifted,ascii alt+) scroll_sideways half-page-right')
+
+map('Scroll left half page', 'scroll_left left scroll_sideways half-page-left')
+map('Scroll left half page', 'scroll_left --allow-fallback=shifted,ascii alt+( scroll_sideways half-page-left')
+
+map('Scroll to the end of the longest line shown', 'scroll_line_end ctrl+right scroll_to line-end')
+map('Scroll to the end of the longest line shown', 'scroll_line_end --allow-fallback=shifted,ascii alt+} scroll_to line-end')
+
+map('Scroll to the start of lines', 'scroll_line_start ctrl+left scroll_to line-start')
+map('Scroll to the start of lines', 'scroll_line_start --allow-fallback=shifted,ascii alt+{ scroll_to line-start')
+
+map(
+    'Toggle wrapping of lines',
+    'toggle_wrap --allow-fallback=shifted,ascii ->shift+s toggle_wrap',
+    long_text="""
+Lines that are wider than the window are wrapped onto the rows below them, or
+cut at the right edge of the window, in which case the window can be scrolled
+sideways to show the rest of them.
+""",
+)
+
+map(
+    'Search forward',
+    'search_forward --allow-fallback=shifted,ascii / start_search forward',
+    long_text="""
+Type text to search for and press :kbd:`Enter`. A search is case sensitive only
+if the text has an upper case letter. Press :kbd:`ctrl+r` while typing to search
+for a regular expression instead, in which the letters of escapes, such as
+:code:`\\S`, do not count as upper case.
+""",
+)
+map('Search backward', 'search_backward --allow-fallback=shifted,ascii ? start_search backward')
+map('Scroll to next match', 'next_match --allow-fallback=shifted,ascii n next_match next')
+map('Scroll to previous match', 'prev_match --allow-fallback=shifted,ascii shift+n next_match previous')
+map('Copy the selection to the clipboard', 'copy_to_clipboard --allow-fallback=shifted,ascii y copy_to_clipboard')
+map('Select text with the keyboard', 'start_visual_selection --allow-fallback=shifted,ascii v start_visual_selection')
+map('Open a hyperlink with the keyboard', 'hyperlink_hints --allow-fallback=shifted,ascii o hyperlink_hints')
+map(
+    'Go to a line',
+    'goto_line --allow-fallback=shifted,ascii : goto_line',
+    long_text='Type a line number, or a percentage of the text such as 50%, to go to it.',
+)
+egr()  # }}}
+
+OPTIONS = partial(
+    """\
 --role
 default=pager
 choices=pager,scrollback
@@ -15,12 +181,81 @@ The role the pager is used for. The default is a standard less like pager.
 
 --follow
 type=bool-set
-Follow changes in the specified file, automatically scrolling if currently on the last line.
-""".format
+Keep showing the end of the text as it grows, if the end is shown. A file is
+also read for more data forever, starting again from its beginning if it is
+truncated.
+
+
+--line
+type=int
+default=0
+The line of the input to show at the top first, counting from one, as the
+INPUT_LINE_NUMBER of :opt:`scrollback_pager`. Nothing is shown until the input
+has the lines to fill the window from it, or ends.
+
+
+--cursor-line
+type=int
+default=0
+The line of the cursor of the screen the input came from, counting from one
+from the line of :option:`--line`, as the CURSOR_LINE of
+:opt:`scrollback_pager`. Selecting with the keyboard starts at the cursor,
+while it is shown. Zero for no cursor.
+
+
+--cursor-column
+type=int
+default=0
+The column of the cursor of the screen the input came from, counting from one,
+as the CURSOR_COLUMN of :opt:`scrollback_pager`.
+
+
+--wrap-markers
+type=bool-set
+The input has the markers that kitty adds at the end of every row of the
+screen, as with :option:`launch --stdin-add-line-wrap-markers`, so that the rows
+that the screen wrapped are joined and wrapped again at the width of the
+window.
+
+
+--syntax
+default=auto
+choices=auto,never
+Whether to highlight the syntax of a file, when it is source code that is not
+too large and has no escape codes of its own. Text that is read from STDIN or
+followed is never highlighted. The colors are set by :opt:`pygments_style
+<kitten-pager.pygments_style>` and :opt:`dark_pygments_style
+<kitten-pager.dark_pygments_style>`.
+
+
+--open-link-with
+The command to open hyperlinks with when they are clicked. The URL is added as
+the last argument. By default, the terminal is asked to open them, as if they
+were clicked on in the terminal, using the :doc:`protocol to open URLs
+</open-url-protocol>`. kitty then opens them in the same way as other
+hyperlinks, respecting :opt:`allow_hyperlinks` and its :doc:`open actions
+</open_actions>`, on the computer it runs on, even when the pager runs on
+another one over SSH. Links are not opened in terminals that do not support
+this protocol, unless this option is used.
+
+
+--config
+type=list
+completion=type:file ext:conf group:"Config files" kwds:none,NONE
+{config_help}
+
+
+--override -o
+type=list
+Override individual configuration options, can be specified multiple times.
+Syntax: :italic:`name=value`. For example: :italic:`-o wheel_scroll_multiplier=3`
+""".format,
+    config_help=CONFIG_HELP.format(conf_name='pager', appname=appname),
+)
 
 help_text = """\
 Display text in a pager with various features such as searching, copy/paste, etc.
-Text can some from the specified file or from STDIN. If no filename is specified
+Text can come from the specified file or from STDIN. If no filename is specified
 and STDIN is not a TTY, it is used.
 """
 usage = '[filename]'
@@ -37,5 +272,7 @@ elif __name__ == '__doc__':
     cd['usage'] = usage
     cd['options'] = OPTIONS
     cd['help_text'] = help_text
-    cd['short_desc'] = 'Pretty, side-by-side diffing of files and images'
+    cd['short_desc'] = 'Display text in a pager with various features'
     cd['args_completion'] = CompletionSpec.from_string('type:file mime:text/* group:"Text files"')
+elif __name__ == '__conf__':
+    sys.options_definition = definition  # type: ignore

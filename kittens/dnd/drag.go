@@ -358,6 +358,10 @@ func (dnd *dnd) on_data_request_finished(i int) (err error) {
 }
 
 func (dnd *dnd) send_remote_item_payload(parent_dir_handle, idx_in_parent, idx_in_uri_list, item_type int, payload []byte) loop.IdType {
+	return dnd.lp.QueueDnDData(remote_item_cmd(parent_dir_handle, idx_in_parent, idx_in_uri_list, item_type, payload))
+}
+
+func remote_item_cmd(parent_dir_handle, idx_in_parent, idx_in_uri_list, item_type int, payload []byte) DC {
 	cmd := DC{Type: 'k', Xp: item_type, X: idx_in_uri_list + 1}
 	if len(payload) > 0 {
 		if item_type == 0 {
@@ -370,7 +374,18 @@ func (dnd *dnd) send_remote_item_payload(parent_dir_handle, idx_in_parent, idx_i
 		cmd.Yp = parent_dir_handle
 		cmd.Y = idx_in_parent + 1
 	}
-	return dnd.lp.QueueDnDData(cmd)
+	return cmd
+}
+
+// The value of the T key for the symlink at path: 1 if it resolves to a file, 2
+// if it resolves to a directory and 0 if it cannot be resolved, for example,
+// because it is dangling
+func symlink_target_type(path string) int {
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return utils.IfElse(st.IsDir(), 2, 1)
 }
 
 func (dnd *dnd) send_remote_dir(path string, idx_in_uri_list, parent_dir_handle, idx int) (children []*remote_data_item, err error) {
@@ -411,10 +426,30 @@ func (dnd *dnd) send_remote_symlink(path string, idx_in_uri_list, parent_dir_han
 		dnd.finish_drag("EIO")
 		return err
 	}
-	if len(target) > 0 {
-		dnd.send_remote_item_payload(parent_dir_handle, idx, idx_in_uri_list, 1, utils.UnsafeStringToBytes(target))
+	for _, cmd := range dnd.remote_symlink_cmds(path, target, idx_in_uri_list, parent_dir_handle, idx) {
+		dnd.drag_status.remote_item_write_id = dnd.lp.QueueDnDData(cmd)
 	}
-	dnd.drag_status.remote_item_write_id = dnd.send_remote_item_payload(parent_dir_handle, idx, idx_in_uri_list, 1, nil)
+	return
+}
+
+// The escape codes to send the symlink at path with the specified target: the
+// target, if not empty, followed by the end of data marker
+func (dnd *dnd) remote_symlink_cmds(path, target string, idx_in_uri_list, parent_dir_handle, idx int) (ans []DC) {
+	target_type := 0
+	// Only send the T key to terminals that accept it, as older terminals
+	// reject escape codes with unknown keys
+	if dnd.terminal_accepts_symlink_target_type {
+		target_type = symlink_target_type(path)
+	}
+	add := func(payload []byte) {
+		cmd := remote_item_cmd(parent_dir_handle, idx, idx_in_uri_list, 1, payload)
+		cmd.SymlinkTargetType = target_type
+		ans = append(ans, cmd)
+	}
+	if len(target) > 0 {
+		add(utils.UnsafeStringToBytes(target))
+	}
+	add(nil)
 	return
 }
 

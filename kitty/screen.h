@@ -234,6 +234,29 @@ typedef struct SmoothScrollRender {
 #define smooth_scroll_render_region_strip_height(r) ((r)->height + ((r)->horizontal ? 0u : 2u))
 
 
+// The serials of the input events reported to the program, which the
+// detailed mouse events (mode 5523) and the keyboard protocol share, so that a
+// serial identifies a single event of either kind
+typedef struct ReportedInputEvents {
+    // The serial of the last reported event, serials start at a random value
+    // and increase by random amounts, so that they cannot be guessed by
+    // programs that do not read the input of the window
+    uint32_t serial;
+    // The state of the generator of the random increments, if secure random
+    // bytes are not available
+    uint64_t rng_state;
+    // The recent key and mouse button presses and releases reported with
+    // serials, which programs can refer to in requests that must be in
+    // response to user input, such as opening URLs, oldest first, from
+    // activations_start, wrapping around
+    struct {
+        uint32_t serial;
+        // When the event was reported
+        monotonic_t at;
+    } activations[16];
+    unsigned activations_start, num_activations;
+} ReportedInputEvents;
+
 // The state of the detailed reporting of mouse events, mode 5523
 typedef struct DetailedMouseEventsState {
     // The time the mode was turned on, which is the origin of the times of
@@ -241,8 +264,6 @@ typedef struct DetailedMouseEventsState {
     // origin, so that reported times never decrease
     monotonic_t clock_origin;
     unsigned long long last_reported_time;
-    // The serial of the last reported event
-    uint32_t serial;
     // The GLFW buttons whose presses were reported and that have not been
     // released since, as a bit field
     uint32_t reported_buttons;
@@ -313,6 +334,7 @@ typedef struct {
         monotonic_t entered_at, exited_at;
     } alternate_screen;
     DetailedMouseEventsState mouse_events;
+    ReportedInputEvents reported_input;
     monotonic_t start_drag_overlay_at; // 0 = inactive
     uint8_t drag_overlay_quadrant;     // 1=left 2=right 3=top 4=bottom 0=none
 
@@ -484,6 +506,7 @@ void screen_restore_mode(Screen *, unsigned int);
 void screen_save_modes(Screen *);
 void screen_save_mode(Screen *, unsigned int);
 bool write_escape_code_to_child(Screen *self, unsigned char which, const char *data);
+bool screen_write_to_child(Screen *self, const char *data, size_t sz);
 void screen_visibility_changed(Screen *self, bool potentially_visible);
 void screen_cursor_position(Screen *, unsigned int, unsigned int);
 void screen_cursor_move(Screen *self, unsigned int count /*=1*/, int move_direction /*=-1*/, bool allow_move_to_previous_line);
@@ -538,6 +561,7 @@ void set_title(Screen *self, PyObject *);
 void osc_context(Screen *self, PyObject *ctx);
 void program_status_report(Screen *self, PyObject *data);
 void activation_token_request(Screen *self, PyObject *data);
+void open_url_request(Screen *self, PyObject *data);
 void desktop_notify(Screen *self, unsigned int, PyObject *);
 void set_icon(Screen *self, PyObject *);
 void set_dynamic_color(Screen *self, unsigned int code, PyObject *);
@@ -625,6 +649,12 @@ void screen_pop_key_encoding_flags(Screen *self, uint32_t num);
 uint8_t screen_current_key_encoding_flags(Screen *self);
 void screen_modify_other_keys(Screen *self, unsigned, unsigned);
 void screen_report_key_encoding_flags(Screen *self);
+uint32_t screen_next_input_event_serial(Screen *self);
+void screen_record_activation_serial(Screen *self, uint32_t serial);
+bool screen_consume_activation_serial(Screen *self, uint32_t serial, monotonic_t max_age);
+// How long after it is reported the serial of a key or mouse button press or
+// release can be used by the program to refer to it
+#define ACTIVATION_SERIAL_VALIDITY s_double_to_monotonic_t(5)
 int screen_detect_url(Screen *screen, unsigned int x, unsigned int y, bool mark);
 int screen_cursor_at_a_shell_prompt(const Screen *);
 bool screen_prompt_supports_click_events(const Screen *, bool *is_relative);

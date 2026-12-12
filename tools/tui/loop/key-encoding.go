@@ -107,6 +107,10 @@ type KeyEvent struct {
 	AlternateKey string
 	Text         string
 	Handled      bool
+	// Identifies the event, among both key and mouse events, zero if the
+	// terminal did not report it, see Loop.ReportKeySerials(). Opaque, only
+	// comparisons for equality are meaningful.
+	Serial uint32
 
 	// The CSI string this key event was decoded from. Empty if not decoded from CSI.
 	CSI string
@@ -126,6 +130,9 @@ func (self *KeyEvent) String() string {
 	}
 	if self.AlternateKey != "" {
 		ans += "AlternateKey: " + self.AlternateKey + " "
+	}
+	if self.Serial != 0 {
+		ans += fmt.Sprintf("serial:%d ", self.Serial)
 	}
 	return ans + "}"
 }
@@ -168,7 +175,8 @@ func KeyEventFromCSI(csi string) *KeyEvent {
 	if len(sections) > 1 {
 		second_section = get_sub_sections(sections[1], 1)
 	}
-	if len(sections) > 2 {
+	// The text is empty when the event has none, but the serial follows it
+	if len(sections) > 2 && sections[2] != "" {
 		third_section = get_sub_sections(sections[2], 0)
 	}
 	var ans = KeyEvent{Type: PRESS, CSI: orig_csi}
@@ -229,6 +237,12 @@ func KeyEventFromCSI(csi string) *KeyEvent {
 			runes[i] = rune(ch)
 		}
 		ans.Text = string(runes)
+	}
+	// The serial, any fields after it are ignored, for forward compatibility
+	if len(sections) > 3 {
+		if serial, err := strconv.ParseUint(sections[3], 10, 32); err == nil && serial > 0 && serial <= math.MaxInt32 {
+			ans.Serial = uint32(serial)
+		}
 	}
 	return &ans
 }

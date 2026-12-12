@@ -1045,6 +1045,7 @@ default_color_table(PyObject *self UNUSED, PyObject *args UNUSED) {
     static int name##_set(ColorProfile *self, PyObject *v, void UNUSED *closure) {                        \
         if (v == NULL) {                                                                                  \
             self->overridden.name.val = 0;                                                                \
+            self->dirty = true;                                                                           \
             return 0;                                                                                     \
         }                                                                                                 \
         if (PyLong_Check(v)) {                                                                            \
@@ -1076,7 +1077,17 @@ CGETSET(highlight_bg, true)
 CGETSET(visual_bell_color, true)
 #undef CGETSET
 
+// The background color ignoring any color set by the program running in the
+// window, resolved the same way as default_bg
+static PyObject *
+configured_default_bg_get(ColorProfile *self, void UNUSED *closure) {
+    const DynamicColor ans = colorprofile_to_color(self, self->configured.default_bg, self->configured.default_bg);
+    if (ans.type == COLOR_IS_SPECIAL) return (PyObject *)alloc_color(0, 0, 0, 0);
+    return (PyObject *)alloc_color((ans.rgb >> 16) & 0xff, (ans.rgb >> 8) & 0xff, ans.rgb & 0xff, 0);
+}
+
 static PyGetSetDef cp_getsetters[] = {
+    {"configured_default_bg", (getter)configured_default_bg_get, NULL, "configured_default_bg", NULL},
     GETSET(default_fg) GETSET(default_bg) GETSET(cursor_color) GETSET(cursor_text_color) GETSET(highlight_fg) GETSET(highlight_bg)
         GETSET(visual_bell_color){NULL} /* Sentinel */
 };
@@ -1153,7 +1164,7 @@ get_transparent_background_color(ColorProfile *self, PyObject *index) {
         self->overriden_transparent_colors[idx].is_set ? self->overriden_transparent_colors + idx : self->configured_transparent_colors + idx;
     if (!c->is_set) Py_RETURN_NONE;
     float opacity = c->opacity >= 0 ? c->opacity : OPT(background_opacity);
-    return (PyObject *)alloc_color((c->color >> 16) & 0xff, (c->color >> 8) & 0xff, c->color & 0xff, (unsigned)(255.f * opacity));
+    return Py_BuildValue("Nf", alloc_color((c->color >> 16) & 0xff, (c->color >> 8) & 0xff, c->color & 0xff, 0), opacity);
 }
 
 static PyObject *

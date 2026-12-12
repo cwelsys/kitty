@@ -418,9 +418,10 @@ cocoa_out_of_sequence_render(OSWindow *window) {
             request_tick_callback();
             return;
         }
-        // Recreation creates a new context, which does not inherit per-context
-        // state such as uniform buffer binding points
-        bind_shader_globals_to_current_context();
+        // Recreation creates a new context, which does not have the per-context
+        // objects and state, such as vertex arrays, framebuffers and uniform
+        // buffer binding points, of the old one
+        recreate_gpu_resources_for_os_window(window);
     }
 
     bool rendered = false;
@@ -429,7 +430,10 @@ cocoa_out_of_sequence_render(OSWindow *window) {
         // The window must be drawn now, as the OS expects its contents to be
         // updated synchronously, for example, during a live resize, otherwise
         // it is blanked below. Ignore both render frames and render_interval.
+        const OSWindowRef ref = os_window_ref(window);
         rendered = render_os_window(window, monotonic(), true, true);
+        // Rendering calls into Python, which can add or remove OS Windows
+        if (!(window = os_window_deref(ref))) return;
     }
     if (!rendered) {
         debug_rendering("Cocoa out of sequence render did not happen\n");
@@ -1459,6 +1463,11 @@ application_close_requested_callback(int flags) {
         if (flags & GLFW_APPLICATION_CLOSE_LOGOUT) global_state.quit_cause = QUIT_CAUSE_LOGOUT;
         if (global_state.quit_request == NO_CLOSE_REQUESTED) {
             if (!(flags & GLFW_APPLICATION_CLOSE_LOGOUT)) global_state.quit_cause = QUIT_CAUSE_OS_REQUEST;
+            global_state.has_pending_closes = true;
+            global_state.quit_request = CONFIRMABLE_CLOSE_REQUESTED;
+            request_tick_callback();
+        } else if (global_state.quit_request == CLOSE_BEING_CONFIRMED && (flags & GLFW_APPLICATION_CLOSE_LOGOUT) && !OPT(confirm_quit_on_logout)) {
+            // Have the quit confirmation that is being shown skipped, so that it does not hold up the logout
             global_state.has_pending_closes = true;
             global_state.quit_request = CONFIRMABLE_CLOSE_REQUESTED;
             request_tick_callback();
@@ -2911,6 +2920,8 @@ destroy_os_window(OSWindow *w) {
         // Ensure mouse cursor is visible and reset to default shape, needed on macOS
         show_mouse_cursor(w->handle);
         glfwSetCursor(w->handle, NULL);
+        // The GPU objects of the window must be freed while its GPU surface still exists
+        release_gpu_resources_for_os_window(w);
         // The GPU surface must be destroyed before the native window it renders into
         if (w->gpu_surface) gpu_surface_destroy(w->gpu_surface);
         w->gpu_surface = GPU_NULL_HANDLE;

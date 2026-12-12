@@ -11,6 +11,8 @@
 #include "glfw-wrapper.h"
 #include <structmember.h>
 
+extern PyTypeObject Screen_Type;
+
 #ifndef __APPLE__
 #include <xkbcommon/xkbcommon.h>
 #endif
@@ -194,6 +196,26 @@ format_mods(unsigned mods) {
     return buf;
 }
 
+// Encodes a key event for the program in screen, with the next serial if the
+// program asked for it. If is_user_input, the
+// serial of a reported press is remembered so that the program can refer to it.
+static int
+encode_key_for_screen(Screen *screen, const GLFWkeyevent *ev, bool is_user_input, KeyEventReport *report, char *output) {
+    const unsigned flags = screen_current_key_encoding_flags(screen);
+    zero_at_ptr(report);
+    if (!(flags & KEY_ENCODING_REPORT_SERIALS)) return encode_glfw_key_event(ev, screen->modes.mDECCKM, flags, NULL, output);
+    // Events not reported as escape codes, such as text, have no serial, so
+    // they must not use one up
+    const ReportedInputEvents saved = screen->reported_input;
+    report->serial = screen_next_input_event_serial(screen);
+    const int ans = encode_glfw_key_event(ev, screen->modes.mDECCKM, flags, report, output);
+    if (!report->reported) screen->reported_input = saved;
+    // Only deliberate key presses count as the user asking for something, not
+    // releases, which happen when switching to the window, nor modifier keys
+    else if (is_user_input && ev->action == GLFW_PRESS && !is_modifier_key(ev->key)) screen_record_activation_serial(screen, report->serial);
+    return ans;
+}
+
 static void
 send_key_to_child(id_type window_id, Screen *screen, const GLFWkeyevent *ev) {
     const int action = ev->action;
@@ -208,7 +230,8 @@ send_key_to_child(id_type window_id, Screen *screen, const GLFWkeyevent *ev) {
         screen_history_scroll(screen, SCROLL_FULL, false); // scroll back to bottom
     }
     char encoded_key[KEY_BUFFER_SIZE] = {0};
-    int size = encode_glfw_key_event(ev, screen->modes.mDECCKM, screen_current_key_encoding_flags(screen), encoded_key);
+    KeyEventReport report;
+    int size = encode_key_for_screen(screen, ev, true, &report, encoded_key);
     if (size == SEND_TEXT_TO_CHILD) {
         schedule_write_to_child(window_id, 1, text, strlen(text));
         debug("sent key as text to child (window_id: %llu): %s\n", window_id, text);
@@ -388,13 +411,13 @@ fake_scroll(Window *w, int amount, bool upwards) {
     GLFWkeyevent ev = {.key = key};
     char encoded_key[KEY_BUFFER_SIZE] = {0};
     Screen *screen = w->render_data.screen;
-    uint8_t flags = screen_current_key_encoding_flags(screen);
+    KeyEventReport report;
     while (amount-- > 0) {
         ev.action = GLFW_PRESS;
-        int size = encode_glfw_key_event(&ev, screen->modes.mDECCKM, flags, encoded_key);
+        int size = encode_key_for_screen(screen, &ev, false, &report, encoded_key);
         if (size > 0) schedule_write_to_child(w->id, 1, encoded_key, size);
         ev.action = GLFW_RELEASE;
-        size = encode_glfw_key_event(&ev, screen->modes.mDECCKM, flags, encoded_key);
+        size = encode_key_for_screen(screen, &ev, false, &report, encoded_key);
         if (size > 0) schedule_write_to_child(w->id, 1, encoded_key, size);
     }
 }
@@ -419,18 +442,52 @@ PYWRAP1(key_for_native_key_name) {
 
 static PyObject *
 pyencode_key_for_tty(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
-    static char *kwds[] = {"key", "shifted_key", "alternate_key", "mods", "action", "key_encoding_flags", "text", "cursor_key_mode", NULL};
-    unsigned int key = 0, shifted_key = 0, alternate_key = 0, mods = 0, action = GLFW_PRESS, key_encoding_flags = 0;
+    static char *kwds[] = {"key", "shifted_key", "alternate_key", "mods", "action", "key_encoding_flags", "text", "cursor_key_mode", "serial", "screen", NULL};
+    unsigned int key = 0, shifted_key = 0, alternate_key = 0, mods = 0, action = GLFW_PRESS, key_encoding_flags = 0, serial = 0;
     const char *text = NULL;
     int cursor_key_mode = 0;
+    // If a screen is specified, the key is encoded for its program, as kitty
+    // sends it to it, with the next serial, if the program asked for it, and the other arguments for the encoding are ignored
+    PyObject *screen = Py_None;
     if (!PyArg_ParseTupleAndKeywords(
-            args, kw, "I|IIIIIzp", kwds, &key, &shifted_key, &alternate_key, &mods, &action, &key_encoding_flags, &text, &cursor_key_mode))
+            args, kw, "I|IIIIIzpIO", kwds, &key, &shifted_key, &alternate_key, &mods, &action, &key_encoding_flags, &text, &cursor_key_mode, &serial, &screen))
         return NULL;
     GLFWkeyevent ev = {.key = key, .shifted_key = shifted_key, .alternate_key = alternate_key, .text = text, .action = action, .mods = mods};
     char output[KEY_BUFFER_SIZE + 1] = {0};
-    int num = encode_glfw_key_event(&ev, cursor_key_mode, key_encoding_flags, output);
+    KeyEventReport report = {.serial = serial};
+    int num;
+    if (screen != Py_None) {
+        if (!PyObject_TypeCheck(screen, &Screen_Type)) {
+            PyErr_SetString(PyExc_TypeError, "screen must be a Screen");
+            return NULL;
+        }
+        // Sent by kitty, not typed by the user, so the program cannot use it
+        // to refer to user input
+        num = encode_key_for_screen((Screen *)screen, &ev, false, &report, output);
+    } else num = encode_glfw_key_event(&ev, cursor_key_mode, key_encoding_flags, &report, output);
     if (num == SEND_TEXT_TO_CHILD) return PyUnicode_FromString(text);
     return PyUnicode_FromStringAndSize(output, MAX(0, num));
+}
+
+// For tests, encodes a key event for the program in the screen of a mock
+// window and writes it to the program, as when sending it to the child
+static PyObject *
+send_mock_key_to_window(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
+    static char *kwds[] = {"window", "key", "mods", "action", "text", NULL};
+    PyObject *capsule;
+    unsigned int key = 0, mods = 0, action = GLFW_PRESS;
+    const char *text = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "O!I|IIz", kwds, &PyCapsule_Type, &capsule, &key, &mods, &action, &text)) return NULL;
+    Window *w = PyCapsule_GetPointer(capsule, "Window");
+    if (!w) return NULL;
+    Screen *screen = w->render_data.screen;
+    GLFWkeyevent ev = {.key = key, .text = text, .action = action, .mods = mods};
+    char output[KEY_BUFFER_SIZE] = {0};
+    KeyEventReport report;
+    int num = encode_key_for_screen(screen, &ev, true, &report, output);
+    if (num == SEND_TEXT_TO_CHILD) screen_write_to_child(screen, text, strlen(text));
+    else if (num > 0) screen_write_to_child(screen, output, num);
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -499,6 +556,7 @@ static PyMethodDef module_methods[] = {
     M(key_for_native_key_name, METH_VARARGS),
     M(encode_key_for_tty, METH_VARARGS | METH_KEYWORDS),
     M(inject_key, METH_VARARGS | METH_KEYWORDS),
+    {"send_mock_key_to_window", (PyCFunction)(void (*)(void))send_mock_key_to_window, METH_VARARGS | METH_KEYWORDS, NULL},
     M(is_modifier_key, METH_O),
     {0}};
 

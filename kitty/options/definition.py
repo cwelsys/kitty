@@ -672,7 +672,7 @@ opt(
     option_type='positive_float',
     ctype='float',
     long_text="""
-The extra area around the handle to allow easier grabbing of the scollbar in units of cell width.""",
+The extra area around the handle to allow easier grabbing of the scrollbar in units of cell width.""",
 )
 
 opt(
@@ -2162,7 +2162,11 @@ opt(
 The list of characters for visual window selection. For example, for selecting a
 window to focus on with :sc:`focus_visible_window`. The value should be a series
 of unique numbers or alphabets, case insensitive, from the set :code:`0-9A-Z\`-=[];',./\\`.
-Specify your preference as a string of characters.
+Specify your preference as a string of characters. The character for each window is
+the one at the position of the number of the window, so windows numbered beyond
+the last character have none. When a window that can be selected would have no
+character, or its character would be covered by a floating window, the window is
+selected from a list of window titles instead.
 """,
 )
 
@@ -2187,23 +2191,18 @@ you can map the :ac:`close_window_with_confirmation` action.
 )
 
 opt(
-    'persist_windows',
-    'no',
+    'confirm_quit_on_logout',
+    'yes',
     option_type='to_bool',
+    ctype='bool',
     long_text="""
-If enabled, every new :term:`kitty window <window>` runs its program under a
-:code:`zmx` session, so the program survives kitty exiting or crashing. Requires
-:code:`zmx` on PATH; if it is missing, windows launch normally and a warning is
-logged. Individual launches can opt out with :option:`launch --no-persist`.
-Overlay windows (scrollback pagers, editors and similar transient UI) are never
-persisted automatically, but still honour an explicit :option:`launch --persist`.
-Note that kitty can only see the :code:`zmx` client process, not the shell behind
-it, so process-based features degrade: backgrounded jobs no longer count towards
-:opt:`confirm_os_window_close` and :option:`launch --cwd` values of
-:code:`oldest` and :code:`root` fall back to the directory the window started in.
-Sessions created this way are killed when their window is deliberately closed;
-see :opt:`confirm_os_window_close` for the confirmation prompt that guards
-against closing windows with running programs.
+When disabled, kitty quits without asking for confirmation when you log out, restart
+or shut down the computer, so that it does not hold up the logout. Quitting kitty
+in any other way still asks for confirmation as specified by :opt:`confirm_os_window_close`.
+Note that programs running in kitty windows are terminated without warning, use
+:opt:`restore_session_after_logout` to have kitty restore its windows and scrollback
+the next time it starts. Only has an effect on macOS, as on other platforms kitty
+cannot hold up the logout, it is simply terminated when the desktop session ends.
 """,
 )
 
@@ -4511,6 +4510,8 @@ Display overlay numbers and alphabets on the window, and switch the focus to the
 window when you press the key. When there are only two windows, the focus will
 be switched directly without displaying the overlay. You can change the overlay
 characters and their order with option :opt:`visual_window_select_characters`.
+When a character would be covered by a floating window, or a window would have
+no character, the windows are instead chosen from a list of their titles.
 """,
 )
 map(

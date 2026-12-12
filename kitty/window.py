@@ -117,6 +117,7 @@ from .typing_compat import BossType, ChildType, EdgeLiteral, TabType, TypedDict
 from .utils import (
     color_as_int,
     docs_url,
+    escape_for_display_to_user,
     is_same_executable,
     key_val_matcher,
     kitty_ansi_sanitizer_pat,
@@ -627,33 +628,65 @@ def process_remote_print(msg: memoryview) -> str:
     return replace_c0_codes_except_nl_space_tab(base64_decode(msg)).decode('utf-8', 'replace')
 
 
-def transparent_background_color_control(cp: ColorProfile, responses: list[tuple[str, str]], index: int, key: str, sep: str, val: str) -> None:
-    # index is guaranteed to be a valid transparent background color index by the caller
+DECIMAL_FLOAT = re.compile(r'[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
+
+
+def parse_small_int(x: str) -> int | None:
+    # A non-negative integer of ASCII decimal digits, None if it is not one or
+    # is larger than 999, which no index in escape codes is. This avoids the
+    # ValueError of int() for strings of more than 4300 digits.
+    if not x.isascii() or not x.isdigit():
+        return None
+    x = x.lstrip('0') or '0'
+    return int(x) if len(x) < 4 else None
+
+
+def parse_escape_code_int(x: str) -> int | None:
+    # A non-negative integer in an escape code, ASCII decimal digits that can
+    # have spaces around them, None if it is not one or is larger than 999
+    return parse_small_int(x.strip(' '))
+
+
+def parse_escape_code_float(x: str) -> float | None:
+    # A decimal floating point number in an escape code, that can have spaces
+    # around it
+    x = x.strip(' ')
+    return float(x) if DECIMAL_FLOAT.fullmatch(x) else None
+
+
+def transparent_background_color_control(cp: ColorProfile, responses: list[tuple[str, str]], index: int, key: str, sep: str, val: str) -> bool:
+    # index is guaranteed to be a valid transparent background color index by
+    # the caller. Returns whether the color was changed.
     if sep == '=':
         if val == '?':
-            c = cp.get_transparent_background_color(index - 1)
-            if c is None:
+            tbc = cp.get_transparent_background_color(index - 1)
+            if tbc is None:
                 responses.append((key, ''))
             else:
-                opacity = max(0, min(c.alpha / 255.0, 1))
-                responses.append((key, f'rgb:{c.red:02x}/{c.green:02x}/{c.blue:02x}@{opacity:.4f}'))
+                c, opacity = tbc
+                responses.append((key, f'rgb:{c.red:02x}/{c.green:02x}/{c.blue:02x}@{max(0, min(opacity, 1)):.4f}'))
         else:
             col, _, o = val.partition('@')
-            try:
-                opacity = float(o)
-            except Exception:
+            # an opacity that is not a number means the opacity of the background
+            if (opacity := parse_escape_code_float(o)) is None:
                 opacity = -1.0
             c = to_color(col)
             if c is not None:
                 cp.set_transparent_background_color(index - 1, c, opacity)
+                return True
     else:
         cp.set_transparent_background_color(index - 1)
+        return True
+    return False
 
 
-def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview = '') -> str:
+def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview = '') -> tuple[str, bool]:
+    # OSC 21, returns the payload of the reply, if any, and whether any colors
+    # were changed
     if isinstance(value, (bytes, memoryview)):
         value = str(value, 'utf-8', 'replace')
     responses: list[tuple[str, str]] = []
+    changed = False
     # Only printable ASCII payload allowed as it is echoed back
     value = re.sub(r'[^ -~]', '', value)
 
@@ -667,11 +700,13 @@ def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview =
         if not key:  # ignore empty fields, e.g. from a stray or trailing semicolon
             continue
         if key.startswith('transparent_background_color'):
-            # Only respond to canonically specified, in-range indices, any other index
-            # is an unknown field
+            # Only respond to in-range indices, any other index is an unknown
+            # field. There are 7 of these colors, as in the
+            # transparent_background_colors option.
             suffix = key[len('transparent_background_color') :]
-            if suffix.isdigit() and 1 <= (index := int(suffix)) <= 8:
-                transparent_background_color_control(cp, responses, index, key, sep, val)
+            if (index := parse_small_int(suffix)) is not None and 1 <= index <= 7:
+                if transparent_background_color_control(cp, responses, index, key, sep, val):
+                    changed = True
             else:
                 mark_unknown(key)
             continue
@@ -684,7 +719,7 @@ def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview =
             'cursor_text': 'cursor_text_color',
             'visual_bell': 'visual_bell_color',
         }.get(key, '')
-        colnum = int(key) if key.isdigit() else -1
+        colnum = -1 if (n := parse_small_int(key)) is None else n
         if not attr and not 0 <= colnum <= 255:
             mark_unknown(key)
             continue
@@ -707,20 +742,25 @@ def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview =
                         col = to_color(val)
                         if col is not None:
                             setattr(cp, attr, col)
+                            changed = True
                     else:
                         with suppress(TypeError):
                             setattr(cp, attr, None)
+                            changed = True
                 else:
                     if 0 <= colnum <= 255:
-                        val = val.partition('@')[0]
                         if val:
-                            if (col := to_color(val)) is not None:
+                            if (col := to_color(val.partition('@')[0])) is not None:
                                 cp.set_color(colnum, color_as_int(col))
+                                changed = True
                         elif colnum > 15:
                             cp.set_color(colnum, NULL_COLOR_VALUE)
+                            changed = True
                         else:
                             cp.reset_color(colnum)
+                            changed = True
         else:
+            changed = True
             if attr:
                 delattr(cp, attr)
             else:
@@ -728,8 +768,84 @@ def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview =
                     cp.reset_color(colnum)
     if responses:
         payload = ';'.join(f'{k}={v}' for k, v in responses)
-        return f'{code};{payload}'
-    return ''
+        return f'{code};{payload}', changed
+    return '', changed
+
+
+def report_color_payload(code: str, col: Color) -> str:
+    # The payload of the OSC reply with the 16 bit color for a query
+    r, g, b = col.red, col.green, col.blue
+    r |= r << 8
+    g |= g << 8
+    b |= b << 8
+    return f'{code};rgb:{r:04x}/{g:04x}/{b:04x}'
+
+
+def dynamic_color_control(cp: ColorProfile, code: int, value: str, responses: list[str]) -> bool:
+    # OSC 10-12, 17, 19 and the corresponding reset codes 110-112, 117, 119. Each
+    # value, separated by ;, is for the next code. The reset codes ignore their
+    # values, even queries. The payloads of the replies to queries are added to
+    # responses. Returns whether any colors were changed.
+    dirtied = False
+
+    def change(which: DynamicColor, val: str) -> None:
+        # An empty value resets the color, a value that is not a color is ignored
+        nonlocal dirtied
+        if val:
+            if (v := to_color(val)) is None:
+                return
+            setattr(cp, which.name, v)
+        else:
+            delattr(cp, which.name)
+        dirtied = True
+
+    for val in value.split(';'):
+        w = DYNAMIC_COLOR_CODES.get(code)
+        if w is not None:
+            if val == '?' and code < 100:
+                responses.append(report_color_payload(str(code), getattr(cp, w.name) or Color()))
+            else:
+                change(w, '' if code >= 100 else val)
+        code += 1
+    return dirtied
+
+
+def color_table_control(cp: ColorProfile, code: int, value: str, responses: list[str]) -> bool:
+    # OSC 4 and 104, the payloads of the replies to queries are added to
+    # responses. Returns whether the screen needs to be redrawn.
+    def parse_color_set(raw: str) -> Generator[tuple[int, int | None], None, None]:
+        parts = raw.split(';')
+        lp = len(parts)
+        if lp % 2 != 0:
+            return
+        for c_, spec in [parts[i : i + 2] for i in range(0, len(parts), 2)]:
+            if (c := parse_escape_code_int(c_)) is None or c > 255:
+                continue
+            if spec == '?':
+                yield c, None
+            elif (q := to_color(spec)) is not None:
+                yield c, color_as_int(q)
+
+    if code == 4:
+        changed = False
+        for c, val in parse_color_set(value):
+            if val is None:  # color query
+                qc = cp.as_color((c << 8) | 1)
+                assert qc is not None
+                responses.append(report_color_payload(f'4;{c}', qc))
+            else:
+                changed = True
+                cp.set_color(c, val)
+        return changed
+    if code == 104:
+        if not value.strip():
+            cp.reset_color_table()
+        else:
+            for x in value.split(';'):
+                if (y := parse_escape_code_int(x)) is not None and y <= 255:
+                    cp.reset_color(y)
+        return True
+    return False
 
 
 def da1(opts: Options) -> str:
@@ -889,6 +1005,7 @@ class Window:
         self.border_flash_steps = 0
         self.border_flash_timer_id: int | None = None
         self.activation_token_request_pending = False
+        self.open_url_invalid_request_logged = False
         self.activation_token_invalid_request_logged = False
         self.ignore_focus_changes = self.initial_ignore_focus_changes
         self.override_title = override_title
@@ -909,6 +1026,8 @@ class Window:
         self.tabref: Callable[[], TabType | None] = weakref.ref(tab)
         self.destroyed = False
         self.geometry: WindowGeometry = WindowGeometry(0, 0, 0, 0, 0, 0)
+        # The part of geometry in which the screen is drawn, without the title bar, if any
+        self.render_geometry: WindowGeometry = self.geometry
         self._title_bar_screen: Any = None
         self.needs_layout = True
         self.is_visible_in_layout: bool = True
@@ -1272,6 +1391,7 @@ class Window:
 
         # Store original geometry for borders/padding calculations
         self.geometry = g = new_geometry
+        self.render_geometry = g._replace(top=render_top, bottom=render_bottom)
         # Set C-side render data with adjusted top/bottom for content area
         set_window_render_data(
             self.os_window_id,
@@ -1667,7 +1787,10 @@ class Window:
         except OSError as e:
             log_error(f'Failed to drag selected text: {e}')
 
-    def open_url(self, url: str, hyperlink_id: int, cwd: str | None = None) -> None:
+    def open_url(self, url: str, hyperlink_id: int, cwd: str | None = None, text: str = '', is_remote: bool | None = None) -> None:
+        # text is the text of the link, if known and is_remote whether the URL
+        # comes from a program on a different machine, None if not known, in
+        # which case it is guessed from the hostname of file URLs
         boss = get_boss()
         try:
             if self.open_url_handler and self.open_url_handler(boss, self, url, hyperlink_id, cwd or ''):
@@ -1687,20 +1810,30 @@ class Window:
             except Exception:
                 return
             if not purl.scheme or purl.scheme == 'file':
-                if purl.netloc:
+                if is_remote is None and purl.netloc:
                     from .utils import get_hostname
 
-                    hostname = get_hostname()
                     remote_hostname = purl.netloc.partition(':')[0]
-                    if remote_hostname and remote_hostname != hostname and remote_hostname != 'localhost':
-                        self.handle_remote_file(purl.netloc, unquote(purl.path))
-                        return
+                    is_remote = bool(remote_hostname) and remote_hostname not in (get_hostname(), 'localhost')
+                if is_remote:
+                    # No hostname or localhost means the machine the program
+                    # runs on, which is not known
+                    netloc = '' if purl.netloc.partition(':')[0] in ('', 'localhost') else purl.netloc
+                    self.handle_remote_file(netloc, unquote(purl.path))
+                    return
+                if purl.netloc:
                     url = urlunparse(purl._replace(netloc=''))
             if opts.allow_hyperlinks & 0b10:
                 from kittens.tui.operations import styled
 
+                msg = 'What would you like to do with this URL:\n' + styled(sanitize_url_for_display_to_user(url), fg='yellow')
+                # The text can differ from the URL, for instance, to mislead
+                if (text := ' '.join(text.split())) and text != url:
+                    if len(text) > 200:
+                        text = text[:199] + '…'
+                    msg += '\nThe text of the link is:\n' + styled(escape_for_display_to_user(text), fg='yellow')
                 boss.choose(
-                    'What would you like to do with this URL:\n' + styled(sanitize_url_for_display_to_user(url), fg='yellow'),
+                    msg,
                     partial(self.hyperlink_open_confirmed, url, cwd),
                     'o:Open',
                     'c:Copy to clipboard',
@@ -1903,18 +2036,61 @@ class Window:
         if not run_with_activation_token(on_token, self.os_window_id):
             finish(error_reply(req, 'EFAILED'))
 
+    def is_active_in_focused_os_window(self) -> bool:
+        # Whether this is the window the user is interacting with: the active
+        # window of the OS window that has keyboard focus
+        tm = get_boss().os_window_map.get(self.os_window_id)
+        return tm is not None and tm.active_window is self and is_os_window_focused(self.os_window_id)
+
     def activation_token_denial(self, max_seconds_since_input: float) -> str:
         # A token allows another program to take focus, so only grant it to
-        # the window the user is interacting with: the active window of the
-        # OS window that has keyboard focus, in which the user has recently
+        # the window the user is interacting with, in which the user has recently
         # pressed a key or mouse button. Returns the error code if not granted.
-        tm = get_boss().os_window_map.get(self.os_window_id)
-        if tm is None or tm.active_window is not self or not is_os_window_focused(self.os_window_id):
+        if not self.is_active_in_focused_os_window():
             return 'ENOTFOCUSED'
         since_input = seconds_since_last_user_input(self.id)
         if since_input < 0 or since_input > max_seconds_since_input:
             return 'ENOINPUT'
         return ''
+
+    def open_url_request(self, raw_data: memoryview) -> None:
+        # OSC 5525, see docs/open-url-protocol.rst
+        from .open_url_request import InvalidRequest, error_reply, is_remote_url, ok_reply, parse_request, query_reply
+        from .utils import get_hostname
+
+        try:
+            req = parse_request(str(raw_data, 'utf-8', 'replace'))
+        except InvalidRequest as e:
+            if not self.open_url_invalid_request_logged:
+                # log only once, so that programs cannot flood the log
+                self.open_url_invalid_request_logged = True
+                log_error(f'Ignoring invalid OSC 5525 open URL request: {e}')
+            return
+
+        def send(payload: str) -> None:
+            self.screen.send_escape_code_to_child(ESC_OSC, payload)
+
+        if req.is_query:
+            send(query_reply(req))
+            return
+        if req.error:
+            send(error_reply(req, req.error))
+            return
+        if not get_options().allow_hyperlinks:
+            send(error_reply(req, 'EDISABLED'))
+            return
+        # The URL is opened as if the user clicked on a hyperlink, so only in
+        # response to a click or key press by the user, in the window the user
+        # is interacting with
+        if not self.is_active_in_focused_os_window():
+            send(error_reply(req, 'ENOTFOCUSED'))
+            return
+        if not self.screen.consume_activation_serial(req.serial):
+            send(error_reply(req, 'ENOINPUT'))
+            return
+        send(ok_reply(req))
+        # as for a click on a hyperlink, without a working directory
+        self.open_url(req.url, hyperlink_id=1, text=req.text, is_remote=is_remote_url(req, get_hostname()))
 
     def program_status_report(self, raw_data: memoryview) -> None:
         # OSC 7501 https://www.superlogical.com/rex/docs/build/program-status
@@ -1988,20 +2164,32 @@ class Window:
         if bg_changed:
             get_boss().default_bg_changed_for(self.id, via_escape_code=True)
 
-    def apply_session_color_scheme(self, scheme: ColorSchemes | None = None) -> None:
-        cp = self.screen.color_profile
-        bg_before = cp.default_bg
-        self.session_color_schemes.apply(cp, glfw_get_system_color_theme() if scheme is None else scheme)
-        if cp.default_bg != bg_before:
-            get_boss().default_bg_changed_for(self.id)
+    def apply_session_color_scheme(self, scheme: ColorSchemes | None = None, *, notify_on_bg_change: bool = True) -> None:
+        bg_before = self.background_state() if notify_on_bg_change else None
+        self.session_color_schemes.apply(self.screen.color_profile, glfw_get_system_color_theme() if scheme is None else scheme)
+        if bg_before is not None:
+            self.on_background_maybe_changed(bg_before)
         self.refresh()
 
-    def report_color(self, code: str, col: Color) -> None:
-        r, g, b = col.red, col.green, col.blue
-        r |= r << 8
-        g |= g << 8
-        b |= b << 8
-        self.screen.send_escape_code_to_child(ESC_OSC, f'{code};rgb:{r:04x}/{g:04x}/{b:04x}')
+    def background_state(self) -> tuple[Color, bool]:
+        # The current background color and whether the configured background is
+        # dark, for use with on_background_maybe_changed()
+        cp = self.screen.color_profile
+        return cp.default_bg, cp.configured_default_bg.is_dark
+
+    def on_background_maybe_changed(self, before: tuple[Color, bool]) -> None:
+        # Notify about changes to the background color since before was
+        # captured, by anything other than escape codes from the program
+        # running in the window. The program is notified only when the color
+        # scheme preference, that is the darkness of the configured background,
+        # changes. This happens even if the program has set the background
+        # color itself, so that it can, for example, switch to a theme with a
+        # different background color.
+        cp = self.screen.color_profile
+        if cp.configured_default_bg.is_dark != before[1]:
+            self.report_color_scheme_preference_if_wanted()
+        if cp.default_bg != before[0]:
+            get_boss().default_bg_changed_for(self.id)
 
     def on_reset(self, is_hard_reset: bool = True) -> None:
         from .progress import ProgressState
@@ -2023,9 +2211,14 @@ class Window:
             self.screen.send_escape_code_to_child(ESC_CSI, f'48;{pty_size[0]};{pty_size[1]};{pty_size[3]};{pty_size[2]}t')
 
     def color_control(self, code: int, value: str | bytes | memoryview = '') -> None:
-        response = color_control(self.screen.color_profile, code, value)
+        bg_before = self.screen.color_profile.default_bg
+        response, changed = color_control(self.screen.color_profile, code, value)
         if response:
             self.screen.send_escape_code_to_child(ESC_OSC, response)
+        if changed:
+            self.screen.mark_as_dirty()
+            if self.screen.color_profile.default_bg != bg_before:
+                get_boss().default_bg_changed_for(self.id, via_escape_code=True)
 
     def set_dynamic_color(self, code: int, value: str | bytes | memoryview = '') -> None:
         if isinstance(value, (bytes, memoryview)):
@@ -2036,41 +2229,24 @@ class Window:
                 self.screen.send_escape_code_to_child(ESC_OSC, '22;' + ret)
             return
 
-        dirtied = default_bg_changed = False
-
-        def change(which: DynamicColor, val: str) -> None:
-            nonlocal dirtied, default_bg_changed
-            dirtied = True
-            if which.name == 'default_bg':
-                default_bg_changed = True
-            v = to_color(val) if val else None
-            if v is None:
-                delattr(self.screen.color_profile, which.name)
-            else:
-                setattr(self.screen.color_profile, which.name, v)
-
-        for val in value.split(';'):
-            w = DYNAMIC_COLOR_CODES.get(code)
-            if w is not None:
-                if val == '?':
-                    col = getattr(self.screen.color_profile, w.name) or Color()
-                    self.report_color(str(code), col)
-                else:
-                    q = '' if code >= 100 else val
-                    change(w, q)
-            code += 1
+        responses: list[str] = []
+        bg_before = self.screen.color_profile.default_bg
+        dirtied = dynamic_color_control(self.screen.color_profile, code, value, responses)
+        for payload in responses:
+            self.screen.send_escape_code_to_child(ESC_OSC, payload)
         if dirtied:
             self.screen.mark_as_dirty()
-        if default_bg_changed:
-            get_boss().default_bg_changed_for(self.id, via_escape_code=True)
+            # as for OSC 21, only when the background is a different color
+            if self.screen.color_profile.default_bg != bg_before:
+                get_boss().default_bg_changed_for(self.id, via_escape_code=True)
 
     @property
     def is_dark(self) -> bool:
         return self.screen.color_profile.default_bg.is_dark
 
     def on_color_scheme_preference_change(self, via_escape_code: bool = False) -> None:
-        if not via_escape_code:
-            self.report_color_scheme_preference_if_wanted()
+        # Called when the background color changes, the program running in the
+        # window is notified by on_background_maybe_changed() if needed
         self.call_watchers(self.watchers.on_color_scheme_preference_change, {'is_dark': self.is_dark, 'via_escape_code': via_escape_code})
 
     def report_color_scheme_preference_if_wanted(self) -> None:
@@ -2078,55 +2254,19 @@ class Window:
             self.report_color_scheme_preference()
 
     def report_color_scheme_preference(self) -> None:
-        n = 1 if self.is_dark else 2
+        # Report the color scheme of the configured background, ignoring any
+        # background set by the program running in the window, as that is the
+        # color scheme preference of the user and what the program will get if
+        # it stops setting the background.
+        n = 1 if self.screen.color_profile.configured_default_bg.is_dark else 2
         self.screen.send_escape_code_to_child(ESC_CSI, f'?997;{n}n')
 
     def set_color_table_color(self, code: int, bvalue: memoryview | None = None) -> None:
-        value = str(bvalue or b'', 'utf-8', 'replace')
-        cp = self.screen.color_profile
-
-        def parse_color_set(raw: str) -> Generator[tuple[int, int | None], None, None]:
-            parts = raw.split(';')
-            lp = len(parts)
-            if lp % 2 != 0:
-                return
-            for c_, spec in [parts[i : i + 2] for i in range(0, len(parts), 2)]:
-                try:
-                    c = int(c_)
-                    if c < 0 or c > 255:
-                        continue
-                    if spec == '?':
-                        yield c, None
-                    else:
-                        q = to_color(spec)
-                        if q is not None:
-                            yield c, color_as_int(q)
-                except Exception:
-                    continue
-
-        if code == 4:
-            changed = False
-            for c, val in parse_color_set(value):
-                if val is None:  # color query
-                    qc = self.screen.color_profile.as_color((c << 8) | 1)
-                    assert qc is not None
-                    self.report_color(f'4;{c}', qc)
-                else:
-                    changed = True
-                    cp.set_color(c, val)
-            if changed:
-                self.refresh()
-        elif code == 104:
-            if not value.strip():
-                cp.reset_color_table()
-            else:
-                for x in value.split(';'):
-                    try:
-                        y = int(x)
-                    except Exception:
-                        continue
-                    if 0 <= y <= 255:
-                        cp.reset_color(y)
+        responses: list[str] = []
+        redraw = color_table_control(self.screen.color_profile, code, str(bvalue or b'', 'utf-8', 'replace'), responses)
+        for payload in responses:
+            self.screen.send_escape_code_to_child(ESC_OSC, payload)
+        if redraw:
             self.refresh()
 
     def request_capabilities(self, q: str) -> None:
@@ -3068,8 +3208,7 @@ class Window:
             mods=key_event.mods,
             action=key_event.action,
             text=key_event.text,
-            key_encoding_flags=self.screen.current_key_encoding_flags(),
-            cursor_key_mode=self.screen.cursor_key_mode,
+            screen=self.screen,
         ).encode('ascii')
 
     @ac('cp', 'Copy the selected text from the active window to the clipboard, if no selection, send SIGINT (aka :kbd:`ctrl+c`)')

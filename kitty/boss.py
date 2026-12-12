@@ -2119,20 +2119,26 @@ class Boss:
         if initial_os_window_id != tab.os_window_id:
             self.focus_os_window(tab.os_window_id, False)
         self.current_visual_select = VisualSelect(tab.id, tab.os_window_id, initial_tab_id, initial_os_window_id, choose_msg, callback, reactivate_prev_tab)
-        if tab.current_layout.only_active_window_visible:
+        alphanumerics = get_options().visual_window_select_characters
+        candidates = [(idx, w) for idx, w in tab.windows.iter_windows_with_number(only_visible=True) if only_window_ids is None or w.id in only_window_ids]
+        if tab.current_layout.only_active_window_visible or (
+            # Choose from a list when windows would have no character to identify
+            # them, or their character would be hidden under a floating window. A
+            # single window is chosen without showing characters.
+            len(candidates) > 1 and (any(idx >= len(alphanumerics) for idx, _ in candidates) or tab.visual_select_chars_covered([w for _, w in candidates]))
+        ):
             self.select_window_in_tab_using_overlay(tab, choose_msg, only_window_ids)
+            return
+        if len(candidates) < 2:
+            self.visual_window_select_action_trigger(candidates[0][1].id if candidates else 0)
+            self.ring_bell_if_allowed(tab.os_window_id)
             return
         km = KeyboardMode('__visual_select__')
         km.on_action = 'end'
         km.keymap[SingleKey(key=GLFW_FKEY_ESCAPE)].append(KeyDefinition(definition='visual_window_select_action_trigger 0'))
         fmap = get_name_to_functional_number_map()
-        alphanumerics = get_options().visual_window_select_characters
-        for idx, window in tab.windows.iter_windows_with_number(only_visible=True):
-            if only_window_ids is not None and window.id not in only_window_ids:
-                continue
+        for idx, window in candidates:
             ac = KeyDefinition(definition=f'visual_window_select_action_trigger {window.id}')
-            if idx >= len(alphanumerics):
-                break
             ch = alphanumerics[idx]
             window.screen.set_window_char(ch)
             self.current_visual_select.window_ids.append(window.id)
@@ -2140,13 +2146,9 @@ class Boss:
                 km.keymap[SingleKey(mods=mods, key=ord(ch.lower()))].append(ac)
                 if ch in string.digits:
                     km.keymap[SingleKey(mods=mods, key=fmap[f'KP_{ch}'])].append(ac)
-        if len(self.current_visual_select.window_ids) > 1:
-            self.mappings._push_keyboard_mode(km)
-            redirect_mouse_handling(True)
-            self.mouse_handler = self.visual_window_select_mouse_handler
-        else:
-            self.visual_window_select_action_trigger(self.current_visual_select.window_ids[0] if self.current_visual_select.window_ids else 0)
-            self.ring_bell_if_allowed(tab.os_window_id)
+        self.mappings._push_keyboard_mode(km)
+        redirect_mouse_handling(True)
+        self.mouse_handler = self.visual_window_select_mouse_handler
 
     def ring_bell_if_allowed(self, os_window_id: int = 0) -> bool:
         if get_options().enable_audio_bell:
@@ -2188,11 +2190,13 @@ class Boss:
         windows: list[tuple[int | None, str]] = []
         selectable_windows: list[tuple[int, str]] = []
         for i, w in tab.windows.iter_windows_with_number(only_visible=False):
+            # Floating windows often have the same titles as the windows they float over
+            title = f'{w.title} (floating)' if tab.windows.float_for_window_id(w.id) is not None else w.title
             if only_window_ids is not None and w.id not in only_window_ids:
-                windows.append((None, f'Current window: {w.title}' if w is self.active_window else w.title))
+                windows.append((None, f'Current window: {title}' if w is self.active_window else title))
             else:
-                windows.append((w.id, w.title))
-                selectable_windows.append((w.id, w.title))
+                windows.append((w.id, title))
+                selectable_windows.append((w.id, title))
         if len(selectable_windows) < 2:
             self.visual_window_select_action_trigger(selectable_windows[0][0] if selectable_windows else 0)
             self.ring_bell_if_allowed(tab.os_window_id)
@@ -2785,6 +2789,10 @@ class Boss:
         x = get_options().confirm_os_window_close[0]
         num = num_active_windows if x < 0 else len(windows)
         needs_confirmation = x != 0 and num >= abs(x)
+        if needs_confirmation and current_application_quit_cause() == QUIT_CAUSE_LOGOUT and not get_options().confirm_quit_on_logout:
+            # This also overrides a confirmation that is already being shown, so that it does not hold up the logout
+            needs_confirmation = False
+            self.quit_confirmation_window_id = 0
         if not needs_confirmation:
             if not self._call_on_quit_watchers({'confirmed': True}):
                 set_application_quit_request(NO_CLOSE_REQUESTED)
@@ -2821,6 +2829,9 @@ class Boss:
         set_application_quit_request(CLOSE_BEING_CONFIRMED, cause)
 
     def handle_quit_confirmation(self, confirmed: bool) -> None:
+        if self.is_quitting:
+            # The quit happened without waiting for this confirmation, for example, because of a logout
+            return
         self.quit_confirmation_window_id = 0
         if confirmed:
             if not self._call_on_quit_watchers({'confirmed': True}):
@@ -4032,9 +4043,7 @@ class Boss:
             window.refresh()
 
     def apply_new_options(self, opts: Options) -> None:
-        bg_before = get_options().background
-        bg_colors_before = {w.id: w.screen.color_profile.default_bg for w in self.all_windows}
-        configured_color_scheme_changed = bg_before.is_dark != opts.background.is_dark
+        bg_before = {w.id: w.background_state() for w in self.all_windows}
         # Update options storage
         set_options(opts, is_wayland(), self.args.debug_rendering, self.args.debug_font_fallback)
         apply_options_update()
@@ -4063,14 +4072,8 @@ class Boss:
         # Update colors
         theme_colors.on_config_reload()
         for w in self.all_windows:
-            if w.screen.color_profile.default_bg != bg_colors_before.get(w.id):
-                self.default_bg_changed_for(w.id)
-            elif configured_color_scheme_changed:
-                # the application running in the window could have set the
-                # background color, so it wont change because of a config
-                # reload, but the application might still want to be notified
-                # that the user's color scheme preference has changed.
-                w.report_color_scheme_preference_if_wanted()
+            if (before := bg_before.get(w.id)) is not None:
+                w.on_background_maybe_changed(before)
             w.refresh(reload_all_gpu_data=True)
         load_shader_programs.recompile_if_needed()
         self.monitor_desktop_session_if_needed()
@@ -4729,10 +4732,22 @@ class Boss:
         return sanitize_url_for_display_to_user(url)
 
     def on_system_color_scheme_change(self, appearance: ColorSchemes, is_initial_value: bool) -> None:
-        theme_colors.on_system_color_scheme_change(appearance, is_initial_value)
-        for w in self.all_windows:
-            if w.session_color_schemes:
-                w.apply_session_color_scheme(appearance)
+        # Apply both the automatic theme and the session color schemes before
+        # notifying, so that programs are notified at most once, about the
+        # final background. For the initial value the automatic theme is not
+        # applied, so only windows with session color schemes can change.
+        bg_before = {w.id: w.background_state() for w in self.all_windows if w.session_color_schemes or not is_initial_value}
+        try:
+            theme_colors.on_system_color_scheme_change(appearance, is_initial_value, notify_on_bg_change=False)
+            for w in self.all_windows:
+                if w.session_color_schemes:
+                    w.apply_session_color_scheme(appearance, notify_on_bg_change=False)
+        finally:
+            # Notify even if applying the colors failed part way, as some
+            # backgrounds may have already changed
+            for window_id, before in bg_before.items():
+                if (w := self.window_id_map.get(window_id)) is not None:
+                    w.on_background_maybe_changed(before)
 
     @ac(
         'win',

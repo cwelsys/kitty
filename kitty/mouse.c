@@ -908,7 +908,7 @@ write_detailed_mouse_event(
                 break;
         }
     }
-    s->serial = s->serial >= INT32_MAX ? 1 : s->serial + 1;
+    const uint32_t serial = screen_next_input_event_serial(screen);
     const unsigned long long us = detailed_event_time(screen, event_time_or_now(t));
     char px[32], py[32];
     const int n = snprintf(
@@ -916,7 +916,7 @@ write_detailed_mouse_event(
         sizeof(mouse_event_buf),
         ">%u:%u;%u;%u;%s;%s;%u;%u;%llu:%llu%s%sM",
         (unsigned)type,
-        s->serial,
+        serial,
         p->x,
         p->y,
         format_detailed_signed(px, sizeof(px), p->px),
@@ -936,6 +936,9 @@ write_detailed_mouse_event(
     s->last_position.px = p->px;
     s->last_position.py = p->py;
     s->last_position.valid = true;
+    // Presses and releases by the user, not events simulated by kittens, can be
+    // referred to by the program
+    if ((type == DETAILED_MOUSE_PRESS || type == DETAILED_MOUSE_RELEASE) && !writing_simulated_events) screen_record_activation_serial(screen, serial);
     write_escape_code_to_child(screen, ESC_CSI, mouse_event_buf);
 }
 

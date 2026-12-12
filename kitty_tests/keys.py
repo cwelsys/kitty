@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # License: GPL v3 Copyright: 2016, Kovid Goyal <kovid at kovidgoyal.net>
 
+import re
 from functools import partial
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ from kitty.key_encoding import EventType, KeyEvent, decode_key_event, encode_key
 from kitty.keys import Mappings
 from kitty.options.utils import KeyFallbackType
 
-from .base import BaseTest
+from .base import BaseTest, parse_bytes
 
 
 class TestKeys(BaseTest):
@@ -25,7 +26,7 @@ class TestKeys(BaseTest):
             defines.GLFW_MOD_META,
         )
         num_lock, caps_lock = defines.GLFW_MOD_NUM_LOCK, defines.GLFW_MOD_CAPS_LOCK
-        press, repeat, release = defines.GLFW_PRESS, defines.GLFW_REPEAT, defines.GLFW_RELEASE  # noqa
+        press, repeat, release = defines.GLFW_PRESS, defines.GLFW_REPEAT, defines.GLFW_RELEASE
 
         def csi(mods=0, num=1, action=1, shifted_key=0, alternate_key=0, text=None, trailer='u'):
             ans = '\033['
@@ -479,6 +480,84 @@ class TestKeys(BaseTest):
         ae(eq(ord('a'), mods=shift, text='A'), csi(shift, num='a', text='A'))
         ae(eq(ord('a'), mods=shift, text='AB'), csi(shift, num='a', text='AB'))
 
+        # test reporting serials, as the fourth field, only for keys encoded
+        # as escape codes
+        def sq(key, flags=0b100001, **kw):
+            return enc(key, key_encoding_flags=flags, serial=4711, **kw)
+
+        ae(sq(ord('a'), text='a'), 'a')
+        ae(sq(ord('a'), mods=ctrl), '\x1b[97;5;;4711u')
+        ae(sq(ord('a'), mods=ctrl, action=release), '')
+        ae(sq(ord('a'), flags=0b100011, mods=ctrl, action=release), '\x1b[97;5:3;;4711u')
+        ae(sq(defines.GLFW_FKEY_ESCAPE), '\x1b[27;1;;4711u')
+        ae(sq(defines.GLFW_FKEY_UP), '\x1b[1;1;;4711A')
+        ae(sq(defines.GLFW_FKEY_PAGE_UP, mods=shift), '\x1b[5;2;;4711~')
+        ae(sq(defines.GLFW_FKEY_F1), '\x1b[1;1;;4711P')
+        # Enter, Tab and Backspace are still legacy unless all keys are reported
+        ae(sq(defines.GLFW_FKEY_ENTER), '\r')
+        ae(sq(ord('a'), flags=0b101001, text='a'), '\x1b[97;1;;4711u')
+        ae(sq(ord('a'), flags=0b111001, text='a'), '\x1b[97;1;97;4711u')
+        ae(sq(ord('a'), flags=0b111101, mods=shift, shifted_key=ord('A'), text='A'), '\x1b[97:65;2;65;4711u')
+        ae(sq(defines.GLFW_FKEY_ENTER, flags=0b101001), '\x1b[13;1;;4711u')
+        # legacy encodings are unaffected
+        ae(sq(defines.GLFW_FKEY_UP, flags=0b100000), '\x1b[1;1;;4711A')
+        ae(sq(defines.GLFW_FKEY_UP, flags=0b100000, cursor_key_mode=True), '\x1bOA')
+        ae(sq(ord('a'), flags=0b100000, mods=ctrl), '\x01')
+
+        # Reporting serials is a pure enhancement: for any other flags, the
+        # keys encoded as escape codes are the same key events, with a serial,
+        # and the other keys are unaffected, whatever the lock modifiers
+        def is_csi(x):
+            return x.startswith('\x1b[') and x[-1] in 'u~ABCDEFHPQS' and all(c in '0123456789;:' for c in x[2:-1])
+
+        for key in (
+            ord('a'),
+            ord('1'),
+            defines.GLFW_FKEY_UP,
+            defines.GLFW_FKEY_F1,
+            defines.GLFW_FKEY_F5,
+            defines.GLFW_FKEY_HOME,
+            defines.GLFW_FKEY_ENTER,
+            defines.GLFW_FKEY_TAB,
+            defines.GLFW_FKEY_ESCAPE,
+            defines.GLFW_FKEY_KP_5,
+            defines.GLFW_FKEY_LEFT_SHIFT,
+        ):
+            for mods in (0, shift, ctrl, alt, ctrl | shift, caps_lock, num_lock, ctrl | num_lock, shift | caps_lock):
+                for action in (press, repeat, release):
+                    for ckm in (False, True):
+                        text = chr(key) if key < 128 and not mods & ~(shift | caps_lock | num_lock) else ''
+                        for flags in range(32):
+                            kw = dict(mods=mods, action=action, cursor_key_mode=ckm, text=text)
+                            before, after = enc(key, key_encoding_flags=flags, **kw), sq(key, flags=flags | 32, **kw)
+                            if before == after:
+                                continue
+                            msg = f'{key=} {mods=} {action=} {ckm=} {flags=}: {before!r} {after!r}'
+                            self.assertTrue(is_csi(before) and is_csi(after), msg)
+                            b, a = decode_key_event(before[2:-1], before[-1]), decode_key_event(after[2:-1], after[-1])
+                            self.ae(a.serial, 4711, msg)
+                            self.ae(b, a._replace(serial=0), msg)
+        # Long text is cut short at a code point to make room for the serial
+        long_text = '世' * 100
+        x = sq(ord('a'), flags=0b111001, text=long_text)
+        self.assertTrue(x.startswith('\x1b[97;1;19990:19990:'), repr(x))
+        self.assertTrue(x.endswith(':19990;4711u'), repr(x))
+        self.assertNotIn('\0', x)
+        self.assertLessEqual(len(x), 256)
+        x = enc(ord('a'), key_encoding_flags=0b11001, text=long_text)
+        self.assertNotIn('\0', x)
+        self.assertTrue(x.endswith(':19990u'), repr(x))
+        # decoding
+        # fields after the serial are ignored, for forward compatibility
+        for ec in ('\x1b[97;5;;4711u', '\x1b[97;;97;4711u', '\x1b[1;1;;4711A', '\x1b[97;1;;4711;3:250000u'):
+            q = decode_key_event(ec[2:-1], ec[-1])
+            ae(q.serial, 4711)
+        q = decode_key_event('97;1;;4711', 'u')
+        ae((q.key, q.text, q.mods), ('a', '', 0))
+        for bad in ('97;1;;0', '97;1;;1²', '97;1;;12:3', '97;1;;', '97;1;;3000000000', '97;1;;' + '1' * 5000):
+            q = decode_key_event(bad, 'u')
+            ae(q.serial, 0)
+
         # test roundtripping via KeyEvent
         for mods in range(64):
             for action in EventType:
@@ -503,6 +582,141 @@ class TestKeys(BaseTest):
                                 ec = encode_key_event(ev)
                                 q = decode_key_event(ec[2:-1], ec[-1])
                                 self.ae(ev, q)
+
+    def test_key_event_serials(self):
+        # The serials of key events reported to the program, which are shared
+        # with the detailed mouse events
+        s = self.create_screen(cols=10, lines=5)
+        w = defines.create_mock_window(s)
+        last_serial = 0
+
+        def send(key, mods=0, action=defines.GLFW_PRESS, text=None):
+            s.callbacks.wtcbuf = b''
+            defines.send_mock_key_to_window(w, key, mods, action, text)
+            return s.callbacks.wtcbuf.decode()
+
+        def check_serial(output, pat=r'\x1b\[\d+(?:;[^;]*){2};(\d+)[u~A-Z]$'):
+            nonlocal last_serial
+            m = re.match(pat, output)
+            self.assertIsNotNone(m, repr(output))
+            assert m is not None
+            serial = int(m.group(1))
+            # Serials are from 1 to 2147483647 and increase by random amounts
+            # of at most 65536, wrapping around
+            self.assertTrue(1 <= serial <= 2147483647, serial)
+            if last_serial:
+                self.assertIn((serial - last_serial) % 2147483647, range(1, 65537), (last_serial, serial))
+            last_serial = serial
+
+        # Without the flag, there are no serials
+        self.ae(send(defines.GLFW_FKEY_ESCAPE), '\x1b')
+        # Flags that are not supported are not set, so that programs can
+        # detect support for flags by querying them
+        parse_bytes(s, b'\x1b[=127u')
+        s.callbacks.wtcbuf = b''
+        parse_bytes(s, b'\x1b[?u')
+        self.ae(s.callbacks.wtcbuf, b'\x1b[?63u')
+        parse_bytes(s, b'\x1b[=33u')
+        s.callbacks.wtcbuf = b''
+        parse_bytes(s, b'\x1b[?u')
+        self.ae(s.callbacks.wtcbuf, b'\x1b[?33u')
+        check_serial(send(defines.GLFW_FKEY_ESCAPE))
+        check_serial(send(ord('a'), mods=defines.GLFW_MOD_CONTROL))
+        # Text is sent as is, without a serial and without using one up
+        before = last_serial
+        self.ae(send(ord('a'), text='a'), 'a')
+        check_serial(send(defines.GLFW_FKEY_UP))
+        self.assertIn((last_serial - before) % 2147483647, range(1, 65537))
+        # Mouse events continue the same sequence of serials
+        parse_bytes(s, b'\x1b[?1000h\x1b[?5523h')
+        s.callbacks.wtcbuf = b''
+        defines.send_mock_mouse_events(w, [('press', defines.GLFW_MOUSE_BUTTON_LEFT, 65.0, 50.0, 1800000, 0)])
+        mouse_events = re.findall(r'\x1b\[>\d+:\d+;[^M]*M', s.callbacks.wtcbuf.decode())
+        self.ae(len(mouse_events), 2)  # entering the window and the press
+        for m in mouse_events:
+            check_serial(m, r'\x1b\[>\d+:(\d+);')
+        check_serial(send(defines.GLFW_FKEY_PAGE_UP))
+
+    def test_activation_serials(self):
+        # The serials of recent key and mouse button presses and releases can
+        # be used once by the program to refer to them
+        from time import sleep
+
+        s = self.create_screen(cols=10, lines=5)
+        w = defines.create_mock_window(s)
+        # with all keys reported, including modifier keys
+        parse_bytes(s, b'\x1b[=43u\x1b[?1000h\x1b[?5523h')
+        consume = s.consume_activation_serial
+
+        def key(k=defines.GLFW_FKEY_ESCAPE, action=defines.GLFW_PRESS):
+            s.callbacks.wtcbuf = b''
+            defines.send_mock_key_to_window(w, k, 0, action)
+            m = re.match(r'\x1b\[\d+;[^;]*;;(\d+)[u~A-Z]$', s.callbacks.wtcbuf.decode())
+            assert m is not None, s.callbacks.wtcbuf
+            return int(m.group(1))
+
+        def mouse(*events):
+            s.callbacks.wtcbuf = b''
+            defines.send_mock_mouse_events(w, [(kind, defines.GLFW_MOUSE_BUTTON_LEFT, 65.0, 50.0, -1, 0) for kind in events])
+            return {int(t): int(serial) for t, serial in re.findall(r'\x1b\[>(\d+):(\d+);', s.callbacks.wtcbuf.decode())}
+
+        # Presses and releases of keys, only once
+        k = key()
+        self.assertTrue(consume(k))
+        self.assertFalse(consume(k))
+        # Releases and modifier keys are not deliberate user actions
+        k1, k2 = key(), key(action=defines.GLFW_RELEASE)
+        self.assertFalse(consume(k2))
+        self.assertFalse(consume(k1))
+        k1, k2 = key(), key(defines.GLFW_FKEY_LEFT_SHIFT)
+        self.assertFalse(consume(k2))
+        self.assertFalse(consume(k1))
+        # Using an event forgets the ones before it, but not the ones after it
+        k1, k2, k3 = key(), key(), key()
+        self.assertTrue(consume(k2))
+        self.assertFalse(consume(k1))  # this forgets k3 as well
+        self.assertFalse(consume(k3))
+        # Keys sent by kitty, such as with send_key, have serials, but are not user actions
+        x = defines.encode_key_for_tty(defines.GLFW_FKEY_UP, screen=s)
+        m = re.match(r'\x1b\[1;1;;(\d+)A$', x)
+        assert m is not None, repr(x)
+        self.assertNotEqual(int(m.group(1)), 0)
+        self.assertFalse(consume(int(m.group(1))))
+        # Repeats are not user actions
+        k1, k2 = key(), key(action=defines.GLFW_REPEAT)
+        self.assertFalse(consume(k2))
+        self.assertFalse(consume(k1))
+        # A wrong serial forgets all events
+        k = key()
+        self.assertFalse(consume(k + 1 if k < 2147483647 else 1))
+        self.assertFalse(consume(k))
+        self.assertFalse(consume(0))
+        self.assertFalse(consume(2**40))
+        # Mouse button presses and releases, but not the mouse entering the window
+        ev = mouse('press', 'release')
+        self.ae(sorted(ev), [1, 2, 5])
+        self.assertFalse(consume(ev[5]))
+        ev = mouse('press', 'release')
+        self.ae(sorted(ev), [1, 2])
+        self.assertTrue(consume(ev[2]))
+        self.assertFalse(consume(ev[1]))
+        # Mouse events simulated by kittens are not user actions
+        s.callbacks.wtcbuf = b''
+        self.assertTrue(defines.send_mouse_event(s, 2, 3, 1, defines.PRESS, 0))
+        m = re.match(r'\x1b\[>1:(\d+);', s.callbacks.wtcbuf.decode())
+        assert m is not None, s.callbacks.wtcbuf
+        self.assertFalse(consume(int(m.group(1))))
+        # Only the most recent events are remembered
+        keys = [key() for i in range(17)]
+        self.assertFalse(consume(keys[0]))
+        keys = [key() for i in range(17)]
+        self.assertTrue(consume(keys[1]))
+        # Only for a short time
+        k = key()
+        sleep(0.002)
+        self.assertFalse(consume(k, 0.001))
+        k = key()
+        self.assertTrue(consume(k, 60))
 
     def test_encode_mouse_event(self):
         NORMAL_PROTOCOL, UTF8_PROTOCOL, SGR_PROTOCOL, URXVT_PROTOCOL = range(4)

@@ -978,6 +978,14 @@ cursor_needs_render(Window *w) {
     return memcmp(&w->render_data.screen->last_rendered.cursor, &w->render_data.screen->cursor_render_info, sizeof(CursorRenderInfo)) != 0;
 }
 
+static void
+carry_cursor_trail_to_tab(CursorTrail *dest, const CursorTrail *src) {
+    // The trail follows the cursor into the newly active tab, and is rendered
+    // so that it animates to the cursor there
+    *dest = *src;
+    dest->needs_render = true;
+}
+
 static bool
 collect_cursor_info(CursorRenderInfo *ans, Window *w, monotonic_t now, OSWindow *os_window) {
     WindowRenderData *rd = &w->render_data;
@@ -1079,7 +1087,9 @@ prepare_to_render_os_window(
          (background_image_for_os_window(os_window) != NULL) || os_window->shader_anim.has_active_shaders);
     if (TD.screen && os_window->num_tabs && !os_window->has_too_few_tabs) {
         if (!os_window->tab_bar_data_updated) {
+            const OSWindowRef ref = os_window_ref(os_window);
             call_boss(update_tab_bar_data, "K", os_window->id);
+            if (!(os_window = os_window_deref(ref))) return false;
             os_window->tab_bar_data_updated = true;
         }
         // we never render a cursor in the tab bar
@@ -1184,9 +1194,7 @@ prepare_to_render_os_window(
                 if (global_state.ime_used && os_window->is_focused) sync_ime_position_with_cursor(os_window, w);
                 if (OPT(cursor_trail)) {
                     if (os_window->last_active_tab != os_window->active_tab && os_window->last_active_tab < os_window->num_tabs) {
-                        tab->cursor_trail = os_window->tabs[os_window->last_active_tab].cursor_trail;
-                        tab->cursor_trail.needs_render = true;
-                        tab->cursor_trail.updated_at = now;
+                        carry_cursor_trail_to_tab(&tab->cursor_trail, &os_window->tabs[os_window->last_active_tab].cursor_trail);
                         os_window->cursor_blink_zero_time = now;
                     }
                     bool was_rendering = tab->cursor_trail.needs_render;
@@ -1382,7 +1390,11 @@ render_prepared_os_window(
     if (!drew_cursor_trail) draw_cursor_trail_if_needed(tab, active_window);
 #undef BORDER_ARGS
     setup_os_window_for_rendering(os_window, tab, active_window, false, now);
-    if (global_state.thumbnail_callback.os_window == os_window->id) thumbnail_callback(os_window);
+    if (global_state.thumbnail_callback.os_window == os_window->id) {
+        const OSWindowRef ref = os_window_ref(os_window);
+        thumbnail_callback(os_window);
+        if (!(os_window = os_window_deref(ref))) return;
+    }
     swap_window_buffers(os_window);
     os_window->last_active_tab = os_window->active_tab;
     os_window->last_num_tabs = os_window->num_tabs;
@@ -1446,8 +1458,11 @@ render_os_window(OSWindow *w, monotonic_t now, bool scan_for_animated_images, bo
         log_error("No fonts data found for window id: %llu", w->id);
         return false;
     }
+    // prepare_to_render_os_window() and render_prepared_os_window() call into Python
+    const OSWindowRef ref = os_window_ref(w);
     if (prepare_to_render_os_window(w, now, &active_window_id, &active_window_bg, &num_visible_windows, &all_windows_have_same_bg, scan_for_animated_images))
         needs_render = true;
+    if (!(w = os_window_deref(ref))) return false;
     if (w->last_active_window_id != active_window_id || w->last_active_tab != w->active_tab || w->focused_at_last_render != w->is_focused) needs_render = true;
     if (w->render_calls < 3 && background_image_for_os_window(w) != NULL) needs_render = true;
     if (w->software_rendering_banner.shown && !w->software_rendering_banner.done) {
@@ -1458,7 +1473,10 @@ render_os_window(OSWindow *w, monotonic_t now, bool scan_for_animated_images, bo
             needs_render = true;
         } else set_maximum_wait(expires_at - now);
     }
-    if (needs_render) render_prepared_os_window(w, active_window_id, active_window_bg, num_visible_windows, all_windows_have_same_bg, now);
+    if (needs_render) {
+        render_prepared_os_window(w, active_window_id, active_window_bg, num_visible_windows, all_windows_have_same_bg, now);
+        if (!(w = os_window_deref(ref))) return true;
+    }
     if (w->is_focused) change_menubar_title(w->window_title);
     return needs_render;
 }
@@ -1480,9 +1498,19 @@ render(monotonic_t now) {
         // rendering is done in cocoa_os_window_resized()
         if (w->live_resize.in_progress) continue;
 #endif
+        const OSWindowRef ref = os_window_ref(w);
         if (!render_os_window(w, now, scan_for_animated_images, false)) {
             // since we didn't scan the window for animations, force a rescan on next wakeup/render frame
             if (scan_for_animated_images) global_state.check_for_active_animated_images = true;
+        }
+        if (UNLIKELY(ref.generation != global_state.os_windows_generation)) {
+            // OS Windows were added or removed by Python code called while rendering, continue after this one, wherever it
+            // is now, or at the one that took its place if it was removed
+            if (!(w = os_window_for_id(ref.id))) {
+                i--; // wraps around for i == 0, which the loop increment undoes
+                continue;
+            }
+            i = w - global_state.os_windows;
         }
         if (w->keep_rendering_till_swap) {
             debug_rendering("Re-rendering window %llu on the %u attempt since swap did not happen\n", w->id, w->keep_rendering_till_swap);
@@ -2913,9 +2941,39 @@ is_render_in_progress(PyObject *self UNUSED, PyObject *args UNUSED) {
     Py_RETURN_FALSE;
 }
 
+static PyObject *
+simulate_cursor_trail_tab_switch(PyObject *self UNUSED, PyObject *args) {
+    Screen *before, *after;
+    unsigned int column;
+    if (!PyArg_ParseTuple(args, "O!O!I", &Screen_Type, &before, &Screen_Type, &after, &column)) return NULL;
+    OSWindow os_window = {.viewport_width = 800, .viewport_height = 600, .is_focused = true};
+    Window old_window = {.id = 1, .render_data = {.screen = before}};
+    Window new_window = {.id = 2, .render_data = {.screen = after}};
+    CursorTrail old_tab_trail = {0}, trail;
+    monotonic_t now = monotonic() + s_to_monotonic_t(1);
+    collect_cursor_info(&before->cursor_render_info, &old_window, now, &os_window);
+    update_cursor_trail(&old_tab_trail, &old_window, now, &os_window);
+
+    now += s_to_monotonic_t(1);
+    carry_cursor_trail_to_tab(&trail, &old_tab_trail);
+    collect_cursor_info(&after->cursor_render_info, &new_window, now, &os_window);
+    update_cursor_trail(&trail, &new_window, now, &os_window);
+    const bool moved_on_switch = trail.target_updated;
+
+    now += s_to_monotonic_t(1);
+    update_cursor_trail(&trail, &new_window, now, &os_window);
+    after->parsing_at = now;
+    screen_cursor_position(after, after->cursor->y + 1, column);
+    now += ms_to_monotonic_t(16);
+    collect_cursor_info(&after->cursor_render_info, &new_window, now, &os_window);
+    update_cursor_trail(&trail, &new_window, now, &os_window);
+    return PyTuple_Pack(3, moved_on_switch ? Py_True : Py_False, trail.target_updated ? Py_True : Py_False, trail.needs_render ? Py_True : Py_False);
+}
+
 static PyMethodDef module_methods[] = {
     METHODB(safe_pipe, METH_VARARGS),
     METHODB(is_render_in_progress, METH_NOARGS),
+    METHODB(simulate_cursor_trail_tab_switch, METH_VARARGS),
     {"add_timer", (PyCFunction)add_python_timer, METH_VARARGS, ""},
     {"remove_timer", (PyCFunction)remove_python_timer, METH_VARARGS, ""},
     METHODB(monitor_pid, METH_VARARGS),

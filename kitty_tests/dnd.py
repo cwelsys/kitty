@@ -232,6 +232,7 @@ def client_remote_file(
     parent_handle: int = 0,
     entry_num: int = 0,
     client_id: int = 0,
+    extra_meta: str = '',
 ) -> bytes:
     """Escape code for remote file data (t=k).
 
@@ -240,8 +241,11 @@ def client_remote_file(
     *more*: whether more data follows (m= key).
     *parent_handle*: directory handle for subdirectory entries (Y= key), 0 for top-level.
     *entry_num*: 1-based entry number within the directory (y= key).
+    *extra_meta*: additional key=value pairs to add to the metadata.
     """
     meta = f'{DND_CODE};t=k:x={uri_idx}:X={item_type}'
+    if extra_meta:
+        meta += f':{extra_meta}'
     if parent_handle:
         meta += f':Y={parent_handle}:y={entry_num}'
     if more:
@@ -950,6 +954,7 @@ class TestDnDProtocol(BaseTest):
                 r_events = [e for e in events if e['type'] == 'r']
                 self.assertTrue(r_events, 'expected t=r response for broken symlink')
                 self.assertEqual(r_events[0]['meta'].get('X'), '1', 'broken symlink response must have X=1')
+                self.assertNotIn('T', r_events[0]['meta'], 'target type of a broken symlink is unknown and must be omitted')
                 target = b''.join(e['payload'] for e in r_events if e['payload'])
                 self.ae(target, does_not_exist.encode())
 
@@ -974,6 +979,7 @@ class TestDnDProtocol(BaseTest):
                 r_events = [e for e in events if e['type'] == 'r']
                 self.assertTrue(r_events, 'expected t=r response for symlink to file')
                 self.assertEqual(r_events[0]['meta'].get('X'), '1', 'symlink to file must have X=1')
+                self.assertEqual(r_events[0]['meta'].get('T'), '1', 'symlink to file must have T=1')
                 target = b''.join(e['payload'] for e in r_events if e['payload'])
                 self.ae(target, real_file.encode())
 
@@ -998,6 +1004,7 @@ class TestDnDProtocol(BaseTest):
                 r_events = [e for e in events if e['type'] == 'r']
                 self.assertTrue(r_events, 'expected t=r response for symlink to directory')
                 self.assertEqual(r_events[0]['meta'].get('X'), '1', 'symlink to directory must have X=1')
+                self.assertEqual(r_events[0]['meta'].get('T'), '2', 'symlink to directory must have T=2')
                 target = b''.join(e['payload'] for e in r_events if e['payload'])
                 self.ae(target, real_dir.encode())
 
@@ -1254,6 +1261,8 @@ class TestDnDProtocol(BaseTest):
                 self.assertTrue(r_events, 'expected t=r response for symlink')
                 # Check X=1 flag indicating symlink
                 self.assertEqual(r_events[0]['meta'].get('X'), '1', 'symlink response must have X=1')
+                # Relative target resolved against the link's directory is a file
+                self.assertEqual(r_events[0]['meta'].get('T'), '1', 'symlink to file must have T=1')
                 # Payload should be the symlink target
                 target = b''.join(e['payload'] for e in r_events if e['payload'])
                 self.ae(target, b'real.txt')
@@ -1286,6 +1295,8 @@ class TestDnDProtocol(BaseTest):
                 r_events = [e for e in events if e['type'] == 'r']
                 self.assertTrue(r_events, 'expected t=r response for dir symlink')
                 self.assertEqual(r_events[0]['meta'].get('X'), '1')
+                # Relative target resolved against the link's directory is a directory
+                self.assertEqual(r_events[0]['meta'].get('T'), '2', 'symlink to directory must have T=2')
                 target = b''.join(e['payload'] for e in r_events if e['payload'])
                 self.ae(target, b'subdir')
 
@@ -1475,6 +1486,7 @@ class TestDnDProtocol(BaseTest):
                 r_events = [e for e in events if e['type'] == 'r']
                 self.assertTrue(r_events, 'top-level symlink to file should be transmitted as symlink')
                 self.assertEqual(r_events[0]['meta'].get('X'), '1', 'top-level symlink to file must have X=1')
+                self.assertEqual(r_events[0]['meta'].get('T'), '1', 'top-level symlink to file must have T=1')
                 target = b''.join(e['payload'] for e in r_events if e['payload'])
                 self.ae(target, real.encode())
 
@@ -1499,6 +1511,7 @@ class TestDnDProtocol(BaseTest):
                 r_events = [e for e in events if e['type'] == 'r']
                 self.assertTrue(r_events, 'top-level symlink to dir should be transmitted as symlink')
                 self.assertEqual(r_events[0]['meta'].get('X'), '1', 'top-level symlink to directory must have X=1')
+                self.assertEqual(r_events[0]['meta'].get('T'), '2', 'top-level symlink to directory must have T=2')
                 target = b''.join(e['payload'] for e in r_events if e['payload'])
                 self.ae(target, sub.encode())
 
@@ -2498,6 +2511,32 @@ class TestDnDProtocol(BaseTest):
             self._assert_no_output(cap)
             self.assert_drag_data_complete(cap)
 
+    def test_remote_drag_symlink_with_target_type(self) -> None:
+        """Symlinks sent via t=k with the T key are accepted, at top level and in directories.
+
+        kitty does not need the type of the target to create symlinks so it only
+        has to accept escape codes carrying the key, which older versions did not.
+        """
+        import os
+
+        uri_list = b'file:///home/user/link\r\nfile:///home/user/dir/\r\n'
+        with dnd_test_window() as (screen, cap):
+            self._setup_remote_drag(screen, cap, uri_list)
+            b64 = standard_b64encode(b'../target').decode()
+            parse_bytes(screen, client_remote_file(1, b64, item_type=1, extra_meta='T=2'))
+            parse_bytes(screen, client_remote_file(1, '', item_type=1, extra_meta='T=2'))
+            parse_bytes(screen, client_remote_file(2, standard_b64encode(b'child').decode(), item_type=2))
+            parse_bytes(screen, client_remote_file(2, '', item_type=2))
+            b64 = standard_b64encode(b'file.txt').decode()
+            parse_bytes(screen, client_remote_file(2, b64, item_type=1, parent_handle=2, entry_num=1, extra_meta='T=1'))
+            parse_bytes(screen, client_remote_file(2, '', item_type=1, parent_handle=2, entry_num=1, extra_meta='T=1'))
+            self._assert_no_output(cap)
+            self.assert_drag_data_complete(cap)
+            link = dnd_test_probe_state(cap.window_id, 'drag_remote_item_path:0')
+            self.ae(os.readlink(link), '../target')
+            dir_path = dnd_test_probe_state(cap.window_id, 'drag_remote_item_path:1')
+            self.ae(os.readlink(os.path.join(dir_path, 'child')), 'file.txt')
+
     def test_remote_drag_single_directory(self) -> None:
         """Transfer a directory with entries via t=k with X=handle (>1)."""
         uri_list = b'file:///home/user/mydir\r\n'
@@ -3379,14 +3418,14 @@ class TestDnDProtocol(BaseTest):
     # ---- query tests --------------------------------------------------------
 
     def test_query_response(self) -> None:
-        """Sending t=q without a client_id yields a t=q response with no payload."""
+        """Sending t=q without a client_id yields a t=q response advertising optional features."""
         with dnd_test_window() as (screen, cap):
             parse_bytes(screen, client_query())
             events = self._get_events(cap)
             self.assertEqual(len(events), 1, events)
             ev = events[0]
             self.ae(ev['type'], 'q')
-            self.ae(ev['payload'], b'')
+            self.ae(ev['payload'], b'T=1')
             self.assertNotIn('i', ev['meta'])
 
     def test_query_response_with_client_id(self) -> None:
@@ -3399,7 +3438,41 @@ class TestDnDProtocol(BaseTest):
             ev = events[0]
             self.ae(ev['type'], 'q')
             self.ae(ev['meta'].get('i'), str(client_id))
-            self.ae(ev['payload'], b'')
+            self.ae(ev['payload'], b'T=1')
+
+    def test_unknown_keys_are_ignored(self) -> None:
+        """Unknown metadata keys, with any value, are skipped and the rest of the escape code is processed."""
+        with dnd_test_window() as (screen, cap):
+            # Unknown keys before, between and after known keys, including empty
+            # and non-numeric values and one right before the payload separator
+            parse_bytes(screen, _osc(f'{DND_CODE};Z=abc:t=q:W=:i=5:V=1-x'))
+            events = self._get_events(cap)
+            self.assertEqual(len(events), 1, events)
+            self.ae(events[0]['type'], 'q')
+            self.ae(events[0]['meta'].get('i'), '5')
+            parse_bytes(screen, _osc(f'{DND_CODE};t=q:Z=xyz;'))
+            events = self._get_events(cap)
+            self.assertEqual(len(events), 1, events)
+            self.ae(events[0]['type'], 'q')
+
+    def test_query_during_chunked_transfer(self) -> None:
+        """A query sent while a chunked transfer is in progress is answered without disturbing the transfer."""
+        with dnd_test_window() as (screen, cap):
+            parse_bytes(screen, client_drag_register())
+            parse_bytes(screen, client_drag_offer_mimes(1, 'text/plain ', more=True))
+            self._assert_no_output(cap)
+            parse_bytes(screen, client_query(9))
+            events = self._get_events(cap)
+            self.assertEqual(len(events), 1, events)
+            self.ae(events[0]['type'], 'q')
+            self.ae(events[0]['meta'].get('i'), '9')
+            self.ae(events[0]['payload'], b'T=1')
+            # The chunked MIME offer continues and both MIME types are offered
+            parse_bytes(screen, _osc(f'{DND_CODE};m=0;text/html'))
+            self._assert_no_output(cap)
+            for idx, data in enumerate((b'plain', b'html')):
+                parse_bytes(screen, client_drag_pre_send(idx, standard_b64encode(data).decode()))
+                self._assert_no_output(cap)
 
     def test_query_works_without_registration(self) -> None:
         """A query can be issued even without registering for drops."""

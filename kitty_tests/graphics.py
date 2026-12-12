@@ -3,6 +3,7 @@
 
 import os
 import random
+import sys
 import tempfile
 import time
 import unittest
@@ -203,6 +204,9 @@ def make_send_command(screen):
 
 
 class TestGraphics(BaseTest):
+    def test_shared_data(self):
+        self.run_shared_tests('graphics_tests.json')
+
     def test_disk_cache(self):
         s = self.create_screen()
         dc = s.grman.disk_cache
@@ -484,37 +488,6 @@ class TestGraphics(BaseTest):
         self.assertEqual(dc.get(b'k2'), data[::-1])
         self.assertEqual(dc.get(b'k1'), data)
 
-    def test_suppressing_gr_command_responses(self):
-        s, g, pl, sl = load_helpers(self)
-        self.ae(pl('abcd', s=10, v=10, q=1), 'ENODATA:Insufficient image data: 4 < 400')
-        self.ae(pl('abcd', s=10, v=10, q=2), None)
-        self.assertIsNone(pl('abcd', s=1, v=1, a='q', q=1))
-        # Test chunked load
-        self.assertIsNone(pl('abcd', s=2, v=2, m=1, q=1))
-        self.assertIsNone(pl('efgh', m=1))
-        self.assertIsNone(pl('ijkl', m=1))
-        self.assertIsNone(pl('mnop', m=0))
-
-        # errors
-        self.assertIsNone(pl('abcd', s=2, v=2, m=1, q=1))
-        self.ae(pl('mnop', m=0), 'ENODATA:Insufficient image data: 8 < 16')
-        self.assertIsNone(pl('abcd', s=2, v=2, m=1, q=2))
-        self.assertIsNone(pl('mnop', m=0))
-
-        # frames
-        s = self.create_screen()
-        li = make_send_command(s)
-        self.assertEqual(li().code, 'ENOENT')
-        self.assertIsNone(li(q=2))
-        self.assertIsNone(li(a='t', q=1))
-        self.assertIsNone(li(payload='2' * 12, z=77, m=1, q=1))
-        self.assertIsNone(li(payload='2' * 12, m=1))
-        self.assertIsNone(li(payload='2' * 12))
-        self.assertIsNone(li(payload='2' * 12, z=77, m=1, q=1))
-        self.ae(li(payload='2' * 12).code, 'ENODATA')
-        self.assertIsNone(li(payload='2' * 12, z=77, m=1, q=2))
-        self.assertIsNone(li(payload='2' * 12))
-
     def test_transient_graphics_image(self):
         s, g, pl, sl = load_helpers(self)
         self.assertEqual(g.disk_cache.end_of_data_offset(), 0)
@@ -529,86 +502,11 @@ class TestGraphics(BaseTest):
         self.assertTrue(g.disk_cache.wait_for_write())
         self.assertGreater(g.disk_cache.end_of_data_offset(), 0)
 
-    def test_load_images(self):
+    def test_load_images_from_file_and_shm(self):
         s, g, pl, sl = load_helpers(self)
-        self.assertEqual(g.disk_cache.total_size, 0)
-
-        # Test load query
-        self.ae(pl('abcd', s=1, v=1, a='q'), 'OK')
-        self.ae(g.image_count, 0)
-
-        # Test feature queries
-        def q(e, payload='', **kw):
-            res = send_command(s, ','.join(f'{k}={v}' for k, v in dict(a='q', i=31, e=e, **kw).items()), payload)
-            return res.decode('ascii') if res else None
-
-        def r(keys=''):
-            return f'\033_Gi=31{keys};OK\033\\'
-
-        self.ae(q('T', s=1, v=1, f=24, U=1), r(',e=T,f=24,s=1,v=1,U=1'))
-        self.ae(q('T', s=1, v=1, f=24, t='d', C=1, z=-3, N=1), r(',e=T,t=d,f=24,s=1,v=1,N=1,C=1,z=-3'))
-        # no image data is needed or loaded
-        self.ae(q('t', 'abcd', s=1, v=1, f=8, c=2), r(',e=t,f=8,s=1,v=1'))
-        self.ae(g.image_count, 0)
-        # keys are interpreted according to the action being queried
-        self.ae(q('p', c=2, r=3, U=1, C=1, s=1), r(',e=p,c=2,r=3,C=1,U=1'))
-        self.ae(q('f', c=2, r=3, z=40, X=1, f=8, s=1), r(',e=f,s=1,c=2,r=3,z=40,X=1'))
-        self.ae(q('a', s=3, v=1, r=2, c=1, z=-1), r(',e=a,s=3,v=1,r=2,c=1,z=-1'))
-        self.ae(q('c', r=1, c=2, w=3, X=1, C=1, U=1), r(',e=c,r=1,c=2,w=3,X=1,C=1'))
-        self.ae(q('d', d='F', p=2, s=1), r(',e=d,d=F,p=2'))
-        # unsupported values are not reported
-        self.ae(q('T', s=1, v=1, f=24, C=7, N=6, U=2), r(',e=T,f=24,s=1,v=1'))
-        self.ae(q('t', f=42, s=100000), r(',e=t'))
-        self.ae(q('a', s=4), r(',e=a'))
-        # unknown actions are not reported
-        self.ae(q('x', s=1, v=1, f=24, U=1), r())
-        # a feature query does not disturb a chunked load in progress
-        self.assertIsNone(pl('ab', i=99, s=1, v=1, f=24, m=1))
-        self.ae(q('T', U=1), r(',e=T,U=1'))
-        self.ae(pl('c', i=99, m=0), 'OK')
-        self.ae(g.image_count, 1)
-        s.reset()
-        self.ae(g.image_count, 0)
-        self.assertIsNone(q('T', U=1, q=1))
-
-        # Test simple load
-        for f in 32, 24:
-            p = 'abc' + ('d' if f == 32 else '')
-            img = sl(p, s=1, v=1, f=f)
-            self.ae(bool(img['is_4byte_aligned']), f == 32)
-
-        # Test chunked load
-        self.assertIsNone(pl('abcd', s=2, v=2, m=1))
-        self.assertIsNone(pl('efgh', m=1))
-        self.assertIsNone(pl('ijkl', m=1))
-        self.ae(pl('mnop', m=0), 'OK')
-        img = g.image_for_client_id(1)
-        self.ae(img['data'], b'abcdefghijklmnop')
-
-        # Test interrupted and retried chunked load
-        self.assertIsNone(pl('abcd', s=2, v=2, m=1))
-        self.assertIsNone(pl('efgh', m=1))
-        send_command(s, 'a=d')  # delete command should clear partial transfer
-        self.assertIsNone(pl('abcd', s=2, v=2, m=1))
-        self.assertIsNone(pl('efgh', m=1))
-        self.assertIsNone(pl('ijkl', m=1))
-        self.ae(pl('1234', m=0), 'OK')
-        img = g.image_for_client_id(1)
-        self.ae(img['data'], b'abcdefghijkl1234')
-
         random_data = byte_block(32 * 1024)
-        sl(random_data, s=1024, v=8, expecting_data=random_data)
-
-        # Test compression
         compressed_random_data = zlib.compress(random_data)
-        sl(compressed_random_data, s=1024, v=8, o='z', expecting_data=random_data)
-
-        # Test chunked + compressed
-        b = len(compressed_random_data) // 2
-        self.assertIsNone(pl(compressed_random_data[:b], s=1024, v=8, o='z', m=1))
-        self.ae(pl(compressed_random_data[b:], m=0), 'OK')
-        img = g.image_for_client_id(1)
-        self.ae(img['data'], random_data)
+        self.assertEqual(g.disk_cache.total_size, 0)
 
         # Test loading from file
         def load_temp(prefix='tty-graphics-protocol-'):
@@ -704,6 +602,28 @@ class TestGraphics(BaseTest):
         # removed, and reported with the same generic error
         self.ae(pl('/kitty-test-shm-missing', s=1024, v=8, t='s'), generic_error)
         self.ae(pl('kitty-test-shm-missing-no-leading-slash', s=1024, v=8, t='s'), generic_error)
+
+        # A FIFO in the shared memory directory must neither block nor be read
+        if sys.platform == 'linux' and os.path.isdir('/dev/shm'):
+            name = f'kitty-test-shm-fifo-{os.getpid()}'
+            os.mkfifo(os.path.join('/dev/shm', name))
+            try:
+                self.ae(pl(name, s=1024, v=8, t='s'), generic_error, 'Reading from a FIFO was not refused')
+                self.assertFalse(os.path.exists(os.path.join('/dev/shm', name)), 'The FIFO was not removed')
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(os.path.join('/dev/shm', name))
+
+        # A name that refers to a file outside the shared memory directory
+        # must neither be read nor removed
+        with tempfile.TemporaryDirectory() as tdir:
+            victim = os.path.join(tdir, 'victim')
+            with open(victim, 'wb') as vf:
+                vf.write(random_data)
+            for shm_dir in ('/dev/shm', '/var/run/shm', '/var/shm', '/tmp'):
+                name = os.path.relpath(victim, shm_dir)
+                self.ae(pl(name, s=1024, v=8, t='s'), generic_error, name)
+                self.assertTrue(os.path.exists(victim), f'{victim} was removed via {name}')
 
         # Names without a leading slash must be accepted, as, for example,
         # sandboxed applications on macOS cannot use a leading slash
@@ -842,225 +762,9 @@ class TestGraphics(BaseTest):
         Image.frombytes('RGBA', (w, h), byte_block(w * h * 4)).save(buf, 'PNG', icc_profile=icc)
         self.assertRaisesRegex(ValueError, '[EBADPNG]', load_png_data, buf.getvalue()[:-16])
 
-    def test_gr_operations_with_numbers(self):
-        s = self.create_screen()
-        g = s.grman
-        self.assertEqual(g.disk_cache.total_size, 0)
-
-        def li(payload, **kw):
-            cmd = ','.join(f'{k}={v}' for k, v in kw.items())
-            res = send_command(s, cmd, payload)
-            return parse_response_with_ids(res)
-
-        code, ids = li('abc', s=1, v=1, f=24, I=1, i=3)
-        self.ae(code, 'EINVAL')
-
-        code, ids = li('abc', s=1, v=1, f=24, I=1)
-        self.ae((code, ids), ('OK', 'i=1,I=1'))
-        img = g.image_for_client_number(1)
-        self.ae(img['client_number'], 1)
-        self.ae(img['client_id'], 1)
-        code, ids = li('abc', s=1, v=1, f=24, I=1)
-        self.ae((code, ids), ('OK', 'i=2,I=1'))
-        img = g.image_for_client_number(1)
-        self.ae(img['client_number'], 1)
-        self.ae(img['client_id'], 2)
-        code, ids = li('abc', s=1, v=1, f=24, I=1)
-        self.ae((code, ids), ('OK', 'i=3,I=1'))
-        code, ids = li('abc', s=1, v=1, f=24, i=5)
-        self.ae((code, ids), ('OK', 'i=5'))
-        code, ids = li('abc', s=1, v=1, f=24, I=3)
-        self.ae((code, ids), ('OK', 'i=4,I=3'))
-
-        # Test chunked load with number
-        self.assertIsNone(li('abcd', s=2, v=2, m=1, I=93))
-        self.assertIsNone(li('efgh', m=1))
-        self.assertIsNone(li('ijkx', m=1))
-        self.ae(li('mnop', m=0), ('OK', 'i=6,I=93'))
-        img = g.image_for_client_number(93)
-        self.ae(img['data'], b'abcdefghijkxmnop')
-        self.ae(img['client_id'], 6)
-
-        # test put with number
-        def put(**kw):
-            cmd = ','.join(f'{k}={v}' for k, v in kw.items())
-            cmd = 'a=p,' + cmd
-            return parse_response_with_ids(send_command(s, cmd))
-
-        code, idstr = put(c=2, r=2, I=93)
-        self.ae((code, idstr), ('OK', 'i=6,I=93'))
-        code, idstr = put(c=2, r=2, I=94)
-        self.ae(code, 'ENOENT')
-
-        # test delete with number
-        def delete(ac='N', **kw):
-            cmd = 'a=d'
-            if ac:
-                cmd += f',d={ac}'
-            if kw:
-                cmd += ',' + ','.join(f'{k}={v}' for k, v in kw.items())
-            send_command(s, cmd)
-
-        count = s.grman.image_count
-        put(i=1), put(i=2), put(i=3), put(i=4), put(i=5)
-        delete(I=94)
-        self.ae(s.grman.image_count, count)
-        delete(I=93)
-        self.ae(s.grman.image_count, count - 1)
-        delete(I=1)
-        self.ae(s.grman.image_count, count - 2)
-        cn = 1117
-        li('abc', s=1, v=1, f=24, I=cn)
-        first_id = g.image_for_client_number(cn)['internal_id']
-        li('abc', s=1, v=1, f=24, I=cn)
-        second_id = g.image_for_client_number(cn)['internal_id']
-        self.assertNotEqual(first_id, second_id)
-        count = s.grman.image_count
-        delete(I=cn)
-        self.ae(g.image_for_client_number(cn)['internal_id'], first_id)
-        self.ae(s.grman.image_count, count - 1)
-        s.reset()
-        self.assertEqual(g.disk_cache.total_size, 0)
-
-    def test_image_put(self):
+    def test_unicode_placeholders_parents(self):
+        # The parents of placements that are not made with Unicode placeholders are tested in graphics_tests.json
         cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-        self.ae(put_image(s, cw, ch)[1], 'OK')
-        l0 = layers(s)
-        self.ae(len(l0), 1)
-        rect_eq(l0[0]['src_rect'], 0, 0, 1, 1)
-        rect_eq(l0[0]['dest_rect'], -1, -1, -1 + dx, -1 + dy)
-        self.ae(l0[0]['group_count'], 1)
-        self.ae(s.cursor.x, 1), self.ae(s.cursor.y, 0)
-        src_width, src_height = 3, 5
-        iid, (code, idstr) = put_ref(
-            s, num_cols=s.columns, num_lines=1, x_off=2, y_off=1, width=src_width, height=src_height, cell_x_off=3, cell_y_off=1, z=-1, placement_id=17
-        )
-        self.ae(idstr, f'i={iid},p=17')
-        l2 = layers(s)
-        self.ae(len(l2), 2)
-        self.ae(l2[1], l0[0])
-        rect_eq(l2[0]['src_rect'], 2 / 10, 1 / 20, (2 + 3) / 10, (1 + 5) / 20)
-        self.ae(l2[0]['group_count'], 2)
-        left, top = -1 + dx + 3 * dx / cw, -1 + 1 * dy / ch
-        right = -1 + (1 + s.columns) * dx
-        bottom = -1 + dy
-        rect_eq(l2[0]['dest_rect'], left, top, right, bottom)
-        self.ae(s.cursor.x, 0), self.ae(s.cursor.y, 1)
-        self.ae(put_image(s, 10, 20, cursor_movement=1)[1], 'OK')
-        self.ae(s.cursor.x, 0), self.ae(s.cursor.y, 1)
-        s.reset()
-        self.assertEqual(s.grman.disk_cache.total_size, 0)
-        self.ae(put_image(s, 2 * cw, 2 * ch, num_cols=3)[1], 'OK')
-        self.ae((s.cursor.x, s.cursor.y), (3, 2))
-        rect_eq(layers(s)[0]['dest_rect'], -1, -1, -1 + 3 * dx, -1 + 3 * dy)
-
-    def test_image_put_taller_than_screen(self):
-        # Placing an image that overflows the bottom of the screen by more than
-        # the screen height must scroll the image (and the text above it) by
-        # the full amount so that the image ends at the cursor line.
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, scrollback=100)
-        s.draw('abc')
-        s.carriage_return(), s.linefeed()
-        rows = 4 * s.lines
-        self.ae(put_image(s, cw, ch, num_cols=1, num_lines=rows)[1], 'OK')
-        self.ae((s.cursor.x, s.cursor.y), (1, s.lines - 1))
-        rect_eq(layers(s)[0]['dest_rect'], -1, -1 - (rows - s.lines) * dy, -1 + dx, 1)
-        self.ae(str(s.historybuf.line(rows - s.lines)), 'abc')
-        self.ae(str(s.linebuf.line(s.lines - 1)), '')
-        # The text following the image is drawn below it
-        s.carriage_return(), s.linefeed()
-        s.draw('xyz')
-        self.ae(str(s.linebuf.line(s.lines - 1)), 'xyz')
-        rect_eq(layers(s)[0]['dest_rect'], -1, -1 - (rows - s.lines + 1) * dy, -1 + dx, 1 - dy)
-        # A huge number of rows must not hang
-        s.reset()
-        s.draw('abc')
-        self.ae(put_image(s, cw, ch, num_cols=1, num_lines=2**31)[1], 'OK')
-        self.ae(s.cursor.y, s.lines - 1)
-        self.ae(str(s.historybuf.line(0)), '')
-
-    def test_graphics_put_with_pixel_offsets(self):
-        cw, ch = 10, 20
-        # Image 10x20 placed with 5px X and Y pixel offsets
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-        self.ae(put_image(s, 10, 20, cell_x_off=5, cell_y_off=5)[1], 'OK')
-        self.ae((s.cursor.x, s.cursor.y), (2, 1))
-
-    def test_image_layer_grouping(self):
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-
-        def group_counts():
-            return tuple(x['group_count'] for x in layers(s))
-
-        self.ae(put_image(s, 10, 20, id=1)[1], 'OK')
-        self.ae(group_counts(), (1,))
-        put_ref(s, id=1, num_cols=2, num_lines=1, placement_id=2)
-        put_ref(s, id=1, num_cols=2, num_lines=1, placement_id=3, z=-2)
-        put_ref(s, id=1, num_cols=2, num_lines=1, placement_id=4, z=-2)
-        self.ae(group_counts(), (4, 3, 2, 1))
-        self.ae(put_image(s, 8, 16, id=2, z=-1)[1], 'OK')
-        self.ae(group_counts(), (2, 1, 1, 2, 1))
-
-    def test_indexed_color_images(self):
-        s, g, pl, sl = load_helpers(self)
-        li = make_send_command(s)
-
-        # Loading
-        self.ae(pl('ab', s=1, v=1, f=8, a='q'), 'OK')
-        self.ae(g.image_count, 0)
-        img = sl(bytes(range(8)), s=4, v=2, f=8)
-        self.ae(img['indexed_px_sz'], 1)
-        img = sl(bytes(range(8)), s=2, v=2, f=16)
-        self.ae(img['indexed_px_sz'], 2)
-        data = bytes(range(256)) * 4
-        img = sl(zlib.compress(data), s=32, v=16, f=16, o='z', expecting_data=data)
-        self.ae(img['indexed_px_sz'], 2)
-        self.ae(pl(bytes(range(3)), s=3, v=1, f=8), 'OK')
-        img = g.image_for_client_id(1)
-        self.ae((img['indexed_px_sz'], img['is_4byte_aligned'], img['data']), (1, False, bytes(range(3))))
-        self.assertTrue(pl(bytes(range(5)), s=3, v=1, f=16).startswith('ENODATA'))
-        self.assertTrue(pl(b'', s=0, v=1, f=8).startswith('EINVAL'))
-
-        # Replacing an indexed image with a normal one
-        img = sl(b'abcd', s=1, v=1, f=32)
-        self.ae(img['indexed_px_sz'], 0)
-
-        # Animation is not supported
-        def unsupported(r, what='Animation'):
-            self.ae((r.code, r.msg), ('EINVAL', f'{what} is not supported for indexed color images'))
-
-        self.ae(li(b'abcd', s=2, v=2, f=8, a='t').code, 'OK')
-        unsupported(li(b'abcd', s=2, v=2, f=8, a='f'))
-        unsupported(li(b'abcd', s=1, v=1, f=32, a='f'))
-        unsupported(li(b'', a='c', r=1, c=1, w=1, h=1, x=1, s=0, v=0, f=0), 'Composition')
-        self.ae(g.image_for_client_id(1)['extra_frames'], ())
-        self.ae(li(b'abcd', s=1, v=1, f=32, a='t').code, 'OK')
-        unsupported(li(b'abcd', s=2, v=2, f=8, a='f'))
-
-        # Render data
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-        self.ae(put_image(s, 10, 20, id=1)[1], 'OK')
-        self.ae(parse_response(send_command(s, 'a=T,f=16,i=2,s=2,v=2,z=-1', b'\x01\xff' * 4)), 'OK')
-        self.ae(parse_response(send_command(s, 'a=T,f=8,i=3,s=2,v=2,z=1', b'\xf8' * 4)), 'OK')
-        self.ae(tuple((x['image_id'], x['indexed_px_sz']) for x in layers(s)), ((2, 2), (1, 0), (3, 1)))
-        self.ae(s.grman.image_count, 3)
-
-        # Refs drawn at natural size use a cheaper program, so must not share
-        # a group with scaled refs of the same image
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-        self.ae(parse_response(send_command(s, 'a=T,f=8,i=1,s=2,v=2', b'\x01' * 4)), 'OK')
-        self.ae(parse_response(send_command(s, 'a=p,i=1,c=1,r=1')), 'OK')
-        self.ae(parse_response(send_command(s, 'a=p,i=1')), 'OK')
-        self.ae(parse_response(send_command(s, 'a=T,f=32,i=2,s=2,v=2', b'abcd' * 4)), 'OK')
-        self.ae(tuple((x['is_unscaled'], x['group_count']) for x in layers(s)), ((True, 1), (False, 1), (True, 1), (False, 1)))
-
-    def test_image_parents(self):
-        cw, ch = 10, 20
-        iw, ih = 10, 20
         s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
 
         def positions():
@@ -1080,62 +784,6 @@ class TestGraphics(BaseTest):
         def p(x, y=0):
             return {'x': x, 'y': y}
 
-        self.ae(put_image(s, iw, ih, id=1)[1], 'OK')
-        self.ae(put_ref(s, id=1, placement_id=1), (1, ('OK', 'i=1,p=1')))
-        pos = {(1, 1): p(0), (1, 2): p(1)}
-        self.ae(positions(), pos)
-        # check that adding a reference to a non-existent parent fails
-        self.ae(put_ref(s, id=1, placement_id=33, parent_id=1, parent_placement_id=2), (1, ('ENOPARENT', 'i=1,p=33')))
-        self.ae(put_ref(s, id=1, placement_id=33, parent_id=33), (1, ('ENOPARENT', 'i=1,p=33')))
-        # check that we cannot add a reference that is its own parent
-        self.ae(put_ref(s, id=1, placement_id=1, parent_id=1, parent_placement_id=1), (1, ('EINVAL', 'i=1,p=1')))
-
-        self.ae(put_image(s, iw, ih, id=2)[1], 'OK')
-        pos[(2, 1)] = p(2)
-        self.ae(positions(), pos)
-        # Add two children to the first placement of img2
-        before = s.cursor.x, s.cursor.y
-        self.ae(put_ref(s, id=1, placement_id=2, parent_id=2, offset_from_parent_y=3), (1, ('OK', 'i=1,p=2')))
-        self.ae(before, (s.cursor.x, s.cursor.y), 'Cursor must not move for child image')
-        pos[(1, 3)] = p(2, 3)
-        self.ae(positions(), pos)
-        self.ae(put_ref(s, id=2, placement_id=3, parent_id=2, offset_from_parent_y=4), (2, ('OK', 'i=2,p=3')))
-        pos[(2, 2)] = p(2, 4)
-        self.ae(positions(), pos)
-        # Add a grand child to the second child of img2
-        self.ae(put_ref(s, id=2, placement_id=4, parent_id=2, parent_placement_id=3, offset_from_parent_x=-1), (2, ('OK', 'i=2,p=4')))
-        pos[(2, 3)] = p(pos[(2, 2)]['x'] - 1, pos[(2, 2)]['y'])
-        self.ae(positions(), pos)
-        # Check that creating a cycle is prevented
-        self.ae(put_ref(s, id=2, placement_id=3, parent_id=2, parent_placement_id=4), (2, ('ECYCLE', 'i=2,p=3')))
-        self.ae(positions(), pos)
-        # Check that depth is limited
-        for i in range(5, 12):
-            q = put_ref(s, id=2, placement_id=i, parent_id=2, parent_placement_id=i - 1, offset_from_parent_x=-1)[1][0]
-            if q == 'ETOODEEP':
-                break
-            self.ae(q, 'OK')
-        else:
-            self.assertTrue(False, 'Failed to limit reference chain depth')
-        # Check that deleting a parent removes all descendants
-        send_command(s, 'a=d,d=i,i=2,p=3')
-        pos.pop((2, 3)), pos.pop((2, 2))
-        self.ae(positions(), pos)
-        # Check that deleting a parent deletes all descendants and also removes
-        # images with no remaining placements
-        self.ae(put_ref(s, id=2, placement_id=3, parent_id=2, offset_from_parent_y=4), (2, ('OK', 'i=2,p=3')))
-        pos[(2, 11)] = p(2, 4)
-        self.ae(positions(), pos)
-        self.ae(put_image(s, iw, ih, id=3, placement_id=97, parent_id=2, parent_placement_id=3)[1], 'OK')
-        pos[(3, 1)] = p(2, 4)
-        self.ae(positions(), pos)
-        send_command(s, 'a=d,d=i,i=2')
-        pos.pop((3, 1)), pos.pop((2, 11)), pos.pop((2, 1)), pos.pop((1, 3))
-        self.ae(positions(), pos)
-        # Check that virtual placements that try to be relative are rejected
-        self.ae(put_ref(s, id=1, placement_id=11, parent_id=1, unicode_placeholder=1), (1, ('EINVAL', 'i=1,p=11')))
-        # Check creation of children of a unicode placeholder based image
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
         put_image(s, 20, 20, num_cols=4, num_lines=2, unicode_placeholder=1, id=42)
         s.update_only_line_graphics_data()
         self.assertFalse(positions())  # the reference is virtual
@@ -1758,276 +1406,13 @@ class TestGraphics(BaseTest):
         self.ae(str(s.line(0)), ' img')
         self.ae(ref_rows(), [0])
 
-    def test_gr_scroll(self):
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-        put_image(s, 10, 20, no_id=True)  # a one cell image at (0, 0)
-        self.ae(len(layers(s)), 1)
-        for i in range(s.lines):
-            s.index()
-        self.ae(len(layers(s)), 0), self.ae(s.grman.image_count, 1)
-        for i in range(s.historybuf.ynum - 1):
-            s.index()
-            self.ae(len(layers(s)), 0), self.ae(s.grman.image_count, 1)
-        s.index()
-        self.ae(s.grman.image_count, 0)
-
-        # Now test with margins
-        s.reset()
-        # Test images outside page area untouched
-        put_image(s, cw, ch)  # a one cell image at (0, 0)
-        for i in range(s.lines - 1):
-            s.index()
-        put_image(s, cw, ch)  # a one cell image at (0, bottom)
-        s.set_margins(2, 4)  # 1-based indexing
-        self.ae(s.grman.image_count, 2)
-        for i in range(s.lines + s.historybuf.ynum):
-            s.index()
-            self.ae(s.grman.image_count, 2)
-        for i in range(s.lines):  # ensure cursor is at top margin
-            s.reverse_index()
-        # Test clipped scrolling during index
-        put_image(s, cw, 2 * ch, z=-1, no_id=True)  # 1x2 cell image
-        self.ae(s.grman.image_count, 3)
-        self.ae(layers(s)[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 1.0})
-        s.index(), s.index()
-        l0 = layers(s)
-        self.ae(len(l0), 3)
-        self.ae(layers(s)[0]['src_rect'], {'left': 0.0, 'top': 0.5, 'right': 1.0, 'bottom': 1.0})
-        s.index()
-        self.ae(s.grman.image_count, 2)
-        # Test clipped scrolling during reverse_index
-        for i in range(s.lines):
-            s.reverse_index()
-        put_image(s, cw, 2 * ch, z=-1, no_id=True)  # 1x2 cell image
-        self.ae(s.grman.image_count, 3)
-        self.ae(layers(s)[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 1.0})
-        while s.cursor.y != 1:
-            s.reverse_index()
-        s.reverse_index(), s.reverse_index()
-        self.ae(layers(s)[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 0.5})
-        s.reverse_index()
-        self.ae(s.grman.image_count, 2)
-        # Test that scaled images (r=/c=) are clipped rather than distorted
-        # when scrolled against a margin (#10377)
-        s.reset()
-        s.set_margins(1, 3)  # 1-based indexing
-        put_image(s, cw, 4 * ch, num_cols=1, num_lines=2, no_id=True)  # 10x80 px image scaled into 1x2 cells at (0, 0)
-        self.ae(s.grman.image_count, 1)
-        self.ae(layers(s)[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 1.0})
-        rect_eq(layers(s)[0]['dest_rect'], -1, -1, -1 + dx, -1 + 2 * dy)
-        while s.cursor.y != 2:
-            s.index()
-        s.index()  # scroll up, the top row of the image is clipped
-        l0 = layers(s)
-        self.ae(len(l0), 1)
-        self.ae(l0[0]['src_rect'], {'left': 0.0, 'top': 0.5, 'right': 1.0, 'bottom': 1.0})
-        rect_eq(l0[0]['dest_rect'], -1, -1, -1 + dx, -1 + dy)
-        s.index()
-        self.ae(s.grman.image_count, 0)
-        # Now check clipping of a scaled image at the bottom margin
-        s.reset()
-        s.set_margins(1, 3)
-        s.index()
-        put_image(s, cw, 4 * ch, num_cols=1, num_lines=2, no_id=True)  # 1x2 cells at (0, 1)
-        while s.cursor.y != 0:
-            s.reverse_index()
-        s.reverse_index()  # scroll down, the bottom row of the image is clipped
-        l0 = layers(s)
-        self.ae(len(l0), 1)
-        self.ae(l0[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 0.5})
-        rect_eq(l0[0]['dest_rect'], -1, -1 + 2 * dy, -1 + dx, -1 + 3 * dy)
-        s.reverse_index()
-        self.ae(s.grman.image_count, 0)
-        # Scaling specified via c= only, with the height derived from the aspect ratio
-        s.reset()
-        s.set_margins(1, 3)
-        put_image(s, 2 * cw, 4 * ch, num_cols=1, no_id=True)  # 20x80 px image scaled into 1 col => 10x40 px => 1x2 cells
-        rect_eq(layers(s)[0]['dest_rect'], -1, -1, -1 + dx, -1 + 2 * dy)
-        while s.cursor.y != 2:
-            s.index()
-        s.index()  # scroll up, the top row of the image is clipped
-        l0 = layers(s)
-        self.ae(l0[0]['src_rect'], {'left': 0.0, 'top': 0.5, 'right': 1.0, 'bottom': 1.0})
-        rect_eq(l0[0]['dest_rect'], -1, -1, -1 + dx, -1 + dy)
-        s.index()
-        self.ae(s.grman.image_count, 0)
-        s.reset()
-        self.assertEqual(s.grman.disk_cache.total_size, 0)
-
-    def test_gr_reset(self):
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-        put_image(s, cw, ch)  # a one cell image at (0, 0)
-        self.ae(len(layers(s)), 1)
-        s.reset()
-        self.ae(s.grman.image_count, 0)
-        put_image(s, cw, ch)  # a one cell image at (0, 0)
-        self.ae(s.grman.image_count, 1)
-        for i in range(s.lines):
-            s.index()
-        s.reset()
-        self.ae(s.grman.image_count, 1)
-
-    def test_gr_delete(self):
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-
-        def delete(ac=None, **kw):
-            cmd = 'a=d'
-            if ac:
-                cmd += f',d={ac}'
-            if kw:
-                cmd += ',' + ','.join(f'{k}={v}' for k, v in kw.items())
-            send_command(s, cmd)
-
-        iid = put_image(s, cw, ch, a='t')[0]
-        self.ae(s.grman.image_count, 1)
-        delete('I', i=iid)
-        self.ae(s.grman.image_count, 0)
-        iid1 = put_image(s, cw, ch, a='t')[0]
-        iid2 = put_image(s, cw, ch, a='t')[0]
-        self.ae(s.grman.image_count, 2)
-        delete('R', x=iid1, y=iid2)
-        self.ae(s.grman.image_count, 0)
-
-        put_image(s, cw, ch)
-        delete()
-        self.ae(s.grman.image_count, 1)
-        self.ae(len(layers(s)), 0)
-        delete('A')
-        self.ae(s.grman.image_count, 1)
-        s.reset()
-        self.ae(s.grman.image_count, 0)
-        put_image(s, cw, ch)
-        self.ae(s.grman.image_count, 1)
-        delete('A')
-        self.ae(s.grman.image_count, 0)
-        self.assertEqual(s.grman.disk_cache.total_size, 0)
-        iid = put_image(s, cw, ch)[0]
-        delete('I', i=iid, p=7)
-        self.ae(s.grman.image_count, 1)
-        delete('I', i=iid)
-        self.ae(s.grman.image_count, 0)
-        self.assertEqual(s.grman.disk_cache.total_size, 0)
-        iid = put_image(s, cw, ch, placement_id=9)[0]
-        delete('I', i=iid, p=9)
-        self.ae(s.grman.image_count, 0)
-        self.assertEqual(s.grman.disk_cache.total_size, 0)
-        s.reset()
-        put_image(s, cw, ch)
-        put_image(s, cw, ch)
-        delete('C')
-        self.ae(s.grman.image_count, 2)
-        s.cursor_position(1, 1)
-        delete('C')
-        self.ae(s.grman.image_count, 1)
-        delete('P', x=2, y=1)
-        self.ae(s.grman.image_count, 0)
-        self.assertEqual(s.grman.disk_cache.total_size, 0)
-        put_image(s, cw, ch, z=9)
-        delete('Z', z=9)
-        self.ae(s.grman.image_count, 0)
-        put_image(s, cw, ch, id=1)
-        put_image(s, cw, ch, id=2)
-        put_image(s, cw, ch, id=3)
-        delete('R', y=2)
-        self.ae(s.grman.image_count, 1)
-        delete('R', x=3, y=3)
-        self.ae(s.grman.image_count, 0)
-        self.assertEqual(s.grman.disk_cache.total_size, 0)
-
-        # test put + delete + put
-        iid = 999999
-        self.ae(put_image(s, cw, ch, id=iid), (iid, 'OK'))
-        self.ae(put_ref(s, id=iid), (iid, ('OK', f'i={iid}')))
-        delete('i', i=iid)
-        self.ae(s.grman.image_count, 1)
-        self.ae(put_ref(s, id=iid), (iid, ('OK', f'i={iid}')))
-        delete('I', i=iid)
-        self.ae(put_ref(s, id=iid), (iid, ('ENOENT', f'i={iid}')))
-        self.ae(s.grman.image_count, 0)
-        self.assertEqual(s.grman.disk_cache.total_size, 0)
-
-        # test delete but not free
-        s.reset()
-        iid = 9999999
-        self.ae(put_image(s, cw, ch, id=iid), (iid, 'OK'))
-        self.ae(put_ref(s, id=iid), (iid, ('OK', f'i={iid}')))
-        self.ae(put_image(s, cw, ch, id=iid + 1), (iid + 1, 'OK'))
-        self.ae(put_ref(s, id=iid + 1), (iid + 1, ('OK', f'i={iid + 1}')))
-        delete('i', i=iid)
-        self.ae(s.grman.image_count, 2)
-        delete('I', i=iid + 1)
-        self.ae(s.grman.image_count, 1)
-
-    def test_animation_frame_delete_dependents(self):
+    def test_animation_frame_delete_respects_cache_quota(self):
         s = self.create_screen()
         g = s.grman
         li = make_send_command(s)
 
         def t(**kw):
             self.assertEqual(li(**kw).code, 'OK')
-
-        def load_frames():
-            t(a='t')
-            for i in '234':
-                t(payload=i * 36)
-
-        # Preserve the successor display
-        load_frames()
-        self.assertIsNone(li(a='a', i=1, c=3))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['displayed_frame_id'], img['extra_frames'][1]['id'])
-        successor = img['extra_frames'][2]['id']
-        self.assertIsNone(li(a='d', d='f', i=1, r=3))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['current_frame_index'], 2)
-        self.assertEqual(img['displayed_frame_id'], successor)
-        self.assertEqual([f['data'] for f in img['extra_frames']], [b'2' * 36, b'4' * 36])
-        s.reset()
-
-        # Preserve the root successor display
-        load_frames()
-        successor = g.image_for_client_id(1)['extra_frames'][0]['id']
-        self.assertIsNone(li(a='a', i=1, c=1))
-        self.assertIsNone(li(a='d', d='f', i=1, r=1))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['current_frame_index'], 0)
-        self.assertEqual(img['displayed_frame_id'], successor)
-        s.reset()
-
-        # Preserve the last frame display
-        load_frames()
-        self.assertIsNone(li(a='a', i=1, c=4))
-        self.assertIsNone(li(a='d', d='f', i=1, r=4))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['current_frame_index'], 2)
-        self.assertEqual(img['displayed_frame_id'], img['extra_frames'][1]['id'])
-        s.reset()
-
-        # Preserve dependent pixels
-        t(a='t')
-        t(payload='2' * 36)
-        t(payload='4' * 12, c=2, s=2, v=2)
-        expected = b'444444222222444444222222222222222222'
-        self.assertEqual(g.image_for_client_id(1)['extra_frames'][1]['data'], expected)
-        self.assertIsNone(li(a='d', d='f', i=1, r=2))
-        img = g.image_for_client_id(1)
-        self.assertEqual(len(img['extra_frames']), 1)
-        self.assertEqual(img['extra_frames'][0]['data'], expected)
-        s.reset()
-
-        # Preserve root dependents
-        t(a='t')
-        t(payload='4' * 12, c=1, s=2, v=2)
-        expected = g.image_for_client_id(1)['extra_frames'][0]['data']
-        self.assertIsNone(li(a='d', d='f', i=1, r=1))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['data'], expected)
-        self.assertFalse(img['extra_frames'])
-        s.reset()
-        self.assertEqual(g.disk_cache.total_size, 0)
 
         # Respect the cache quota
         g.storage_limit = 36 * 2
@@ -2043,196 +1428,6 @@ class TestGraphics(BaseTest):
         self.assertEqual([f['data'] for f in after['extra_frames']], [f['data'] for f in before['extra_frames']])
         s.reset()
         self.assertEqual(g.disk_cache.total_size, 0)
-
-    def test_animation_frame_loading(self):
-        s = self.create_screen()
-        g = s.grman
-        li = make_send_command(s)
-
-        def t(code='OK', image_id=1, frame_number=2, **kw):
-            res = li(**kw)
-            if code is not None:
-                self.assertEqual(code, res.code, f'{code} != {res.code}: {res.msg}')
-            if image_id is not None:
-                self.assertEqual(image_id, res.image_id)
-            if frame_number is not None:
-                self.assertEqual(frame_number, res.frame_number)
-
-        # test error on send frame for non-existent image
-        self.assertEqual(li().code, 'ENOENT')
-
-        # create image
-        self.assertEqual(li(a='t').code, 'OK')
-        self.assertEqual(g.disk_cache.total_size, 36)
-
-        # simple new frame (width=4, height=3)
-        self.assertIsNone(li(payload='2' * 12, z=77, m=1))
-        self.assertIsNone(li(payload='2' * 12, z=77, m=1))
-        t(payload='2' * 12, z=77)
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': b'2' * 36},))
-        # test editing a frame
-        t(payload='3' * 36, r=2)
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': b'3' * 36},))
-        # test editing part of a frame
-        t(payload='4' * 12, r=2, s=2, v=2)
-        img = g.image_for_client_id(1)
-
-        def expand(*rows):
-            ans = []
-            for r in rows:
-                ans.append(''.join(x * 3 for x in str(r)))
-            return ''.join(ans).encode('ascii')
-
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': expand(4433, 4433, 3333)},))
-        t(payload='5' * 12, r=2, s=2, v=2, x=1, y=1)
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': expand(4433, 4553, 3553)},))
-        t(payload='3' * 36, r=2)
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': b'3' * 36},))
-        # the composition mode for frame edits must be controlled by the X key,
-        # with fully transparent pixels being a no-op unless X=1 (issue #10379)
-        transparent = b'\x00' * 48
-        t(payload=transparent, r=2, f=32)
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': b'3' * 36},))
-        t(payload=transparent, r=2, f=32, C=1)
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': b'3' * 36},))
-        t(payload=transparent, r=2, f=32, X=1)
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': b'\x00' * 36},))
-        t(payload='3' * 36, r=2)
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': b'3' * 36},))
-        # test loading from previous frame
-        t(payload='4' * 12, c=2, s=2, v=2, z=101, frame_number=3)
-        img = g.image_for_client_id(1)
-        self.assertEqual(
-            img['extra_frames'],
-            (
-                {'gap': 77, 'id': 2, 'data': b'3' * 36},
-                {'gap': 101, 'id': 3, 'data': b'444444333333444444333333333333333333'},
-            ),
-        )
-        # test changing gaps
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['root_frame_gap'], 0)
-        self.assertIsNone(li(a='a', i=1, r=1, z=13))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['root_frame_gap'], 13)
-        self.assertIsNone(li(a='a', i=1, r=2, z=43))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['extra_frames'][0]['gap'], 43)
-        # test changing current frame
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['current_frame_index'], 0)
-        self.assertIsNone(li(a='a', i=1, c=2))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['current_frame_index'], 1)
-
-        # test delete of frames
-        t(payload='5' * 36, frame_number=4)
-        img = g.image_for_client_id(1)
-        self.assertEqual(
-            img['extra_frames'],
-            (
-                {'gap': 43, 'id': 2, 'data': b'3' * 36},
-                {'gap': 101, 'id': 3, 'data': b'444444333333444444333333333333333333'},
-                {'gap': 40, 'id': 4, 'data': b'5' * 36},
-            ),
-        )
-        self.assertEqual(img['current_frame_index'], 1)
-        self.assertIsNone(li(a='d', d='f', i=1, r=1))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['current_frame_index'], 0)
-        self.assertEqual(img['data'], b'3' * 36)
-        self.assertEqual(
-            img['extra_frames'],
-            (
-                {'gap': 101, 'id': 3, 'data': b'444444333333444444333333333333333333'},
-                {'gap': 40, 'id': 4, 'data': b'5' * 36},
-            ),
-        )
-        self.assertIsNone(li(a='a', i=1, c=3))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['current_frame_index'], 2)
-        self.assertIsNone(li(a='d', d='f', i=1, r=2))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['current_frame_index'], 1)
-        self.assertEqual(img['data'], b'3' * 36)
-        self.assertEqual(img['extra_frames'], ({'gap': 40, 'id': 4, 'data': b'5' * 36},))
-        self.assertIsNone(li(a='d', d='f', i=1))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['current_frame_index'], 0)
-        self.assertEqual(img['data'], b'5' * 36)
-        self.assertFalse(img['extra_frames'])
-        self.assertIsNone(li(a='d', d='f', i=1))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['data'], b'5' * 36)
-        self.ae(g.image_count, 1)
-        self.assertIsNone(li(a='d', d='F', i=1))
-        self.ae(g.image_count, 0)
-        self.assertEqual(g.disk_cache.total_size, 0)
-
-        # test frame composition
-        self.assertEqual(li(a='t').code, 'OK')
-        self.assertEqual(g.disk_cache.total_size, 36)
-        t(payload='2' * 36)
-        t(payload='3' * 36, frame_number=3)
-        img = g.image_for_client_id(1)
-        self.assertEqual(
-            img['extra_frames'],
-            (
-                {'gap': 40, 'id': 2, 'data': b'2' * 36},
-                {'gap': 40, 'id': 3, 'data': b'3' * 36},
-            ),
-        )
-        self.assertEqual(li(a='c', i=11).code, 'ENOENT')
-        self.assertEqual(li(a='c', i=1, r=1, c=2).code, 'OK')
-        img = g.image_for_client_id(1)
-        self.assertEqual(
-            img['extra_frames'],
-            (
-                {'gap': 40, 'id': 2, 'data': b'abcdefghijkl' * 3},
-                {'gap': 40, 'id': 3, 'data': b'3' * 36},
-            ),
-        )
-        self.assertEqual(li(a='c', i=1, r=2, c=3, w=1, h=2, x=1, y=1).code, 'OK')
-        img = g.image_for_client_id(1)
-        self.assertEqual(
-            img['extra_frames'],
-            (
-                {'gap': 40, 'id': 2, 'data': b'abcdefghijkl' * 3},
-                {'gap': 40, 'id': 3, 'data': b'3' * 12 + (b'333abc' + b'3' * 6) * 2},
-            ),
-        )
-
-        # Composing into a frame materializes it as a full frame. Its pixel
-        # format metadata must be updated to match the coalesced frame data.
-        rgba_screen = self.create_screen()
-        rgba_grman = rgba_screen.grman
-        rgba_li = make_send_command(rgba_screen)
-        self.assertEqual(rgba_li(payload=b'\0' * 48, a='t', f=32).code, 'OK')
-        self.assertEqual(rgba_li(payload=b'R' * 12, c=1, s=2, v=2, f=24).code, 'OK')
-        frame_before_composition = rgba_grman.image_for_client_id(1)['extra_frames'][0]['data']
-        self.assertEqual(len(frame_before_composition), 48)
-        self.assertEqual(rgba_li(payload=b'', a='c', f=0, s=0, v=0, r=1, c=2, w=1, h=1, x=3, y=2).code, 'OK')
-        frame_after_composition = rgba_grman.image_for_client_id(1)['extra_frames'][0]['data']
-        self.assertEqual(frame_after_composition, frame_before_composition)
-
-        # Test that compose commands with offset values that would overflow a 32-bit
-        # unsigned integer are correctly rejected with EINVAL instead of crashing.
-        # In the old code, UINT32_MAX + img->width wrapped around as uint32_t to a
-        # small value that bypassed the bounds check, causing a crash (fix: e9661f0).
-        for offset_param in ('x', 'y', 'X', 'Y'):
-            self.assertEqual(
-                li(payload=b'', a='c', i=1, r=1, c=2, s=0, v=0, f=0, **{offset_param: 0xFFFFFFFF}).code,
-                'EINVAL',
-                f'Expected EINVAL for overflow in compose offset parameter {offset_param!r}',
-            )
 
     def test_graphics_compose_canvas_bounds(self):
         from kitty.fast_data_types import create_canvas
@@ -2266,7 +1461,8 @@ class TestGraphics(BaseTest):
 
     def test_animation_frame_long_reference_chain(self):
         # A new frame based on another frame with a long/large reference chain is
-        # stored as a fully coalesced key frame rather than as a delta
+        # stored as a fully coalesced key frame rather than as a delta. The frames
+        # are tested in graphics_tests.json, this is the size of the stored data.
         s = self.create_screen()
         g = s.grman
         li = make_send_command(s)
@@ -2274,111 +1470,14 @@ class TestGraphics(BaseTest):
         self.assertEqual(g.disk_cache.total_size, 36)
 
         # frame 2 is a delta on top of the root frame
-        self.assertEqual(li(payload='2' * 36, c=1).frame_number, 2)
+        self.assertEqual(li(payload='2' * 36, c=1).code, 'OK')
         self.assertEqual(g.disk_cache.total_size, 72)
 
         # frame 3 is based on frame 2, whose reference chain is now large enough
         # that frame 3 must be coalesced into a full key frame
-        self.assertEqual(li(payload='4' * 12, c=2, s=2, v=2).frame_number, 3)
-        img = g.image_for_client_id(1)
-        self.assertEqual(
-            img['extra_frames'],
-            (
-                {'gap': 40, 'id': 2, 'data': b'2' * 36},
-                {'gap': 40, 'id': 3, 'data': b'444444222222' * 2 + b'2' * 12},
-            ),
-        )
+        self.assertEqual(li(payload='4' * 12, c=2, s=2, v=2).code, 'OK')
         # a full 36 byte key frame, not a 12 byte delta
         self.assertEqual(g.disk_cache.total_size, 108)
-
-    def test_animation_frame_chunked_loading(self):
-        # continuation chunks of a chunked a=f transmission carry only the m key,
-        # they must be routed to the frame load handler, not the add handler
-        s = self.create_screen()
-        g = s.grman
-        li = make_send_command(s)
-        self.assertEqual(li(a='t').code, 'OK')
-
-        def chunked(payload, last_payload, cont='', **kw):
-            self.assertIsNone(li(payload=payload, m=1, **kw))
-            self.assertFalse(send_command(s, cont + 'm=1', payload))
-            return parse_full_response(send_command(s, cont + 'm=0', last_payload))
-
-        # create a new frame with continuation chunks
-        res = chunked('2' * 12, '2' * 12, z=77)
-        self.assertEqual((res.code, res.image_id, res.frame_number), ('OK', 1, 2))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['data'], b'abcdefghijkl' * 3)  # root frame must be untouched
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': b'2' * 36},))
-        # edit an existing frame with continuation chunks, r= is only present
-        # in the start command
-        res = chunked('3' * 12, '3' * 12, r=2)
-        self.assertEqual((res.code, res.image_id, res.frame_number), ('OK', 1, 2))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': b'3' * 36},))
-        # the documented form of continuation chunks for frame data, a=f
-        # without an image id, must also get a response identifying the image
-        res = chunked('4' * 12, '4' * 12, cont='a=f,')
-        self.assertEqual((res.code, res.image_id, res.frame_number), ('OK', 1, 3))
-        res = chunked('5' * 12, '5' * 12, cont='a=f,', r=3)
-        self.assertEqual((res.code, res.image_id, res.frame_number), ('OK', 1, 3))
-        img = g.image_for_client_id(1)
-        self.assertEqual(img['data'], b'abcdefghijkl' * 3)
-        self.assertEqual(img['extra_frames'], ({'gap': 77, 'id': 2, 'data': b'3' * 36}, {'gap': 40, 'id': 3, 'data': b'5' * 36}))
-        # repeating the image id in continuation chunks works as well
-        res = chunked('6' * 12, '6' * 12, cont='a=f,i=1,', r=3)
-        self.assertEqual((res.code, res.image_id, res.frame_number), ('OK', 1, 3))
-        # with q=1 success is not reported but failure is
-        self.assertIsNone(chunked('7' * 12, '7' * 12, cont='a=f,', q=1))
-        self.assertIsNone(li(payload='8' * 12, m=1, q=1))
-        res = parse_full_response(send_command(s, 'a=f,m=0'))
-        self.assertEqual((res.code, res.image_id), ('ENODATA', 1))
-        # with q=2 failure is not reported either
-        self.assertIsNone(li(payload='8' * 12, m=1, q=2))
-        self.assertIsNone(parse_full_response(send_command(s, 'a=f,m=0')))
-
-    def test_graphics_quota_enforcement(self):
-        s = self.create_screen()
-        g = s.grman
-        g.storage_limit = 36 * 2
-        li = make_send_command(s)
-        # test quota for simple images
-        self.assertEqual(li(a='T').code, 'OK')
-        self.assertEqual(li(a='T', i=2).code, 'OK')
-        self.assertEqual(g.disk_cache.total_size, g.storage_limit)
-        self.assertEqual(g.image_count, 2)
-        self.assertEqual(li(a='T', i=3).code, 'OK')
-        self.assertEqual(g.disk_cache.total_size, g.storage_limit)
-        self.assertEqual(g.image_count, 2)
-        # test quota for frames
-        for i in range(8):
-            self.assertEqual(li(payload=f'{i}' * 36, i=2).code, 'OK')
-        self.assertEqual(li(payload='x' * 36, i=2).code, 'ENOSPC')
-        # test editing should not trigger quota
-        self.assertEqual(li(payload='4' * 12, r=2, s=2, v=2, i=2).code, 'OK')
-
-        s.reset()
-        self.ae(g.image_count, 0)
-        self.assertEqual(g.disk_cache.total_size, 0)
-
-    def test_transient_image_preferential_eviction(self):
-        # Transient images should be evicted before non-transient ones when
-        # the storage quota is exceeded, regardless of insertion order.
-        s = self.create_screen()
-        g = s.grman
-        g.storage_limit = 36 * 2
-        li = make_send_command(s)
-        # Load a non-transient image first (older atime) and a transient image second.
-        self.assertEqual(li(a='T', i=1).code, 'OK')
-        self.assertEqual(li(a='T', i=2, N=1).code, 'OK')
-        self.assertEqual(g.image_count, 2)
-        # Adding a third image triggers the quota; the transient image (i=2) must be
-        # evicted first even though the non-transient image (i=1) is older.
-        self.assertEqual(li(a='T', i=3).code, 'OK')
-        self.assertEqual(g.image_count, 2)
-        self.assertIsNone(g.image_for_client_id(2), 'transient image should have been evicted')
-        self.assertIsNotNone(g.image_for_client_id(1), 'non-transient image should survive')
-        self.assertIsNotNone(g.image_for_client_id(3), 'newly added image should survive')
 
     @unittest.skipIf(Image is None, 'PIL not available, skipping PNG tests')
     def test_cached_rgba_conversion(self):

@@ -116,6 +116,15 @@ size_t
 ringbuf_findchr(const struct ringbuf_t *rb, int c, size_t offset);
 
 /*
+ * Find the last occurrence of the nonempty string s that starts at or after
+ * the logical offset min_offset from the tail. Return its logical offset
+ * from the tail, or the number of bytes used if there is no such occurrence.
+ * Only the bytes from min_offset on are searched.
+ */
+size_t
+ringbuf_find_last(const struct ringbuf_t *rb, const char *s, size_t min_offset);
+
+/*
  * Beginning at ring buffer dst's head pointer, fill the ring buffer
  * with a repeating sequence of len bytes, each of value c (converted
  * to an unsigned char). len can be as large as you like, but the

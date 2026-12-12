@@ -3,7 +3,7 @@
 
 import weakref
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import suppress
 from itertools import chain, count
 from math import ceil, sqrt
@@ -65,6 +65,33 @@ def compensatory_padding_away_from_title_bar(geom: WindowGeometry, title_bar_at_
     return geom._replace(top=geom.top + d, bottom=geom.bottom + d, spaces=spaces, compensatory=compensatory)
 
 
+def visual_select_char_rect(geometry: WindowGeometry, cell_width: int, cell_height: int) -> tuple[int, int, int, int] | None:
+    """
+    An area, as (left, top, right, bottom), that contains the character that
+    identifies a window, whose screen is drawn in geometry, when selecting
+    windows visually, see draw_window_number() in shaders.c. The area is a little
+    larger than the character, as the exact size of the title bar drawn above it
+    and the width of the character depend on the font. None if no character is drawn.
+    """
+    width, height = geometry.right - geometry.left, geometry.bottom - geometry.top
+
+    def size_for(title_bar_height: int) -> int:
+        return min(12 * cell_height, height - title_bar_height - cell_height, width - cell_width)
+
+    # The title bar is one cell tall plus its borders, assume no more than two cells
+    max_title_bar_height = 2 * cell_height if height > (cell_height + 1) * 2 else 0
+    if (size := size_for(0)) < 4:
+        return None
+    # The character is lowest with the tallest title bar and highest without one
+    smallest = max(0, size_for(max_title_bar_height))
+    top = geometry.top + max(0, (height - size) // 2)
+    bottom = geometry.top + max_title_bar_height + max(0, (height - smallest - max_title_bar_height) // 2) + smallest
+    # Characters can be a little wider than they are tall
+    char_width = min(width, size * 5 // 4)
+    left = geometry.left + (width - char_width) // 2
+    return left, top, left + char_width, max(bottom, top + size)
+
+
 class WindowGroup:
     def __init__(self, dock: DockSpec | None = None, dock_scope: DockScope = 'tab', floating: FloatSpec | None = None, float_scope: FloatScope = 'tab') -> None:
         self.windows: list[WindowType] = []
@@ -87,6 +114,10 @@ class WindowGroup:
         # group while it is being moved with the mouse, so that it follows the
         # pointer smoothly rather than jumping a cell at a time, see Tab.move_float_by_pixels()
         self.float_drag_offset: tuple[int, int] = (0, 0)
+        # Set when a floating group that uses the cascade setting is to be moved
+        # by the next layout, if it is placed exactly over another float, see
+        # Layout.cascade_float()
+        self.cascade_pending = False
         # The geometry the layout allocated to this group, includes the area of its docks
         self.allocated_geometry: WindowGeometry | None = None
 
@@ -634,6 +665,7 @@ class WindowList:
             if group.id == self._active_attached_id:
                 self.make_previous_group_active()
         else:
+            group.cascade_pending = True
             self.raise_float(group)
             self._set_active_group(group)
         return True
@@ -787,6 +819,29 @@ class WindowList:
                 if (w := self.id_map.get(g.active_window_id)) is not None:
                     yield num, w
                     num += 1
+
+    def visual_select_chars_covered(self, windows: Iterable[WindowType], cell_width: int, cell_height: int) -> bool:
+        """
+        True if the character that identifies any of the specified windows, when
+        selecting windows visually, would be covered, even partly, by a
+        floating window drawn above it.
+        """
+        floats = [(g, edges) for g in self.iter_float_groups(only_visible=True) if (edges := g.frame_edges()) is not None]
+        if not floats:
+            return False
+        for w in windows:
+            if (r := visual_select_char_rect(w.render_geometry, cell_width, cell_height)) is None:
+                continue
+            group = self.group_for_window(w)
+            # Only the floats drawn after the group of the window can cover it
+            above = floats
+            for i, (g, _) in enumerate(floats):
+                if g is group:
+                    above = floats[i + 1 :]
+                    break
+            if any(r[0] < e[2] and e[0] < r[2] and r[1] < e[3] and e[1] < r[3] for _, e in above):
+                return True
+        return False
 
     def _most_recent_main_group_idx(self) -> int:
         gid_map = {g.id: i for i, g in enumerate(self.groups)}
@@ -983,6 +1038,7 @@ class WindowList:
                 target_group = WindowGroup(floating=floating, float_scope='tab')
                 self.tab_floats.append(target_group)
             make_active = make_active and floating.focusable
+            target_group.cascade_pending = True
         if target_group is None and next_to is not None:
             q = self.id_map[next_to] if isinstance(next_to, int) else next_to
             pos = -1

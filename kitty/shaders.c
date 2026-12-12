@@ -413,10 +413,9 @@ static struct {
     unsigned generation; // incremented every time the end pipeline changes
 } custom_shaders;
 
-static struct {
-    gpu_texture_t texture_id;
-    gpu_render_target_t framebuffer_id;
-} pointer_map_target;
+// The texture the pointer map is computed in, shared by all OS Windows, each of
+// which renders into it with a render target of its own, see OSWindow.pointer_map
+static gpu_texture_t pointer_map_texture = GPU_NULL_HANDLE;
 
 static void
 write_uint_array_to_ubo(void *dest, const uint32_t *src, size_t count, const ArrayInformation *ai) {
@@ -661,11 +660,9 @@ init_custom_programs(void) {
     const bool drop_b = !(custom_shaders.end.textures & (1u << CUSTOM_SHADER_TEXTURE_B));
     if (drop_a) {
         if (global_state.layers_render_texture.texture_a_id) free_texture(&global_state.layers_render_texture.texture_a_id);
-        if (global_state.layers_render_texture.texture_a_fbo_id) free_framebuffer(&global_state.layers_render_texture.texture_a_fbo_id);
     }
     if (drop_b) {
         if (global_state.layers_render_texture.texture_b_id) free_texture(&global_state.layers_render_texture.texture_b_id);
-        if (global_state.layers_render_texture.texture_b_fbo_id) free_framebuffer(&global_state.layers_render_texture.texture_b_fbo_id);
     }
     // persist is per-window and freed lazily in start_os_window_rendering
     for (size_t w = 0; w < global_state.num_os_windows; w++) {
@@ -1488,6 +1485,17 @@ setup_texture_as_render_target(unsigned width, unsigned height, gpu_texture_t *t
             }
         }
     }
+}
+
+// Creates a texture shared by all OS Windows, which render into it with render
+// targets of their own. With OpenGL, render targets belong to the context they
+// are created in, so the one used to check that the texture can be rendered into
+// is not kept.
+static void
+setup_shared_render_texture(unsigned width, unsigned height, gpu_texture_t *texture_id) {
+    gpu_render_target_t framebuffer_id = GPU_NULL_HANDLE;
+    setup_texture_as_render_target(width, height, texture_id, &framebuffer_id);
+    free_framebuffer(&framebuffer_id);
 }
 
 static void
@@ -2904,7 +2912,7 @@ draw_bg_image(OSWindow *os_window, Tab *tab) {
         } break;
     }
     bind_program(BGIMAGE_PROGRAM);
-    // altough we dont use this VO we need to ensure *some* VAO is bound at this point.
+    // although we dont use this VO we need to ensure *some* VAO is bound at this point.
     bind_vertex_array(tab->border_rects.vao_idx);
     param_4f(program_param(BGIMAGE_PROGRAM, "sizes"), vwidth, vheight, iwidth, iheight);
     param_1f(program_param(BGIMAGE_PROGRAM, "tiled"), tiled);
@@ -3084,6 +3092,33 @@ create_render_target_for(gpu_render_target_t *fb, gpu_texture_t texture) {
     if (!*fb) fatal("Failed to create a GPU render target with error: %s", gpu_last_error());
 }
 
+// Frees the render targets of the OS Window, for when its GPU surface was
+// recreated, see recreate_gpu_resources_for_os_window(). Its surface must be
+// current. All of them must be freed before any new ones are created, as with
+// OpenGL a new one can have the same name as a stale one.
+void
+free_render_targets_for_os_window(OSWindow *w) {
+    // These are recreated by start_os_window_rendering() and update_pointer_map()
+    if (w->indirect_output.framebuffer_id) free_framebuffer(&w->indirect_output.framebuffer_id);
+    if (w->indirect_output.extra_fbo_id) free_framebuffer(&w->indirect_output.extra_fbo_id);
+    if (w->indirect_output.fbo_a_id) free_framebuffer(&w->indirect_output.fbo_a_id);
+    if (w->indirect_output.fbo_b_id) free_framebuffer(&w->indirect_output.fbo_b_id);
+    w->indirect_output.attached_texture_generation = 0;
+    w->indirect_output.extra_fbo_generation = 0;
+    w->indirect_output.fbo_a_generation = 0;
+    w->indirect_output.fbo_b_generation = 0;
+    if (w->pointer_map.framebuffer_id) free_framebuffer(&w->pointer_map.framebuffer_id);
+    if (w->persist_fbo_id) free_framebuffer(&w->persist_fbo_id);
+}
+
+// Creates the render targets freed by free_render_targets_for_os_window()
+// that are not created when needed
+void
+create_render_targets_for_os_window(OSWindow *w) {
+    // Keeps the contents of the persist texture, which are drawn by custom shaders
+    if (w->persist_texture_id) create_render_target_for(&w->persist_fbo_id, w->persist_texture_id);
+}
+
 static void
 start_os_window_rendering(OSWindow *os_window, Tab *tab) {
     // note that during live resize rendering is done in layers
@@ -3091,17 +3126,10 @@ start_os_window_rendering(OSWindow *os_window, Tab *tab) {
     if (os_window->needs_layers) {
         // Ensure the global shared texture is large enough for this window
         if (global_state.layers_render_texture.width < os_window->viewport_width || global_state.layers_render_texture.height < os_window->viewport_height) {
-            if (global_state.layers_render_texture.texture_id) free_texture(&global_state.layers_render_texture.texture_id);
-            if (global_state.layers_render_texture.framebuffer_id) free_framebuffer(&global_state.layers_render_texture.framebuffer_id);
-            if (global_state.layers_render_texture.extra_texture_id) free_texture(&global_state.layers_render_texture.extra_texture_id);
-            if (global_state.layers_render_texture.extra_texture_setup_fbo_id) free_framebuffer(&global_state.layers_render_texture.extra_texture_setup_fbo_id);
-            if (global_state.layers_render_texture.texture_a_id) free_texture(&global_state.layers_render_texture.texture_a_id);
-            if (global_state.layers_render_texture.texture_a_fbo_id) free_framebuffer(&global_state.layers_render_texture.texture_a_fbo_id);
-            if (global_state.layers_render_texture.texture_b_id) free_texture(&global_state.layers_render_texture.texture_b_id);
-            if (global_state.layers_render_texture.texture_b_fbo_id) free_framebuffer(&global_state.layers_render_texture.texture_b_fbo_id);
+            free_layers_render_texture();
             unsigned new_w = (unsigned)MAX(global_state.layers_render_texture.width, os_window->viewport_width);
             unsigned new_h = (unsigned)MAX(global_state.layers_render_texture.height, os_window->viewport_height);
-            setup_texture_as_render_target(new_w, new_h, &global_state.layers_render_texture.texture_id, &global_state.layers_render_texture.framebuffer_id);
+            setup_shared_render_texture(new_w, new_h, &global_state.layers_render_texture.texture_id);
             global_state.layers_render_texture.width = (int)new_w;
             global_state.layers_render_texture.height = (int)new_h;
             global_state.layers_render_texture.texture_generation++;
@@ -3115,11 +3143,10 @@ start_os_window_rendering(OSWindow *os_window, Tab *tab) {
         if (custom_shaders.end.num_groups > 1) {
             // Lazily create the global shared extra texture (ping-pong target for multi-group end shaders)
             if (!global_state.layers_render_texture.extra_texture_id) {
-                setup_texture_as_render_target(
+                setup_shared_render_texture(
                     (unsigned)global_state.layers_render_texture.width,
                     (unsigned)global_state.layers_render_texture.height,
-                    &global_state.layers_render_texture.extra_texture_id,
-                    &global_state.layers_render_texture.extra_texture_setup_fbo_id);
+                    &global_state.layers_render_texture.extra_texture_id);
             }
             // Create/re-attach per-window extra FBO when generation changes
             if (os_window->indirect_output.extra_fbo_generation != global_state.layers_render_texture.texture_generation) {
@@ -3130,11 +3157,10 @@ start_os_window_rendering(OSWindow *os_window, Tab *tab) {
         // Named texture A: global shared, per-window FBO
         if (custom_shaders.end.textures & (1u << CUSTOM_SHADER_TEXTURE_A)) {
             if (!global_state.layers_render_texture.texture_a_id) {
-                setup_texture_as_render_target(
+                setup_shared_render_texture(
                     (unsigned)global_state.layers_render_texture.width,
                     (unsigned)global_state.layers_render_texture.height,
-                    &global_state.layers_render_texture.texture_a_id,
-                    &global_state.layers_render_texture.texture_a_fbo_id);
+                    &global_state.layers_render_texture.texture_a_id);
             }
             if (os_window->indirect_output.fbo_a_generation != global_state.layers_render_texture.texture_generation) {
                 create_render_target_for(&os_window->indirect_output.fbo_a_id, global_state.layers_render_texture.texture_a_id);
@@ -3146,11 +3172,10 @@ start_os_window_rendering(OSWindow *os_window, Tab *tab) {
         // Named texture B: global shared, per-window FBO
         if (custom_shaders.end.textures & (1u << CUSTOM_SHADER_TEXTURE_B)) {
             if (!global_state.layers_render_texture.texture_b_id) {
-                setup_texture_as_render_target(
+                setup_shared_render_texture(
                     (unsigned)global_state.layers_render_texture.width,
                     (unsigned)global_state.layers_render_texture.height,
-                    &global_state.layers_render_texture.texture_b_id,
-                    &global_state.layers_render_texture.texture_b_fbo_id);
+                    &global_state.layers_render_texture.texture_b_id);
             }
             if (os_window->indirect_output.fbo_b_generation != global_state.layers_render_texture.texture_generation) {
                 create_render_target_for(&os_window->indirect_output.fbo_b_id, global_state.layers_render_texture.texture_b_id);
@@ -3159,24 +3184,55 @@ start_os_window_rendering(OSWindow *os_window, Tab *tab) {
         } else {
             if (os_window->indirect_output.fbo_b_id) free_framebuffer(&os_window->indirect_output.fbo_b_id);
         }
-        // Named texture persist: per-window, recreated when global texture dimensions change
+        // Named texture persist: per-window, grown to fit the largest viewport of this OS Window and
+        // never shrunk, so that its contents survive resizes and shrinking does not reallocate it.
+        // Its contents are anchored at the top left corner, like the viewport.
         if (custom_shaders.end.textures & (1u << CUSTOM_SHADER_TEXTURE_PERSIST)) {
-            if (os_window->persist_texture_generation != global_state.layers_render_texture.texture_generation) {
-                if (os_window->persist_texture_id) free_texture(&os_window->persist_texture_id);
+            const int vw = os_window->viewport_width, vh = os_window->viewport_height;
+            bool needs_clear = vw > os_window->persist_valid_width || vh > os_window->persist_valid_height;
+            if (!os_window->persist_texture_id || os_window->persist_texture_width < vw || os_window->persist_texture_height < vh) {
+                gpu_texture_t old_texture = os_window->persist_texture_id;
+                os_window->persist_texture_id = 0;
                 if (os_window->persist_fbo_id) free_framebuffer(&os_window->persist_fbo_id);
+                if (!old_texture) os_window->persist_valid_width = os_window->persist_valid_height = 0;
+                os_window->persist_texture_width = MAX(os_window->persist_texture_width, vw);
+                os_window->persist_texture_height = MAX(os_window->persist_texture_height, vh);
                 setup_texture_as_render_target(
-                    (unsigned)global_state.layers_render_texture.width,
-                    (unsigned)global_state.layers_render_texture.height,
+                    (unsigned)os_window->persist_texture_width,
+                    (unsigned)os_window->persist_texture_height,
                     &os_window->persist_texture_id,
                     &os_window->persist_fbo_id);
-                os_window->persist_texture_generation = global_state.layers_render_texture.texture_generation;
+                if (old_texture) {
+                    gpu_texture_copy(old_texture, os_window->persist_texture_id);
+                    free_texture(&old_texture);
+                }
+                needs_clear = true;
             }
+            if (needs_clear) {
+                // Only the area covered by the previous viewport holds content written by shaders,
+                // everything else is either undefined or stale from before the OS Window was last
+                // shrunk, so clear it, to make newly exposed areas transparent.
+                const unsigned tw = (unsigned)os_window->persist_texture_width, th = (unsigned)os_window->persist_texture_height;
+                const unsigned pw = (unsigned)MIN(os_window->persist_valid_width, os_window->persist_texture_width);
+                const unsigned ph = (unsigned)MIN(os_window->persist_valid_height, os_window->persist_texture_height);
+                bind_framebuffer_for_output(os_window->persist_fbo_id);
+                if (pw < tw) {
+                    enable_scissor((Viewport){.left = pw, .top = 0, .width = tw - pw, .height = th});
+                    clear_current_framebuffer();
+                }
+                if (ph < th && pw) {
+                    enable_scissor((Viewport){.left = 0, .top = ph, .width = pw, .height = th - ph});
+                    clear_current_framebuffer();
+                }
+                disable_scissor();
+            }
+            os_window->persist_valid_width = vw;
+            os_window->persist_valid_height = vh;
         } else {
-            if (os_window->persist_texture_id) {
-                free_texture(&os_window->persist_texture_id);
-                os_window->persist_texture_generation = 0;
-            }
+            if (os_window->persist_texture_id) free_texture(&os_window->persist_texture_id);
             if (os_window->persist_fbo_id) free_framebuffer(&os_window->persist_fbo_id);
+            os_window->persist_texture_width = os_window->persist_texture_height = 0;
+            os_window->persist_valid_width = os_window->persist_valid_height = 0;
         }
         set_framebuffer_to_use_for_output(os_window->indirect_output.framebuffer_id);
         bind_framebuffer_for_output(0);
@@ -3257,8 +3313,8 @@ update_pointer_map(OSWindow *os_window, int32_t group_loc) {
     // No pointer_map() applies, such as when content moving groups are toggled off, so pointer events are not moved
     if (!groups) return;
     if (!os_window->pointer_map.data && !(os_window->pointer_map.data = malloc(sizeof(float) * 2 * POINTER_MAP_SIZE * POINTER_MAP_SIZE))) return;
-    if (!pointer_map_target.framebuffer_id)
-        setup_texture_as_render_target(POINTER_MAP_SIZE, POINTER_MAP_SIZE, &pointer_map_target.texture_id, &pointer_map_target.framebuffer_id);
+    if (!pointer_map_texture) setup_shared_render_texture(POINTER_MAP_SIZE, POINTER_MAP_SIZE, &pointer_map_texture);
+    if (!os_window->pointer_map.framebuffer_id) create_render_target_for(&os_window->pointer_map.framebuffer_id, pointer_map_texture);
     // The pointer map does not sample any textures, but every sampler must be bound to a valid one
     static const char *const names[] = {"backbuffer", "a", "b", "persist"};
     for (size_t i = 0; i < arraysz(names); i++) {
@@ -3270,7 +3326,7 @@ update_pointer_map(OSWindow *os_window, int32_t group_loc) {
     uint32_t windows_slot;
     if (os_window->shader_windows.texture && try_program_texture_slot(CUSTOM_END_PROGRAM, "kitty_windows", &windows_slot))
         gpu_bind_texture(windows_slot, os_window->shader_windows.texture);
-    bind_framebuffer_for_output(pointer_map_target.framebuffer_id);
+    bind_framebuffer_for_output(os_window->pointer_map.framebuffer_id);
     gpu_set_viewport(0, 0, POINTER_MAP_SIZE, POINTER_MAP_SIZE);
     param_1i(group_loc, -1);
     // Absent when no group with a pointer_map() is turned on and off by events
@@ -3294,10 +3350,9 @@ update_pointer_map(OSWindow *os_window, int32_t group_loc) {
     os_window->pointer_map.groups = groups;
 }
 
-static void
-free_pointer_map_target(void) {
-    if (pointer_map_target.texture_id) free_texture(&pointer_map_target.texture_id);
-    if (pointer_map_target.framebuffer_id) free_framebuffer(&pointer_map_target.framebuffer_id);
+void
+free_pointer_map_texture(void) {
+    if (pointer_map_texture) free_texture(&pointer_map_texture);
 }
 
 // The visible windows texture for custom shaders {{{
@@ -4444,9 +4499,18 @@ free_vao(ssize_t vao_idx) {
     remove_vao(vao_idx);
 }
 
+// Frees the GPU objects of the global layers render texture, leaving its size unchanged
+void
+free_layers_render_texture(void) {
+    if (global_state.layers_render_texture.texture_id) free_texture(&global_state.layers_render_texture.texture_id);
+    if (global_state.layers_render_texture.extra_texture_id) free_texture(&global_state.layers_render_texture.extra_texture_id);
+    if (global_state.layers_render_texture.texture_a_id) free_texture(&global_state.layers_render_texture.texture_a_id);
+    if (global_state.layers_render_texture.texture_b_id) free_texture(&global_state.layers_render_texture.texture_b_id);
+}
+
 void
 cleanup_shader_resources_on_terminate(void) {
-    free_pointer_map_target();
+    free_pointer_map_texture();
     if (shader_globals_vao_idx != -1) {
         remove_vao(shader_globals_vao_idx);
         shader_globals_vao_idx = -1;

@@ -28,6 +28,7 @@ BENCHMARK_WINDOW_ID = 1
 PARSING_BENCHMARKS = (
     'ascii',
     'unicode',
+    'indic',
     'scrollback',
     'render',
     'bidi',
@@ -305,11 +306,17 @@ def main() -> None:
         help='After --perf recording, print call-graph hotspots and per-process CPU breakdown to stdout (default: only print path to raw data)',
     )
     p.add_argument(
+        '--engine',
+        choices=('c', 'go-screen', 'go-noop'),
+        default='c',
+        help='What handles the data: the C parser and Screen of kitty, the Go parser and Screen of tools/vt, or the Go parser with a handler that does nothing',
+    )
+    p.add_argument(
         '--repetitions',
         type=int,
         default=None,
         metavar='N',
-        help='Number of repetitions of each benchmark (default: kitten default of 100, for tab_bar it depends on the number of tabs)',
+        help='Number of repetitions of each benchmark (default: kitten default of 500, for tab_bar it depends on the number of tabs)',
     )
     p.add_argument(
         '--compare-with',
@@ -327,6 +334,16 @@ def main() -> None:
             exec_under_perf(perf_exe, print_report=args.perf_report)
             return
 
+    if args.engine != 'c':
+        # The tab_bar benchmark does not use the parser, so the engine has nothing to do with it
+        if 'tab_bar' in args.benchmarks:
+            p.error(f'The tab_bar benchmark cannot be run with --engine {args.engine}, run it with --engine c')
+        if args.compare_with:
+            p.error(f'--compare-with is only for the tab_bar benchmark, which cannot be run with --engine {args.engine}')
+        argv = [kitten_exe(), '__benchmark_vt__', '--engine', args.engine.partition('-')[2]]
+        if args.repetitions is not None:
+            argv.extend(['--repetitions', str(args.repetitions)])
+        os.execv(argv[0], argv + args.benchmarks)
     benchmarks = tuple(args.benchmarks) if args.benchmarks else ALL_BENCHMARKS
     if parsing_benchmarks := tuple(b for b in benchmarks if b in PARSING_BENCHMARKS):
         run_parsing_benchmark(benchmarks=parsing_benchmarks, repetitions=args.repetitions)

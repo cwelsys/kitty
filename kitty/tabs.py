@@ -784,8 +784,10 @@ class Tab:  # {{{
             # the blank areas around them need to be recalculated
             self.relayout()
         else:
-            self.relayout_borders()
+            # The borders depend on which windows are visible, a floating
+            # window is drawn only if the top window in its group is visible
             self.current_layout.update_visibility(self.windows)
+            self.relayout_borders()
 
     def mark_tab_bar_dirty(self) -> None:
         tm = self.tab_manager_ref()
@@ -1098,7 +1100,7 @@ class Tab:  # {{{
             new_spec = spec._replace(height=max(1, min(height + increment, limit)), height_is_percent=False)
         if (new_spec.width, new_spec.height) == (width, height) and not spec.width_is_percent and not spec.height_is_percent:
             return 'Could not resize'
-        group.floating = new_spec
+        group.floating, group.cascade_pending = new_spec, True
         self.relayout()
         return None
 
@@ -1702,11 +1704,13 @@ class Tab:  # {{{
             if f is not None:
                 self.raise_float(f)
 
-    def raise_float(self, group: WindowGroup) -> None:
-        "Raise a floating group above the other floats in its container, see WindowList.raise_float()"
+    def raise_float(self, group: WindowGroup) -> bool:
+        "Raise a floating group above the other floats in its container, see WindowList.raise_float(). Returns True if it was raised."
         if self.windows.raise_float(group):
             self.update_floating_windows()
             self.relayout_borders()
+            return True
+        return False
 
     def get_nth_window(self, n: int) -> Window | None:
         if self.windows:
@@ -1877,7 +1881,9 @@ class Tab:  # {{{
         'win',
         """
         Focus a visible window by pressing the number of the window. Window numbers are displayed
-        over the windows for easy selection in this mode. See :opt:`visual_window_select_characters`.
+        over the windows for easy selection in this mode. When a number would be covered by
+        a floating window, or a window would have no number, the window is chosen from a
+        list of window titles instead. See :opt:`visual_window_select_characters`.
         """,
     )
     def focus_visible_window(self) -> None:
@@ -1923,6 +1929,58 @@ class Tab:  # {{{
                 self.windows.set_active_group(g.id)
                 break
 
+    def visual_select_chars_covered(self, windows: Iterable[Window]) -> bool:
+        "True if floating windows cover the character of any of the windows when selecting windows visually, see WindowList.visual_select_chars_covered()"
+        cw, ch = cell_size_for_window(self.os_window_id)
+        return self.windows.visual_select_chars_covered(windows, cw, ch)
+
+    def focus_nth_next_float(self, delta: int) -> bool:
+        """
+        Focus and raise the floating window delta places after the focused one,
+        in the order they were added to the tab, wrapping around. When no floating window has the
+        focus, focus the first one for a positive delta and the last one
+        otherwise. Only visible floating windows that can be focused count.
+        Returns True if the focus or the stacking order changed.
+        """
+        floats = sorted((g for g in self.windows.iter_float_groups(only_visible=True) if g.focusable), key=lambda g: g.id)
+        if not floats:
+            return False
+        if (active := self.windows.active_float) is not None and active in floats:
+            target = floats[(floats.index(active) + delta) % len(floats)]
+        else:
+            target = floats[0 if delta > 0 else -1]
+        if self.windows.focus_blocked_by_modal(target):
+            return False
+        changed = self.windows.set_active_group(target.id)
+        # Focusing does not raise a float that already has the focus
+        return self.raise_float(target) or changed
+
+    @ac(
+        'win',
+        """
+        Focus the next floating window in the tab
+
+        Cycles through the visible floating windows that can be focused, in the
+        order they were added to the tab, raising each one. When no floating window has
+        the focus, focuses the first one. See :ref:`floats`.
+        """,
+    )
+    def next_float(self) -> None:
+        self.focus_nth_next_float(1)
+
+    @ac(
+        'win',
+        """
+        Focus the previous floating window in the tab
+
+        Cycles through the visible floating windows that can be focused, in the
+        reverse of the order they were added to the tab, raising each one. When no
+        floating window has the focus, focuses the last one. See :ref:`floats`.
+        """,
+    )
+    def previous_float(self) -> None:
+        self.focus_nth_next_float(-1)
+
     def set_float_spec(self, window: Window, spec: FloatSpec) -> bool:
         """
         Change the placement and appearance of a floating window. Showing it
@@ -1932,6 +1990,8 @@ class Tab:  # {{{
         if (group := self.windows.float_for_window_id(window.id)) is None or (current := group.floating) is None or spec == current:
             return False
         group.floating = spec._replace(hidden=current.hidden, modal=current.modal)
+        if spec.placement != current.placement:
+            group.cascade_pending = True
         if not spec.focusable and self.windows.active_float is group:
             # A window that can no longer be focused gives the focus back
             self.windows.make_previous_group_active()
