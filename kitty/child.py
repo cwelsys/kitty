@@ -7,7 +7,6 @@ import termios
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from functools import cached_property
 from itertools import count
 from time import monotonic
 from typing import TYPE_CHECKING, Any, DefaultDict, NamedTuple, Optional, TypedDict
@@ -32,7 +31,6 @@ if is_macos:
     from kitty.fast_data_types import memory_of_process as _memory_of_process
     from kitty.fast_data_types import ppid_of_process as _ppid_of_process
     from kitty.fast_data_types import process_group_map as _process_group_map
-    from kitty.fast_data_types import tty_foreground_process_group
 
     def cwd_of_process(pid: int) -> str:
         # The underlying code on macos returns a path with symlinks resolved
@@ -146,11 +144,6 @@ else:
 
     def abspath_of_exe(pid: int) -> str:
         return os.path.realpath(f'/proc/{pid}/exe', strict=True)
-
-    def tty_foreground_process_group(pid: int) -> int:
-        with open(f'/proc/{pid}/stat', 'rb') as f:
-            raw = f.read().decode('utf-8', 'replace')
-        return int(raw.rpartition(')')[2].split()[5])
 
     @run_once
     def proc_children_supported() -> bool:
@@ -490,11 +483,9 @@ class Child:
         remote_control_fd: int = -1,
         hold_after_ssh: bool = False,
         startup_command_via_shell_integration: Sequence[str] | str = (),
-        persist_session: str = '',
         launch_request: Optional['LaunchRequest'] = None,
         expand_cwd: bool = True,
     ):
-        self.persist_session = persist_session
         self.is_clone_launch = is_clone_launch
         self.launch_request = launch_request
         self.id = next(child_counter)
@@ -799,41 +790,12 @@ class Child:
             ans['cwd'] = cwd_of_process(pid) or None
         return ans
 
-    @cached_property
-    def persist_root_pid(self) -> int:
-        "Pid of the process zmx started for this window's session, else 0. Failure is cached too: this is on the tab bar redraw path"
-        from .persist import parse_session_pid
-
-        if not self.persist_session or not (exe := which('zmx')):
-            return 0
-        try:
-            import subprocess
-
-            cp = subprocess.run([exe, 'list', '--where', f'name={self.persist_session}'], capture_output=True, timeout=2, encoding='utf-8', errors='replace')
-        except Exception as err:
-            log_error(f'kitty: could not resolve zmx session {self.persist_session}: {err}')
-            return 0
-        return parse_session_pid(cp.stdout, self.persist_session)
-
-    @property
-    def effective_pgrp(self) -> int:
-        "Foreground process group of the pty the program runs on, which for a persisted window is zmx's, not kitty's"
-        with suppress(Exception):
-            if pid := self.persist_root_pid:
-                return tty_foreground_process_group(pid)
-            if self.child_fd is not None:
-                return os.tcgetpgrp(self.child_fd)
-        return -1
-
-    @property
-    def effective_pid(self) -> int | None:
-        "The process to read cwd/environ from: the real program, not the wrapper client"
-        return self.persist_root_pid or self.root_pid
-
     @property
     def foreground_processes(self) -> list[ProcessDesc]:
+        if self.child_fd is None:
+            return []
         try:
-            pgrp = self.effective_pgrp
+            pgrp = os.tcgetpgrp(self.child_fd)
             foreground_processes = processes_in_group(pgrp) if pgrp >= 0 else []
             return [self.process_desc(x) for x in foreground_processes]
         except Exception:
@@ -841,8 +803,10 @@ class Child:
 
     @property
     def background_processes(self) -> list[ProcessDesc]:
+        if self.child_fd is None:
+            return []
         try:
-            foreground_process_group_id = self.effective_pgrp
+            foreground_process_group_id = os.tcgetpgrp(self.child_fd)
             if foreground_process_group_id < 0:
                 return []
             gmap = process_group_map()
@@ -861,7 +825,7 @@ class Child:
     @property
     def cmdline(self) -> list[str]:
         try:
-            pid = self.effective_pid
+            pid = self.root_pid
             assert pid is not None
             return self.cmdline_of_pid(pid) or list(self.argv)
         except Exception:
@@ -878,7 +842,7 @@ class Child:
     @property
     def environ(self) -> dict[str, str]:
         try:
-            pid = self.effective_pid
+            pid = self.root_pid
             assert pid is not None
             return environ_of_process(pid) or self.final_env.copy()
         except Exception:
@@ -887,7 +851,7 @@ class Child:
     @property
     def current_cwd(self) -> str | None:
         with suppress(Exception):
-            pid = self.effective_pid
+            pid = self.root_pid
             assert pid is not None
             return cwd_of_process(pid)
         return None
@@ -976,7 +940,8 @@ class Child:
 
     def get_pid_for_cwd(self, oldest: bool = False) -> int | None:
         with suppress(Exception):
-            pgrp = self.effective_pgrp
+            assert self.child_fd is not None
+            pgrp = os.tcgetpgrp(self.child_fd)
             foreground_processes = processes_in_group(pgrp) if pgrp >= 0 else []
             if foreground_processes:
                 # there is no easy way that I know of to know which process is the
@@ -990,7 +955,7 @@ class Child:
                 # With this script , the foreground process group will contain
                 # both the bash instance running the script and vim.
                 return min(foreground_processes) if oldest else max(foreground_processes)
-        return self.effective_pid
+        return self.root_pid
 
     @property
     def pid_for_cwd(self) -> int | None:
@@ -1022,7 +987,7 @@ class Child:
         if pid is not None:
             with suppress(Exception):
                 return environ_of_process(pid)
-        pid = self.effective_pid
+        pid = self.root_pid
         if pid is not None:
             with suppress(Exception):
                 return environ_of_process(pid)

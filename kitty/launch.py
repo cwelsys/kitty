@@ -359,30 +359,6 @@ Keep the focus on the currently active window instead of switching to the newly
 opened window.
 
 
---persist
-type=bool-set
-Run the child process under a :code:`zmx` session so it survives kitty exiting or
-crashing. Requires :code:`zmx` on PATH; if it is missing the program is launched
-directly and a warning is logged. The session name is recorded on the window as
-the :code:`zmx_session` user variable.
-
-
---no-persist
-type=bool-set
-Do not run the child process under zmx, even when :opt:`persist_windows` is
-enabled. Overrides :option:`--persist <launch --persist>` if both are given.
-
-
---persist-name
-Attach to this specific zmx session name instead of generating one. Implies
-:option:`--persist <launch --persist>`. Sessions named this way are considered
-user-owned and are never automatically killed when their window closes.
-Note that a session's environment is fixed when it is first created, so a
-session re-attached from a later kitty instance still has the original
-:envvar:`KITTY_WINDOW_ID`, :envvar:`KITTY_PID` and :envvar:`KITTY_LISTEN_ON`;
-:program:`kitten @` run inside it will address the kitty that created it.
-
-
 --focus-existing
 A match expression to select an existing window or tab. If a match is found,
 it is focused and nothing new is launched, otherwise the launch proceeds as
@@ -935,7 +911,6 @@ class ForceWindowLaunch:
 
 force_window_launch = ForceWindowLaunch()
 non_window_launch_types = 'background', 'clipboard', 'primary'
-auto_persist_excluded_types = non_window_launch_types + ('overlay', 'overlay-main') + dock_launch_types
 
 
 def dock_spec_from_opts(opts: LaunchCLIOptions) -> DockSpec:
@@ -1150,11 +1125,6 @@ def _launch(
                             x = str(screen.visual_line(screen.lines - 1) or '')
             final_cmd.append(x)
         kw['cmd'] = final_cmd
-    explicit_persist = bool(opts.persist or opts.persist_name)
-    if explicit_persist and opts.type in non_window_launch_types:
-        log_error(f'kitty: ignoring --persist for --type={opts.type}, which creates no window')
-        explicit_persist = False
-    want_persist = not opts.no_persist and (explicit_persist or (get_options().persist_windows and opts.type not in auto_persist_excluded_types))
     if force_window_launch and opts.type not in non_window_launch_types and opts.type not in dock_launch_types and opts.type not in float_launch_types:
         opts.type = 'window'
     if next_to and opts.type in non_window_launch_types:
@@ -1232,11 +1202,6 @@ def _launch(
             tm.host_os_window_docks_in(tab)
             kw['os_window_dock'] = True
         watchers = load_watch_modules(opts.watcher)
-        persist_session, persist_owned = '', False
-        if want_persist:
-            kw['cmd'], persist_session, persist_owned = tab._wrap_in_zmx(
-                kw['cmd'], kw['cwd'], kw['cwd_from'], opts.persist_name or '', auto=not explicit_persist
-            )
         launch_request = LaunchRequest(opts.type, source_window.id if source_window else None, tuple(parse_var(opts.var))) if use_launch_wrapper else None
         with Window.set_ignore_focus_changes_for_new_windows(opts.keep_focus):
             new_window: Window = tab.new_window(
@@ -1245,8 +1210,6 @@ def _launch(
                 is_clone_launch=is_clone_launch,
                 next_to=next_to,
                 startup_command_via_shell_integration=startup_command_via_shell_integration,
-                persist_session=persist_session,
-                persist_owned=persist_owned,
                 restored_scrollback=restored_scrollback,
                 dock_owner=dock_owner,
                 launch_request=launch_request,

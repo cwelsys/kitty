@@ -1367,26 +1367,7 @@ class Boss:
         else:
             window = q or self.active_window
         if window:
-            self.reap_zmx_session(window)
             self.child_monitor.mark_for_close(window.id)
-
-    def reap_zmx_session(self, window: Window) -> None:
-        "Kill the zmx session of a window being deliberately closed. Natural child death ends the session by itself"
-        from .persist import should_reap
-
-        if not should_reap(window.user_vars):
-            return
-        exe = which('zmx')
-        if not exe:
-            log_error('kitty: cannot reap zmx session, zmx not found')
-            return
-        import subprocess
-
-        session = window.user_vars['zmx_session']
-        try:
-            subprocess.Popen([exe, 'kill', session], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        except OSError as err:
-            log_error(f'kitty: failed to reap zmx session {session}: {err}')
 
     @ac('win', 'Close the currently active window')
     def close_window(self) -> None:
@@ -2716,10 +2697,6 @@ class Boss:
         self, os_window_id: int, x: int, y: int, viewport_width: int, viewport_height: int, was_maximized: bool, is_layer_shell: bool
     ) -> None:
         tm = self.os_window_map.pop(os_window_id, None)
-        if tm is not None:
-            for tab in tm:
-                for w in tab:
-                    self.reap_zmx_session(w)
         opts = get_options()
         if not is_layer_shell:
             if opts.remember_window_position and not is_wayland() and not self.os_window_map:
@@ -3882,13 +3859,7 @@ class Boss:
             cmd.append(arg)
         return SpecialWindow(cmd, stdin, cwd_from=cwd_from, launch_request=user_launch_request(launch_type, cwd_from))
 
-    def _new_tab(
-        self,
-        args: SpecialWindowInstance | Iterable[str],
-        cwd_from: CwdRequest | None = None,
-        as_neighbor: bool = False,
-        persist: bool = False,
-    ) -> Tab | None:
+    def _new_tab(self, args: SpecialWindowInstance | Iterable[str], cwd_from: CwdRequest | None = None, as_neighbor: bool = False) -> Tab | None:
         special_window = None
         if isinstance(args, SpecialWindowInstance):
             special_window = args
@@ -3903,7 +3874,7 @@ class Boss:
             os_window_id = self.add_os_window()
             tm = self.os_window_map.get(os_window_id)
         if tm is not None:
-            return tm.new_tab(special_window=special_window, cwd_from=cwd_from, as_neighbor=as_neighbor, persist=persist)
+            return tm.new_tab(special_window=special_window, cwd_from=cwd_from, as_neighbor=as_neighbor)
         return None
 
     def _create_tab(self, args: list[str], cwd_from: CwdRequest | None = None) -> None:
@@ -3911,7 +3882,7 @@ class Boss:
         if args and args[0].startswith('!'):
             as_neighbor = 'neighbor' in args[0][1:].split(',')
             args = args[1:]
-        self._new_tab(args, as_neighbor=as_neighbor, cwd_from=cwd_from, persist=True)
+        self._new_tab(args, as_neighbor=as_neighbor, cwd_from=cwd_from)
 
     @ac('tab', 'Create a new tab')
     def new_tab(self, *args: str) -> None:
@@ -3932,9 +3903,9 @@ class Boss:
             wd = wd.split(os.pathsep) if str_is_multiple_paths else [wd]
         for path in wd:
             special_window = SpecialWindow(None, cwd=path, launch_request=user_launch_request('tab'))
-            self._new_tab(special_window, persist=True)
+            self._new_tab(special_window)
 
-    def _new_window(self, args: list[str], cwd_from: CwdRequest | None = None, persist: bool = False) -> Window | None:
+    def _new_window(self, args: list[str], cwd_from: CwdRequest | None = None) -> Window | None:
         if not self.os_window_map:
             os_window_id = self.add_os_window()
             tm = self.os_window_map.get(os_window_id)
@@ -3952,13 +3923,10 @@ class Boss:
             args = args[1:]
             allow_remote_control = True
         if args:
-            w = tab.new_special_window(
-                self.args_to_special_window(args, cwd_from=cwd_from), location=location, allow_remote_control=allow_remote_control, persist=persist
-            )
+            w = tab.new_special_window(self.args_to_special_window(args, cwd_from=cwd_from), location=location, allow_remote_control=allow_remote_control)
         else:
             w = tab.new_window(
-                cwd_from=cwd_from, location=location, allow_remote_control=allow_remote_control, persist=persist,
-                launch_request=user_launch_request('window', cwd_from),
+                cwd_from=cwd_from, location=location, allow_remote_control=allow_remote_control, launch_request=user_launch_request('window', cwd_from)
             )
         if cwd_from is not None and (sw := cwd_from.window):
             w.created_in_session_name = sw.effective_session_name
@@ -3966,7 +3934,7 @@ class Boss:
 
     @ac('win', 'Create a new window')
     def new_window(self, *args: str) -> None:
-        self._new_window(list(args), persist=True)
+        self._new_window(list(args))
 
     @ac(
         'win',
@@ -3978,7 +3946,7 @@ class Boss:
         w = self.window_for_dispatch or self.active_window_for_cwd
         if w is None:
             return self.new_window(*args)
-        self._new_window(list(args), cwd_from=CwdRequest(w), persist=True)
+        self._new_window(list(args), cwd_from=CwdRequest(w))
 
     @ac(
         'misc',

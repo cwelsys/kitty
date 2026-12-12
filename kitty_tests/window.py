@@ -34,7 +34,7 @@ def make_cwd_window(
 ):
     w = Window.__new__(type('W', (Window,), {'child_is_remote': remote, 'at_prompt': at_prompt, 'root_in_foreground_processes': root_in_fg}))
     w.screen = types.SimpleNamespace(last_reported_cwd=reported)
-    w.child = types.SimpleNamespace(effective_pid=1000, get_pid_for_cwd=lambda oldest=False: fg_pid, get_foreground_exe=lambda oldest=False: fg_exe)
+    w.child = types.SimpleNamespace(root_pid=1000, get_pid_for_cwd=lambda oldest=False: fg_pid, get_foreground_exe=lambda oldest=False: fg_exe)
     w.get_cwd_of_child = lambda oldest=False: heuristic
     w.get_cwd_of_root_child = lambda: root_cwd
     return w

@@ -2684,7 +2684,7 @@ class Window:
 
     def _foreground_is_nested_shell(self, oldest: bool = False) -> bool:
         pid = self.child.get_pid_for_cwd(oldest)
-        if pid is None or pid == self.child.effective_pid:
+        if pid is None or pid == self.child.root_pid:
             return False
         exe = self.child.get_foreground_exe(oldest)
         return bool(exe) and os.path.basename(exe) in known_shell_names()
@@ -2714,7 +2714,7 @@ class Window:
 
     @property
     def root_in_foreground_processes(self) -> bool:
-        q = self.child.effective_pid
+        q = self.child.root_pid
         for p in self.child.foreground_processes:
             if p['pid'] == q:
                 return True

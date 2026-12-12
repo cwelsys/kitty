@@ -35,7 +35,6 @@
 
 #ifdef __APPLE__
 #include <libproc.h>
-#include <sys/sysctl.h>
 #include <xlocale.h>
 
 static PyObject *
@@ -64,18 +63,6 @@ process_group_map(PyObject *self UNUSED, PyObject *args UNUSED) {
         PyTuple_SET_ITEM(ans, i, t);
     }
     return ans;
-}
-
-static PyObject*
-tty_foreground_process_group(PyObject *self UNUSED, PyObject *args) {
-    long pid;
-    if (!PyArg_ParseTuple(args, "l", &pid)) return NULL;
-    struct kinfo_proc kp;
-    size_t len = sizeof(kp);
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
-    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0) return PyErr_SetFromErrno(PyExc_OSError);
-    if (len == 0) { PyErr_Format(PyExc_ValueError, "no process with pid: %ld", pid); return NULL; }
-    return PyLong_FromLong(kp.kp_eproc.e_tpgid);
 }
 #endif
 
@@ -881,7 +868,6 @@ static PyMethodDef module_methods[] = {
 #ifdef __APPLE__
     METHODB(user_cache_dir, METH_NOARGS),
     METHODB(process_group_map, METH_NOARGS),
-    METHODB(tty_foreground_process_group, METH_VARARGS),
 #endif
     {NULL, NULL, 0, NULL} /* Sentinel */
 };

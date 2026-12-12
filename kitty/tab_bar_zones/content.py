@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Collection, Mapping, Sequence
-from functools import lru_cache
 from typing import Any
 
 from ..child import process_holds_tty
@@ -46,7 +45,6 @@ def resolve_title(tab: TabBarData, sticky: bool) -> str:
 
 def clear_caches() -> None:
     _last_titles.clear()
-    _default_shell_name.cache_clear()
 
 
 _INTERPRETERS = {
@@ -61,31 +59,6 @@ _INTERPRETERS = {
     'lua',
     'luajit',
 }
-
-
-_SESSION_WRAPPERS = {'zmx'}
-
-
-def _unwrap_session_cmdline(name: str, cmdline: list[str]) -> list[str] | None:
-    """The argv the wrapper was asked to run, or None if this is not a wrapper.
-
-    `zmx attach <session> [command...]` -- an empty list means no command was
-    given, which is distinct from "not a wrapper" and so is not None.
-    """
-    if name not in _SESSION_WRAPPERS or len(cmdline) < 3:
-        return None
-    return cmdline[3:]
-
-
-@lru_cache(maxsize=1)
-def _default_shell_name() -> str:
-    """Basename of the login shell a bare `zmx attach <name>` spawns for itself."""
-    try:
-        from ..utils import resolved_shell
-
-        return os.path.basename(resolved_shell()[0]).lstrip('-')
-    except Exception:
-        return ''
 
 
 def _proc_name(p: Mapping[str, Any]) -> tuple[str, list[str]]:
@@ -123,13 +96,6 @@ def _icon_exe_candidates(procs: Sequence[Mapping[str, Any]], pgrp: int, proc_var
     leader = next((p for p in procs if p.get('pid') == pgrp), None)
     if leader is not None:
         name, cmdline = _proc_name(leader)
-        wrapped = _unwrap_session_cmdline(name, cmdline)
-        if wrapped is not None:
-            candidates = [proc_var] if proc_var and proc_var not in shells else []
-            inner = os.path.basename(wrapped[0]).lstrip('-') if wrapped and wrapped[0] else _default_shell_name()
-            if inner:
-                candidates.append(inner)
-            return candidates
         if name and name not in shells:
             main = (name, cmdline)
         elif name:

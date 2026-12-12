@@ -114,22 +114,6 @@ class TestTabBarZones(BaseTest):
         self.ae(content._icon_exe_candidates([P(10, 'yazi'), P(20, '/bin/zsh')], 10, 'yazi', tty_pids={20}), ['yazi', 'yazi'])
         self.ae(content._icon_exe_candidates([P(100, '/bin/zsh'), P(200, 'vim')], 100, None, tty_pids={100, 200}), ['vim'])
 
-    def test_icon_exe_candidates_session_wrapper(self):
-        from kitty.tab_bar_zones import content
-
-        def P(pid, *cmd):
-            return {'pid': pid, 'cmdline': list(cmd)}
-
-        self.ae(content._icon_exe_candidates([P(10, 'zmx', 'attach', 'kitty-a3f9', '/bin/zsh')], 10, None), ['zsh'])
-        self.ae(content._icon_exe_candidates([P(10, 'zmx', 'attach', 'kitty-a3f9', '/bin/zsh')], 10, 'nvim'), ['nvim', 'zsh'])
-        self.ae(content._icon_exe_candidates([P(10, 'zmx', 'attach', 'work', 'nvim', 'foo.txt')], 10, None), ['nvim'])
-        self.ae(content._icon_exe_candidates([P(10, '/usr/bin/zmx', 'attach', 'work', '-zsh')], 10, None), ['zsh'])
-        sh = content._default_shell_name()
-        self.assertTrue(sh)
-        self.ae(content._icon_exe_candidates([P(10, 'zmx', 'attach', 'work')], 10, 'lg'), ['lg', sh])
-        self.ae(content._icon_exe_candidates([P(10, 'zmx', 'attach', 'work')], 10, None), [sh])
-        self.ae(content._icon_exe_candidates([P(10, 'zmxctl', 'attach', 'x', 'y')], 10, None), ['zmxctl'])
-
     def test_pick_exe_for_icon(self):
         from kitty.tab_bar_zones import content
         from kitty.tab_bar_zones.config import clear_caches

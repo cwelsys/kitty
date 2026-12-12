@@ -279,7 +279,6 @@ class Tab:  # {{{
         cwd_from: CwdRequest | None = None,
         no_initial_window: bool = False,
         session_name: str = '',
-        persist: bool = False,
     ):
         self.created_in_session_name = session_name
         self.tab_manager_ref = weakref.ref(tab_manager)
@@ -309,9 +308,9 @@ class Tab:  # {{{
             sl = self.enabled_layouts[0]
             self._set_current_layout(sl)
             if special_window is None:
-                self.new_window(cwd_from=cwd_from, persist=persist, launch_request=user_launch_request('tab', cwd_from))
+                self.new_window(cwd_from=cwd_from, launch_request=user_launch_request('tab', cwd_from))
             else:
-                self.new_special_window(special_window, persist=persist)
+                self.new_special_window(special_window)
         else:
             if session_tab.cwd:
                 self.cwd, self.cwd_is_expanded = session_tab.cwd, True
@@ -471,7 +470,7 @@ class Tab:  # {{{
             launched_window: Window | None = None
             is_saved_overlay = False
             if isinstance(spec, SpecialWindowInstance):
-                launched_window = self.new_special_window(spec, persist=True)
+                launched_window = self.new_special_window(spec)
                 if launched_window is not None:
                     launched_window.created_in_session_name = self.created_in_session_name
             else:
@@ -1253,7 +1252,6 @@ class Tab:  # {{{
         remote_control_fd: int = -1,
         hold_after_ssh: bool = False,
         startup_command_via_shell_integration: Sequence[str] | str = (),
-        persist_session: str = '',
         launch_request: LaunchRequest | None = None,
         expand_cwd: bool = True,
     ) -> Child:
@@ -1318,7 +1316,6 @@ class Tab:  # {{{
             remote_control_fd=remote_control_fd,
             hold_after_ssh=hold_after_ssh,
             startup_command_via_shell_integration=startup_command_via_shell_integration,
-            persist_session=persist_session,
             launch_request=launch_request,
             expand_cwd=expand_cwd,
         )
@@ -1360,27 +1357,6 @@ class Tab:  # {{{
         self.mark_tab_bar_dirty()
         self.relayout()
 
-    def _wrap_in_zmx(
-        self, cmd: list[str] | None, cwd: str | None, cwd_from: CwdRequest | None, name: str = '', auto: bool = True
-    ) -> tuple[list[str] | None, str, bool]:
-        "Returns (cmd, session_name, kitty_owns_session). A missing zmx must never cost the user a window"
-        if auto:
-            from .fast_data_types import get_os_window_size
-
-            sz = get_os_window_size(self.os_window_id)
-            # panels are excluded: zmx clears the screen and resets modes on attach
-            if not get_options().persist_windows or bool(sz and sz['is_layer_shell']):
-                return cmd, '', False
-        if not which('zmx'):
-            log_error('kitty: zmx not found on PATH; launching directly')
-            return cmd, '', False
-        owned = not name
-        if owned:
-            from .persist import make_session_name
-
-            name = make_session_name(cwd or (cwd_from.cwd_of_child if cwd_from else '') or os.path.abspath(self.cwd or '.'))
-        return ['zmx', 'attach', name, *(cmd or ())], name, owned
-
     def new_window(
         self,
         use_shell: bool = True,
@@ -1406,9 +1382,6 @@ class Tab:  # {{{
         next_to: Window | None = None,
         hold_after_ssh: bool = False,
         startup_command_via_shell_integration: Sequence[str] | str = (),
-        persist: bool = False,
-        persist_session: str = '',
-        persist_owned: bool = False,
         dock: DockSpec | None = None,
         dock_owner: WindowGroup | None = None,
         restored_scrollback: bytes = b'',
@@ -1429,8 +1402,6 @@ class Tab:  # {{{
         is made modal only once all the windows of the session are created, see
         startup().
         """
-        if persist:
-            cmd, persist_session, persist_owned = self._wrap_in_zmx(cmd, cwd, cwd_from)
         cs = WindowCreationSpec(
             use_shell=use_shell,
             cmd=cmd,
@@ -1465,7 +1436,6 @@ class Tab:  # {{{
             remote_control_fd=remote_control_fd,
             hold_after_ssh=hold_after_ssh,
             startup_command_via_shell_integration=startup_command_via_shell_integration,
-            persist_session=persist_session,
             launch_request=launch_request,
             expand_cwd=expand_cwd,
         )
@@ -1480,9 +1450,6 @@ class Tab:  # {{{
             remote_control_passwords=remote_control_passwords,
         )
         window.creation_spec = cs
-        if persist_session:
-            window.set_user_var('zmx_session', persist_session)
-            window.set_user_var('zmx_owned', '1' if persist_owned else '0')
         window.restored_scrollback = restored_scrollback
         # Before adding the window, so that it can take the focus from another modal popup
         self.init_modal_state(window, floating, overlay_for)
@@ -1521,10 +1488,8 @@ class Tab:  # {{{
         floating: FloatSpec | None = None,
         dock_owner: WindowGroup | None = None,
         os_window_dock: bool = False,
-        persist: bool = False,
     ) -> Window:
         return self.new_window(
-            persist=persist,
             use_shell=False,
             cmd=special_window.cmd,
             stdin=special_window.stdin,
@@ -2683,7 +2648,6 @@ class TabManager:  # {{{
         as_neighbor: bool = False,
         empty_tab: bool = False,
         location: str = 'last',
-        persist: bool = False,
         title: str = '',
     ) -> Tab:
         idx = len(self.tabs)
@@ -2698,7 +2662,7 @@ class TabManager:  # {{{
         t = (
             Tab(self, no_initial_window=True, session_name=session_name)
             if empty_tab
-            else Tab(self, special_window=special_window, cwd_from=cwd_from, session_name=session_name, persist=persist)
+            else Tab(self, special_window=special_window, cwd_from=cwd_from, session_name=session_name)
         )
         if not empty_tab and session_name:
             for w in t:
