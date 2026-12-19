@@ -303,7 +303,8 @@ func (self *Readline) move_to_end_of_word(amt uint, traverse_line_breaks bool, i
 	}
 	line := self.input_state.lines[self.input_state.cursor.Y]
 	in_word := false
-	ci := wcswidth.NewCellIterator(line[self.input_state.cursor.X:])
+	start := self.input_state.cursor.X
+	ci := wcswidth.NewCellIterator(line[start:])
 	sz := 0
 
 	for ci.Forward() {
@@ -313,7 +314,7 @@ func (self *Readline) move_to_end_of_word(amt uint, traverse_line_breaks bool, i
 		if current_is_word_char {
 			in_word = true
 		} else if in_word {
-			self.input_state.cursor.X += plen
+			self.input_state.cursor.X = start + plen
 			amt--
 			num_of_words_moved++
 			if amt == 0 {
@@ -342,7 +343,8 @@ func (self *Readline) move_to_start_of_word(amt uint, traverse_line_breaks bool,
 	}
 	line := self.input_state.lines[self.input_state.cursor.Y]
 	in_word := false
-	ci := wcswidth.NewCellIterator(line[:self.input_state.cursor.X]).GotoEnd()
+	start := self.input_state.cursor.X
+	ci := wcswidth.NewCellIterator(line[:start]).GotoEnd()
 	sz := 0
 
 	for ci.Backward() {
@@ -352,7 +354,7 @@ func (self *Readline) move_to_start_of_word(amt uint, traverse_line_breaks bool,
 		if current_is_word_char {
 			in_word = true
 		} else if in_word {
-			self.input_state.cursor.X -= plen
+			self.input_state.cursor.X = start - plen
 			amt--
 			num_of_words_moved++
 			if amt == 0 {
@@ -369,7 +371,7 @@ func (self *Readline) move_to_start_of_word(amt uint, traverse_line_breaks bool,
 		if traverse_line_breaks && self.input_state.cursor.Y > 0 {
 			self.input_state.cursor.Y--
 			self.input_state.cursor.X = len(self.input_state.lines[self.input_state.cursor.Y])
-			num_of_words_moved += self.move_to_start_of_word(amt, traverse_line_breaks, has_word_chars)
+			num_of_words_moved += self.move_to_start_of_word(amt, traverse_line_breaks, is_part_of_word)
 		}
 	}
 	return

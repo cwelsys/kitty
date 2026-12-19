@@ -6,8 +6,9 @@ import (
 )
 
 // Placements of images, deleting them, scrolling them and handling commands. Matches the sections Displaying images,
-// Image lifetime/scrolling and the code of grman_handle_command() of graphics.c. Placements made with Unicode
-// placeholders and the smooth scroll regions are not ported yet. The layers used for drawing are in graphics_layers.go.
+// Image lifetime/scrolling and the code of grman_handle_command() of graphics.c. The layers used for drawing are in
+// graphics_layers.go, the images of Unicode placeholders in graphics_cells.go and the images moving with smooth
+// scroll regions in graphics_smooth_scroll.go.
 
 // The size of a cell in pixels, matches CellPixelSize
 type cell_pixel_size struct{ width, height uint32 }
@@ -217,6 +218,9 @@ func (self *graphics_manager) handle_put_command(g *GraphicsCommand, c *Cursor, 
 		if ref.effective_num_rows != 0 {
 			c.Y += uint(ref.effective_num_rows) - 1
 		}
+	}
+	if self.on_put != nil {
+		self.on_put(img, ref, g)
 	}
 	return img.client_id
 }
@@ -703,6 +707,8 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 		}
 		self.handle_compose_command(g, img)
 		ret = self.finish_command_response(g, true)
+	case 'r':
+		ret = self.handle_read_command(g, payload)
 	default:
 		self.report_error("Unknown graphics command action: %c", action)
 	}

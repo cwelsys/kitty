@@ -1140,74 +1140,13 @@ class TestScreen(BaseTest):
         detect_url(self, scale=2)
 
     def test_detect_url_regex(self):
-        file_ref = r'[[:alnum:]_./-]+\.[[:alnum:]]+:[0-9]+'
-
+        # The rest of this test is detect_url_regex in screen_tests.json
         def screen(*patterns, cols=30, lines=5, scrollback=5):
             return self.create_screen(cols=cols, lines=lines, scrollback=scrollback, options={'detect_url_regex': {p: p for p in patterns}})
 
         def ae(s, expected, x, y=0):
             s.detect_url(x, y)
             self.ae(expected, ''.join(s.text_for_marked_url()))
-
-        s = screen(file_ref)
-        s.draw('see src/foo.py:42 here')
-        for x in range(4, 17):
-            ae(s, 'src/foo.py:42', x)
-        for x in (0, 3, 17, 20, 25):
-            ae(s, '', x)
-        ae(s, '', 5, 1)
-
-        # multiple expressions, the first one to match under the mouse wins
-        s = screen(r'[0-9]+', r'JIRA-[0-9]+', r'[A-Z]+-[0-9]+')
-        s.draw('fix ABC-12 and JIRA-7')
-        ae(s, 'ABC-12', 5)
-        ae(s, 'JIRA-7', 16)
-        ae(s, '12', 9)
-
-        # normal URLs take precedence
-        s = screen(file_ref)
-        s.draw('http://moo.com/x.py:1')
-        ae(s, 'http://moo.com/x.py:1', 16)
-
-        # wide characters before the match must not shift columns
-        s = screen(file_ref)
-        s.draw('世界 foo.py:1 x')
-        ae(s, '', 4)
-        ae(s, 'foo.py:1', 5)
-        ae(s, 'foo.py:1', 12)
-        ae(s, '', 13)
-
-        # matches in soft wrapped lines
-        s = screen(file_ref, cols=10)
-        s.draw('xx aaaa/bbbb/cccc.py:12 yy')
-        for x, y in ((3, 0), (9, 0), (0, 1), (9, 1), (2, 2)):
-            ae(s, 'aaaa/bbbb/cccc.py:12', x, y)
-        ae(s, '', 4, 2)
-        # a wide character wrapped onto the next line leaves an empty cell
-        s = screen('abcd世x', cols=5)
-        s.draw('abcd世x')
-        ae(s, 'abcd世x', 0)
-        ae(s, 'abcd世x', 2, 1)
-        # the number of wrapped lines scanned is limited
-        s = screen('a+', cols=5, lines=12)
-        s.draw('a' * 50)
-        ae(s, 'a' * 20, 0)
-        ae(s, 'a' * 35, 0, 5)
-        ae(s, 'a' * 20, 0, 9)
-        # hard line breaks are not joined
-        s = screen('a+', cols=5)
-        s.draw('aaaaa'), s.carriage_return(), s.linefeed(), s.draw('aa')
-        ae(s, 'aaaaa', 0)
-        ae(s, 'aa', 0, 1)
-
-        # matches in the scrollback when scrolled
-        s = screen(file_ref, lines=3)
-        s.draw('see src/foo.py:42')
-        for i in range(4):
-            s.carriage_return(), s.linefeed(), s.draw(f'line {i}')
-        s.scroll(2, True)
-        ae(s, 'src/foo.py:42', 6)
-        ae(s, '', 0, 1)
 
         # invalid expressions are ignored, with an error logged to stderr by C code
         with tempfile.TemporaryFile() as f:
@@ -1248,6 +1187,36 @@ class TestScreen(BaseTest):
             draw_output(30)
             self.ae(tuple(map(int, lco(which).split())), tuple(range(0, 30)))
 
+    def test_cmd_output_is_latest(self):
+        # Whether the output is that of the last command run, whose cmdline
+        # kitty knows, see Window.cmd_output_title()
+        s = self.create_screen(cols=10, lines=10, scrollback=20)
+
+        def command(name, lines):
+            parse_bytes(s, f'\x1b]133;A\x07$ {name}\r\n\x1b]133;C\x07'.encode())
+            for i in range(lines):
+                s.draw(f'{name}{i}'), s.carriage_return(), s.index()
+
+        def check(*expected):
+            # last run, first on screen, last visited, last non-empty
+            self.ae(tuple(s.cmd_output_is_latest(which) for which in (0, 1, 2, 3)), expected)
+
+        command('a', 2)
+        command('b', 2)
+        parse_bytes(s, b'\x1b]133;A\x07$ ')
+        check(True, False, False, True)
+        # a command with no output, the output shown is that of b, not of c
+        command('c', 0)
+        parse_bytes(s, b'\x1b]133;A\x07$ ')
+        check(False, False, False, False)
+        # a command that is running
+        command('d', 1)
+        check(True, False, False, True)
+        with self.assertRaises(KeyError):
+            s.cmd_output_is_latest(9)
+        parse_bytes(s, b'\x1b[?1049h')
+        check(False, False, False, False)
+
     def test_command_and_alternate_screen_state(self):
         # Used by custom shaders
         s = self.create_screen()
@@ -1285,71 +1254,6 @@ class TestScreen(BaseTest):
         parse_bytes(s, b'\033[?1049l')
         self.assertFalse(s.is_using_alternate_linebuf())
         self.assertGreaterEqual(s.alternate_screen_exited_at, entered)
-
-    def test_pointer_shapes(self):
-        from kitty.window import set_pointer_shape
-
-        s = self.create_screen()
-        c = s.callbacks
-        response = ''
-
-        def cb(data):
-            nonlocal response
-            response = set_pointer_shape(s, str(data, 'utf-8'))
-
-        c.set_pointer_shape = cb
-
-        def send(a):
-            nonlocal response
-            response = ''
-            parse_bytes(s, f'\x1b]22;{a}\x1b\\'.encode())
-            return response
-
-        self.ae(send('?__current__'), '0')
-        self.ae(send('?__default__,__grabbed__,default,ne-resize,crosshair,XXX'), 'text,default,1,1,1,0')
-
-        def t(q, e=None):
-            self.ae(send(q), '')
-            self.ae(send('?__current__'), e)
-
-        t('default', 'default')
-        s.reset()
-        self.ae(send('?__current__'), '0')
-        t('=crosshair', 'crosshair')
-        t('<', '0')
-        t('=crosshair', 'crosshair')
-        t('', '0')
-        t('>help', 'help')
-        t('>wait', 'wait')
-        t('<', 'help')
-        t('<', '0')
-        t('default,help', 'help')
-        t('<', '0')
-        t('>default,help', 'help')
-        t('<', 'default')
-        t('<', '0')
-        t('=left_ptr', 'default')
-        t('=fleur', 'move')
-
-        names = 'alias cell copy crosshair help move wait text pointer progress zoom-in zoom-out e-resize n-resize s-resize w-resize'.split()
-        for which_screen in (0, 1):
-            s.reset()
-            if which_screen:
-                s.toggle_alt_screen()
-            for n in names:
-                s.change_pointer_shape('>', n)
-            for n in reversed(names):
-                self.ae(send('?__current__'), n)
-                s.change_pointer_shape('<', '')
-            self.ae(send('?__current__'), '0')
-            for n in names + ['ne-resize']:
-                s.change_pointer_shape('>', n)
-            for n in reversed(names[1:] + ['ne-resize']):
-                self.ae(send('?__current__'), n)
-                s.change_pointer_shape('<', '')
-            self.ae(send('?__current__'), '0')
-            if which_screen:
-                s.toggle_alt_screen()
 
     def test_dump_lines_continued(self):
         s = self.create_screen(cols=5, lines=3, scrollback=5)
@@ -1474,6 +1378,12 @@ class TestScreen(BaseTest):
         check(14)
         self.assertNotIn('mark1_background', cp.as_dict())
 
+    def test_pty_color_profile(self):
+        with self.create_pty() as pty:
+            parse_bytes(pty.screen, b'\x1b]11;#123456\x07\x1b]11;?\x07')
+            self.ae(pty.screen.color_profile.default_bg, Color(0x12, 0x34, 0x56))
+            self.ae(pty.callbacks.wtcbuf, b'\x1b]11;rgb:1212/3434/5656\x1b\\')
+
     def test_color_profile(self):
         from kitty.fast_data_types import COLOR_LAYER_WINDOW, NULL_COLOR_VALUE, patch_color_profiles
 
@@ -1514,6 +1424,10 @@ class TestScreen(BaseTest):
             'transparent_background_color1=?': False,
             'transparent_background_color1=nonsense': False,
             'nonsense=red': False,
+            # the kitty specific colors can only be queried
+            'url_color=red': False,
+            'url_color': False,
+            'scrollbar_track_color=': False,
         }.items():
             self.ae(color_control(ColorProfile(), 21, payload)[1], changed, payload)
 
@@ -1578,6 +1492,46 @@ class TestScreen(BaseTest):
         d = s.color_profile.as_dict()
         self.ae((d['cursor_text_color'], d['cursor']), (0x123456, 0xABCDEF))
         self.assertNotIn('cursor_text', d)
+
+        # the kitty specific colors, as kitty draws them for the window, which
+        # programs cannot set
+        from kitty.fast_data_types import patch_global_colors
+        from kitty.options.utils import scrollbar_color
+
+        opts = self.set_options(
+            {'url_color': Color(0x12, 0x34, 0x56), 'scrollbar_handle_color': scrollbar_color('foreground'), 'scrollbar_track_color': scrollbar_color('#00ff00')}
+        )
+        s.color_profile.reload_from_opts(opts)
+        kitty_keys = {'url_color': '?', 'scrollbar_handle_color': '?', 'scrollbar_track_color': '?'}
+        q(kitty_keys, {'url_color': Color(0x12, 0x34, 0x56), 'scrollbar_handle_color': s.color_profile.default_fg, 'scrollbar_track_color': Color(0, 255, 0)})
+        q({'url_color': 'red', 'scrollbar_track_color': ''})
+        q({'url_color': '?'}, {'url_color': Color(0x12, 0x34, 0x56)})
+        # the selection background, which is not defined for reverse video selections
+        opts = self.set_options({'scrollbar_handle_color': scrollbar_color('selection_background')})
+        s.color_profile.reload_from_opts(opts)
+        q({'scrollbar_handle_color': '?'}, {'scrollbar_handle_color': s.color_profile.highlight_bg})
+        s.color_profile.highlight_bg = None
+        q({'scrollbar_handle_color': '?'}, {'scrollbar_handle_color': ''})
+        # as changed by set-colors, even without --configured
+        patch_global_colors({'scrollbar_handle_color': scrollbar_color('#0000ff')}, False)
+        q({'scrollbar_handle_color': '?'}, {'scrollbar_handle_color': Color(0, 0, 255)})
+        # the colors of the tab bar, those of the options without a tab bar,
+        # otherwise those it draws, which set-colors changes
+        tab_keys = {'active_tab_foreground': '?', 'active_tab_background': '?', 'inactive_tab_foreground': '?', 'inactive_tab_background': '?'}
+        opts = self.set_options({'active_tab_background': Color(1, 2, 3), 'inactive_tab_foreground': Color(4, 5, 6)})
+        q(
+            tab_keys,
+            {
+                'active_tab_foreground': opts.active_tab_foreground,
+                'active_tab_background': Color(1, 2, 3),
+                'inactive_tab_foreground': Color(4, 5, 6),
+                'inactive_tab_background': opts.inactive_tab_background,
+            },
+        )
+        q({'active_tab_background': 'red', 'inactive_tab_foreground': ''})
+        drawn = {k: Color(i, i, i) for i, k in enumerate(tab_keys)}
+        response, changed = color_control(s.color_profile, 21, 'active_tab_background=?;inactive_tab_foreground=?', lambda: drawn)
+        self.ae((response, changed), ('21;active_tab_background=rgb:01/01/01;inactive_tab_foreground=rgb:02/02/02', False))
 
     def test_color_layers(self):
         from kitty.fast_data_types import COLOR_LAYER_GLOBAL, COLOR_LAYER_OVERRIDE, COLOR_LAYER_WINDOW, patch_color_profiles
@@ -1800,6 +1754,8 @@ class TestScreen(BaseTest):
         boss.args = SimpleNamespace(debug_rendering=False)
         boss.os_window_map = {}
         boss.window_id_map = {w.id: w for w in boss.all_windows}
+        boss.stored_background_image = ''
+        boss.stored_background_image_registered = False
         set_boss(boss)
         self.addCleanup(set_boss, None)
 
@@ -2151,6 +2107,27 @@ class TestScreen(BaseTest):
         s.draw('cd')
         s.cursor.x = 1
         self.ae(s.ime_text_around_cursor(), ('c', 'd'))
+
+    def test_osc_9_progress(self):
+        from functools import partial
+        from unittest.mock import Mock, patch
+
+        from kitty.progress import Progress, ProgressState
+        from kitty.window import Window
+
+        s = self.create_screen()
+        w = Mock(screen=s, progress=Progress())
+        s.callbacks.desktop_notify = partial(Window.desktop_notify, w)
+        with patch('kitty.window.log_error') as log_error:
+            parse_bytes(s, b'\x1b]9;4;1;50\x1b\\')
+            self.ae((w.progress.state, w.progress.percent), (ProgressState.set, 50))
+            parse_bytes(s, b'\x1b]9;4;4;\x1b\\')
+            self.ae((w.progress.state, w.progress.percent), (ProgressState.paused, 50))
+            parse_bytes(s, b'\x1b]9;4;0;\x1b\\')
+            self.ae((w.progress.state, w.progress.percent), (ProgressState.unset, 0))
+            log_error.assert_not_called()
+            parse_bytes(s, b'\x1b]9;4;\x1b\\')
+            log_error.assert_called_once()
 
     def test_cwd_change_notification(self):
         from kitty.window import Watchers, Window

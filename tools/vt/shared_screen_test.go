@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/kovidgoyal/kitty/tools/utils/style"
 	"github.com/kovidgoyal/kitty/tools/wcswidth"
+
+	"github.com/kovidgoyal/kitty"
 )
 
 var _ = fmt.Print
@@ -112,6 +115,7 @@ func (h *test_host) RequestCapabilities(kind byte, query []byte) {
 }
 
 func (h *test_host) ReportDeviceAttributes(which uint, start_modifier byte) {
+	h.Screen.ReportDeviceAttributes(which, start_modifier)
 	if which == 0 && start_modifier == 0 {
 		payload := "?62;"
 		if strings.Contains(h.clipboard_control, "write-clipboard") {
@@ -147,6 +151,8 @@ type screen_test_state struct {
 	out   bytes.Buffer
 	msg   string
 	lines uint
+	// for detect_url, from the detect_url_regex option of the screen
+	url_config *URLConfig
 }
 
 func (st *screen_test_state) screen_line(y int) Line {
@@ -163,13 +169,19 @@ type screen_spec struct {
 	Cols       *uint `json:"cols"`
 	Lines      *uint `json:"lines"`
 	Scrollback *uint `json:"scrollback"`
-	Options    *struct {
+	// The size of a cell in pixels, 10x20 by default
+	Cell_width  *uint `json:"cell_width"`
+	Cell_height *uint `json:"cell_height"`
+	Options     *struct {
 		Scrollback_fill_enlarged_window *bool    `json:"scrollback_fill_enlarged_window"`
 		Scrollback_pager_history_size   *uint    `json:"scrollback_pager_history_size"`
 		Force_ltr                       *bool    `json:"force_ltr"`
 		Clipboard_control               *string  `json:"clipboard_control"`
 		Background_opacity              *float32 `json:"background_opacity"`
 		Palette_generate                *string  `json:"palette_generate"`
+		// The Go Screen does not scroll by pixels, tests with true are skipped
+		Pixel_scroll     *bool    `json:"pixel_scroll"`
+		Detect_url_regex []string `json:"detect_url_regex"`
 	} `json:"options"`
 	// The colors configured by the user, by the names of the options of kitty, as color specifications
 	Colors map[string]string `json:"colors"`
@@ -181,6 +193,7 @@ func (self screen_spec) overridden_by(other *screen_spec) screen_spec {
 		return self
 	}
 	self.Cols, self.Lines, self.Scrollback = cmp.Or(other.Cols, self.Cols), cmp.Or(other.Lines, self.Lines), cmp.Or(other.Scrollback, self.Scrollback)
+	self.Cell_width, self.Cell_height = cmp.Or(other.Cell_width, self.Cell_width), cmp.Or(other.Cell_height, self.Cell_height)
 	self.Options = cmp.Or(other.Options, self.Options)
 	if other.Colors != nil {
 		self.Colors = other.Colors
@@ -351,30 +364,50 @@ type screen_test_step struct {
 	// The number of images to draw for the screen as it is shown
 	Layer_count *int                         `json:"layer_count"`
 	Layers      []map[string]json.RawMessage `json:"layers"`
+	// The layers as if the screen was scrolled back by this many lines
+	Layers_scrolled_by *uint `json:"layers_scrolled_by"`
+	// The layers as they are drawn, with the smooth scroll regions
+	Drawn_layers []map[string]json.RawMessage `json:"drawn_layers"`
+	// The smooth scroll regions by id, compared for the given attributes only
+	Smooth_scroll_regions      map[string]map[string]json.RawMessage `json:"smooth_scroll_regions"`
+	Smooth_scroll_region_count *int                                  `json:"smooth_scroll_region_count"`
+	// The text in the overflow buffers of the smooth scroll regions by id, before and after them
+	Smooth_scroll_overflow map[string]map[string][]string `json:"smooth_scroll_overflow"`
 	// The events of the parser, checked by the parser tests
-	Events          json.RawMessage  `json:"events"`
-	Lines           map[int]string   `json:"lines"`
-	Ansi            map[int]string   `json:"ansi"`
-	Visual_lines    map[uint]string  `json:"visual_lines"`
-	Cmd_output      map[int]string   `json:"cmd_output"`
-	Cmd_output_ansi map[int]string   `json:"cmd_output_ansi"`
-	Continued       map[uint]bool    `json:"continued"`
-	Hyperlink_ids   map[int][]uint16 `json:"hyperlink_ids"`
-	Selections      map[uint][]uint8 `json:"selections"`
-	Widths          map[int][]uint   `json:"widths"`
-	Wcswidth        map[string]int   `json:"wcswidth"`
-	Linebuf         *string          `json:"linebuf"`
-	History         *string          `json:"history"`
-	Cursor          *test_cursor     `json:"cursor"`
-	Cells           []test_cells     `json:"cells"`
-	Cpu_cells       []test_cpu_cells `json:"cpu_cells"`
-	Multiline_chars string           `json:"multiline_chars"`
-	Written         *string          `json:"written"`
+	Events          json.RawMessage `json:"events"`
+	Lines           map[int]string  `json:"lines"`
+	Ansi            map[int]string  `json:"ansi"`
+	Visual_lines    map[uint]string `json:"visual_lines"`
+	Cmd_output      map[int]string  `json:"cmd_output"`
+	Cmd_output_ansi map[int]string  `json:"cmd_output_ansi"`
+	// The ANSI text of the output, placing the images in it
+	Cmd_output_ansi_placements map[int]string `json:"cmd_output_ansi_placements"`
+	// The options of AsText(), as the names of the arguments of as_text() in kitty/window.py separated by commas
+	As_text         map[string]string `json:"as_text"`
+	Continued       map[uint]bool     `json:"continued"`
+	Hyperlink_ids   map[int][]uint16  `json:"hyperlink_ids"`
+	Selections      map[uint][]uint8  `json:"selections"`
+	Widths          map[int][]uint    `json:"widths"`
+	Wcswidth        map[string]int    `json:"wcswidth"`
+	Linebuf         *string           `json:"linebuf"`
+	History         *string           `json:"history"`
+	Cursor          *test_cursor      `json:"cursor"`
+	Cells           []test_cells      `json:"cells"`
+	Cpu_cells       []test_cpu_cells  `json:"cpu_cells"`
+	Multiline_chars string            `json:"multiline_chars"`
+	Written         *string           `json:"written"`
+	// written with {primary}, {secondary} and {version} replaced by the version of kitty
+	Written_template *string `json:"written_template"`
 	// The colors, by the names of kitty options, that the program running in the terminal currently sees, null for no color
 	Current_colors  map[string]*string   `json:"current_colors"`
 	Written_params  *test_written_params `json:"written_params"`
 	Clear_callbacks bool                 `json:"clear_callbacks"`
-	State           *struct {
+	// {y: [stamp, rtl, auto]} of the bidi records of screen lines
+	Bidi_records map[int]test_bidi_record `json:"bidi_records"`
+	// [[x, y, payload], ...] of the glyphs bound to cells, null for none
+	Bound_glyphs [][3]json.RawMessage `json:"bound_glyphs"`
+	Glyph_usage  map[string]int       `json:"glyph_usage"`
+	State        *struct {
 		Historybuf_count *uint `json:"historybuf.count"`
 		Cursor_visible   *bool `json:"cursor_visible"`
 		Cursor_key_mode  *bool `json:"cursor_key_mode"`
@@ -384,6 +417,8 @@ type screen_test_step struct {
 		// The number of images, and the size in bytes of the data of their frames
 		Grman_image_count           *uint `json:"grman.image_count"`
 		Grman_disk_cache_total_size *uint `json:"grman.disk_cache.total_size"`
+		// A string, or null for none
+		Last_reported_cwd json.RawMessage `json:"last_reported_cwd"`
 	} `json:"state"`
 	Style_table *struct {
 		Count      *uint `json:"count"`
@@ -427,9 +462,14 @@ func (st *screen_test_state) run_op(op test_op) any {
 	t, s := st.t, st.s
 	t.Helper()
 	count := func(i int, def uint) uint { return op_arg(t, op, i, def) }
+	if result, handled := glyph_test_op(t, op); handled {
+		return result
+	}
 	switch op.name {
 	case "draw":
 		s.Draw([]rune(op_arg[string](t, op, 0)))
+	case "update_only_line_graphics_data":
+		s.UpdateLineGraphics()
 	case "carriage_return":
 		s.CarriageReturn()
 	case "linefeed":
@@ -527,6 +567,25 @@ func (st *screen_test_state) run_op(op test_op) any {
 		s.UpdateSelection(count(0, 0), uint(op_arg[int](t, op, 1)), op_arg(t, op, 2, false), SelectionUpdate{Ended: op_arg(t, op, 3, true), Set_as_nearest_extend: op_arg(t, op, 4, false)})
 	case "text_for_selection":
 		return s.TextForSelection(op_arg(t, op, 0, false), op_arg(t, op, 1, false))
+	case "has_selection":
+		return s.HasSelection()
+	case "smooth_scroll_define":
+		return s.SmoothScrollDefine(uint32(count(0, 0)), count(1, 0), count(2, 0), count(3, 0), count(4, 0), count(5, 1),
+			op_arg(t, op, 6, false), op_arg(t, op, 7, false), position_arg(t, op, 8, 0))
+	case "smooth_scroll", "smooth_scroll_to":
+		var n int
+		var ok bool
+		if op.name == "smooth_scroll" {
+			n, ok = s.SmoothScroll(uint32(count(0, 0)), int32(op_arg[int](t, op, 1)))
+		} else {
+			n, ok = s.SmoothScrollTo(uint32(count(0, 0)), position_arg(t, op, 1, 0))
+		}
+		if !ok {
+			return nil
+		}
+		return n
+	case "smooth_scroll_remove":
+		return s.SmoothScrollRemove(uint32(count(0, 0)))
 	case "erase_last_command":
 		return s.EraseLastCommand()
 	case "clear_scrollback":
@@ -561,7 +620,7 @@ func (st *screen_test_state) run_op(op test_op) any {
 		}
 		s.SelectGraphicRendition(params, false)
 	case "detect_url":
-		s.DetectURL(DefaultURLConfig, op_arg[uint](t, op, 0), op_arg[uint](t, op, 1), true)
+		s.DetectURL(cmp.Or(st.url_config, DefaultURLConfig), op_arg[uint](t, op, 0), op_arg[uint](t, op, 1), true)
 	case "hyperlink_at":
 		if url := s.HyperlinkAt(op_arg[uint](t, op, 0), op_arg[uint](t, op, 1)); url != "" {
 			return url
@@ -572,6 +631,10 @@ func (st *screen_test_state) run_op(op test_op) any {
 			return text
 		}
 		return nil
+	case "grant_image_read_token":
+		if err := s.GrantImageReadToken([]byte(op_arg[string](t, op, 0))); err != nil {
+			t.Fatalf("%s: %s", st.msg, err)
+		}
 	case "historybuf.pagerhist_as_text":
 		return s.historybuf.PagerHistoryAsText(false)
 	case "historybuf.pagerhist_write":
@@ -606,13 +669,17 @@ func (st *screen_test_state) new_screen(spec screen_spec) {
 	t := st.t
 	t.Helper()
 	var err error
+	st.url_config = nil
+	if st.s != nil {
+		st.s.Close()
+	}
 	st.s, err = NewScreen(deref_or(spec.Cols, 5), deref_or(spec.Lines, 5), deref_or(spec.Scrollback, 5))
 	if err != nil {
 		t.Fatal(err)
 	}
 	st.out.Reset()
 	st.s.Output = &st.out
-	st.s.CellWidth, st.s.CellHeight = 10, 20
+	st.s.CellWidth, st.s.CellHeight = deref_or(spec.Cell_width, 10), deref_or(spec.Cell_height, 20)
 	st.host = &test_host{Screen: st.s, clipboard_control: "write-clipboard write-primary read-clipboard-ask read-primary-ask"}
 	// The Python tests create their screens with a pager history of 1024 bytes unless the options give another size
 	pagerhist_size := uint(1024)
@@ -632,8 +699,17 @@ func (st *screen_test_state) new_screen(spec screen_spec) {
 		if o.Background_opacity != nil {
 			st.s.ColorProfile.BackgroundOpacity = *o.Background_opacity
 		}
+		if o.Pixel_scroll != nil && *o.Pixel_scroll {
+			t.Skip("pixel_scroll is not supported by the Go Screen")
+		}
 		if o.Palette_generate != nil {
 			st.s.ColorProfile.PaletteGeneration = parse_palette_generation(t, *o.Palette_generate)
+		}
+		if o.Detect_url_regex != nil {
+			// invalid expressions are ignored, as in C, which logs them
+			cfg := *DefaultURLConfig
+			cfg.Regexes, _ = CompileDetectURLRegex(o.Detect_url_regex...)
+			st.url_config = &cfg
 		}
 	}
 	st.configure_colors(spec.Colors)
@@ -722,12 +798,20 @@ func (st *screen_test_state) check_used_cells(when string) {
 
 func run_shared_screen_test(t *testing.T, test shared_test) {
 	t.Helper()
+	defer reset_glyph_test_state()
 	var test_spec screen_spec
 	if test.screen != nil {
 		test_spec = decode_test_data[screen_spec](t, test.name+" screen", test.screen)
 	}
 	var st screen_test_state
 	st.t = t
+	// release the glyphs of the screen now, as C does, rather than when it is garbage collected, so that they do not
+	// count towards the global glyph memory of later tests
+	defer func() {
+		if st.s != nil {
+			st.s.Close()
+		}
+	}()
 	for i, raw_step := range test.steps {
 		st.msg = fmt.Sprintf("%s step %d", test.name, i)
 		msg := st.msg
@@ -863,6 +947,15 @@ func (st *screen_test_state) check(step screen_test_step) {
 		}
 	}
 	st.check_graphics(step)
+	st.check_glyphs(step)
+	if step.Written_template != nil {
+		v := kitty.Version
+		want := strings.NewReplacer("{primary}", strconv.Itoa(v.Major+4000), "{secondary}", strconv.Itoa(v.Minor),
+			"{version}", fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)).Replace(*step.Written_template)
+		if got := st.out.String(); got != string(unescape_bytes(t, want)) {
+			t.Errorf("%s written_template: expected %q got %q", msg, want, got)
+		}
+	}
 	if step.Written != nil {
 		if got, want := st.out.String(), string(unescape_bytes(t, *step.Written)); got != want {
 			t.Errorf("%s written: expected %q got %q", msg, want, got)
@@ -923,13 +1016,43 @@ func (st *screen_test_state) check(step screen_test_step) {
 		t.Fatalf("%s: unknown multiline_chars check: %s", msg, step.Multiline_chars)
 	}
 	for which, text := range step.Cmd_output {
-		if got, _, _ := s.CmdOutput(which, false); got != text {
+		if got, _, _ := s.CmdOutput(which, false, false); got != text {
 			t.Errorf("%s cmd_output %d: expected %q got %q", msg, which, text, got)
 		}
 	}
 	for which, text := range step.Cmd_output_ansi {
-		if got, _, _ := s.CmdOutput(which, true); got != text {
+		if got, _, _ := s.CmdOutput(which, true, false); got != text {
 			t.Errorf("%s cmd_output_ansi %d: expected %q got %q", msg, which, text, got)
+		}
+	}
+	for which, text := range step.Cmd_output_ansi_placements {
+		if got, _, _ := s.CmdOutput(which, true, true); got != text {
+			t.Errorf("%s cmd_output_ansi_placements %d: expected %q got %q", msg, which, text, got)
+		}
+	}
+	for flags, text := range step.As_text {
+		var opts AsTextOptions
+		for f := range strings.SplitSeq(flags, ",") {
+			switch f {
+			case "":
+			case "as_ansi":
+				opts.ANSI = true
+			case "add_history":
+				opts.History = true
+			case "add_wrap_markers":
+				opts.WrapMarkers = true
+			case "alternate_screen":
+				opts.AlternateScreen = true
+			case "add_cursor":
+				opts.Cursor = true
+			case "add_placements":
+				opts.Placements = true
+			default:
+				t.Fatalf("%s: unknown as_text option: %s", msg, f)
+			}
+		}
+		if got := s.AsText(opts); got != text {
+			t.Errorf("%s as_text %s:\nexpected %q\ngot      %q", msg, flags, text, got)
 		}
 	}
 	for y, want := range step.Continued {
@@ -1036,6 +1159,22 @@ func (st *screen_test_state) check(step screen_test_step) {
 		if want.Cursor_key_mode != nil && *want.Cursor_key_mode != s.Modes.DECCKM {
 			t.Errorf("%s state cursor_key_mode: expected %v", msg, *want.Cursor_key_mode)
 		}
+		if want.Last_reported_cwd != nil {
+			// a JSON null for none
+			var expected *string
+			if err := json.Unmarshal(want.Last_reported_cwd, &expected); err != nil {
+				t.Fatal(err)
+			}
+			cwd, ok := s.LastReportedCwd()
+			if ok != (expected != nil) || (ok && cwd != *expected) {
+				t.Errorf("%s state last_reported_cwd: expected %s got %q (reported: %v)", msg, want.Last_reported_cwd, cwd, ok)
+			}
+		}
+	}
+	for y, want := range step.Bidi_records {
+		if got := screen_bidi_record(s, uint(y)); got != want {
+			t.Errorf("%s bidi_records: %d: expected %v got %v", msg, y, want, got)
+		}
 	}
 	for _, c := range step.Cpu_cells {
 		for y := c.y1; y <= c.y2; y++ {
@@ -1060,8 +1199,38 @@ func (st *screen_test_state) check(step screen_test_step) {
 	}
 }
 
+// The bidi record of a line as [stamp, rtl, auto], see the bidi_records check
+type test_bidi_record struct {
+	stamp     uint8
+	rtl, auto bool
+}
+
+func (self *test_bidi_record) UnmarshalJSON(data []byte) error {
+	var v [3]json.RawMessage
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(v[0], &self.stamp); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(v[1], &self.rtl); err != nil {
+		return err
+	}
+	return json.Unmarshal(v[2], &self.auto)
+}
+
+// The record of screen line y, as test_bidi_line_record() in kitty/screen.c
+// gives it: the record of a line without text is not used
+func screen_bidi_record(s *Screen, y uint) test_bidi_record {
+	a := s.linebuf.attrs[y]
+	if a.Bidi_stamp() != 0 && line_is_empty(s.linebuf.Line(y)) {
+		line_attrs_set_bidi(&a, 0)
+	}
+	return test_bidi_record{a.Bidi_stamp(), a.Bidi_rtl() != 0, a.Bidi_auto() != 0}
+}
+
 func TestSharedScreenTests(t *testing.T) {
-	for _, name := range []string{"parser_tests.json", "screen_tests.json", "multicell_tests.json", "graphics_tests.json"} {
+	for _, name := range []string{"parser_tests.json", "screen_tests.json", "multicell_tests.json", "graphics_tests.json", "smooth_scroll_tests.json", "glyph_tests.json", "bidi_tests.json"} {
 		for _, test := range load_shared_tests(t, name) {
 			if is_buffer_test(test) {
 				continue
@@ -1125,4 +1294,24 @@ func check_multiline_chars(t *testing.T, s *Screen, not_torn bool, msg string) {
 			}
 		}
 	}
+}
+
+// A smooth scroll position argument of op. The test data is loaded with numbers as
+// float64, so positions beyond the range of int64 saturate, as they do in Python
+func position_arg(t testing.TB, op test_op, i int, def int64) int64 {
+	t.Helper()
+	if i >= len(op.args) {
+		return def
+	}
+	var f float64
+	if err := json.Unmarshal(op.args[i], &f); err != nil || f != math.Trunc(f) {
+		t.Fatalf("%s: invalid position argument %d: %s", op.name, i, op.args[i])
+	}
+	switch {
+	case f >= math.MaxInt64:
+		return math.MaxInt64
+	case f <= math.MinInt64:
+		return math.MinInt64
+	}
+	return int64(f)
 }

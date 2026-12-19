@@ -18,6 +18,7 @@ from kitty.fast_data_types import (
     MOUSE_SELECTION_WORD_AND_LINE_FROM_POINT,
     PRESS,
     RELEASE,
+    age_mock_window_clicks,
     create_mock_window,
     mock_mouse_selection,
     send_mock_mouse_event_to_window,
@@ -318,6 +319,41 @@ class TestMouse(BaseTest):
             reports = re.findall(r'\x1b\[>([12]):[^M]*;(\d+)M', cb.wtcbuf.decode())
             self.ae(reports, [('1', '1'), ('2', '1')])
             parse_bytes(s, b'\x1b[?5523l\x1b[?1000l')
+
+    def test_multi_click_selection(self):
+        s = self.create_screen()
+        s.draw('ab cd')
+        w = create_mock_window(s)
+        s.callbacks.mouse_selection = lambda code: mock_mouse_selection(w, s.callbacks.current_mouse_button, code)
+
+        def click(x, pixel_x=None):
+            send_mouse_event(w, GLFW_MOUSE_BUTTON_LEFT, x=x, pixel_x=pixel_x)
+            send_mouse_event(w, GLFW_MOUSE_BUTTON_LEFT, x=x, pixel_x=pixel_x, is_release=True)
+            return ''.join(s.text_for_selection())
+
+        # Returning to the first position after a distant click starts a new sequence.
+        click(1)
+        click(4)
+        self.ae(click(1), '')
+        self.ae(click(1), 'ab')
+        self.ae(click(1), 'ab cd')
+
+        # Presses that each move less than the multi-click radius (4px in
+        # tests) but drift further than it in total are not a triple click.
+        click(4)
+        self.ae(click(0, pixel_x=0), '')
+        self.ae(click(0, pixel_x=3), 'ab')
+        self.ae(click(0, pixel_x=6), 'ab')
+
+        # A pause after a double click breaks the sequence even if all three
+        # presses fit within twice the click interval. The interval is large
+        # compared to the time taken by the clicks, so that the presses
+        # reliably fit in twice the interval and this tests the fix.
+        self.set_options({'click_interval': 10})
+        click(4)
+        click(4)
+        age_mock_window_clicks(w, GLFW_MOUSE_BUTTON_LEFT, 11)
+        self.ae(click(4), '')
 
     def test_mouse_selection(self):
         s = self.create_screen(options=dict(rectangle_select_modifiers=GLFW_MOD_ALT | GLFW_MOD_CONTROL))

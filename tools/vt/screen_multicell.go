@@ -94,6 +94,9 @@ func (self *Screen) nuke_multicell_char_at(x, y uint, replace_with_spaces bool) 
 	if replace_with_spaces {
 		ch = ' '
 	}
+	if len(self.smooth_scroll.regions) > 0 {
+		self.ssr_nuke_overflow_parts(start, limit, rows_start, rows_limit, ch)
+	}
 	for r := rows_start; r < rows_limit; r++ {
 		cells := self.range_line(r).Cells
 		for i := start; i < limit; i++ {
@@ -338,6 +341,17 @@ func (self *Screen) handle_fixed_width_multicell_command(mcd Cell, chars []rune,
 	mcd.W1.Set_hyperlink_id(s.template.W1.Hyperlink_id())
 	mcd.W2.Set_style_idx(s.template.W2.Style_idx())
 	self.set_cell_chars(&mcd, chars)
+	if len(chars) > 0 && is_glyph_block_codepoint(chars[0]) {
+		self.bind_registered_glyph(&mcd, chars[0])
+	}
+	// The rows the char is written to are checked before the multicell chars
+	// in its way are removed: a row whose text the char replaces keeps its record
+	first_row := self.Cursor.Y
+	if self.bidi_records {
+		for y := first_row; y < min(first_row+height, self.lines); y++ {
+			self.bidi_line_gets_text(y)
+		}
+	}
 	// Cells drawn over the same cells of the same char replace them in place,
 	// they are neither skipped, as lower rows of a multiline char, nor removed
 	if is_part {
@@ -345,6 +359,7 @@ func (self *Screen) handle_fixed_width_multicell_command(mcd Cell, chars []rune,
 	} else if !self.span_has_same_cells_of_char(mcd, part) {
 		self.move_cursor_past_multicell(width)
 	}
+	moved_to_other_rows := self.Cursor.Y != first_row
 	if height > 1 {
 		if self.Cursor.Y <= self.margin_bottom {
 			if available_height := self.margin_bottom - self.Cursor.Y + 1; height > available_height {
@@ -364,10 +379,18 @@ func (self *Screen) handle_fixed_width_multicell_command(mcd Cell, chars []rune,
 			self.insert_characters_at(self.Cursor.X, width, y, true)
 		}
 	}
+	// Only a record written in bidi mode sets the flag, so with the mode off it cannot change in the loop
+	records_rows := self.bidi_records_writes()
 	for y := self.Cursor.Y; y < self.Cursor.Y+height; y++ {
 		self.clear_intersecting_selections(y)
 		cp := self.linebuf.Line(y).Cells
 		self.linebuf.MarkLineDirty(y)
+		if records_rows {
+			if moved_to_other_rows {
+				self.bidi_line_gets_text(y)
+			}
+			self.record_written_line(y, self.current_bidi_record())
+		}
 		mcd.W2.Set_x(uint8(part.x))
 		mcd.W2.Set_y(uint8(part.y + (y - self.Cursor.Y)))
 		for x := self.Cursor.X; x < self.Cursor.X+width; x++ {

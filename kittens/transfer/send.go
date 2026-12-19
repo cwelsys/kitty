@@ -16,7 +16,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/exp/constraints"
 
@@ -124,9 +123,9 @@ func NewFile(opts *Options, local_path, expanded_local_path string, file_id int,
 	}
 	ans := File{
 		local_path: local_path, expanded_local_path: expanded_local_path, file_id: fmt.Sprintf("%x", file_id),
-		stat_result: stat_result, file_type: file_type, display_name: wcswidth.StripEscapeCodes(local_path),
+		stat_result: stat_result, file_type: file_type, display_name: utils.SanitizeName(local_path),
 		file_hash: FileHash{uint64(stat.Dev), stat.Ino}, mtime: stat_result.ModTime(),
-		file_size: stat_result.Size(), bytes_to_transmit: stat_result.Size(),
+		file_size:   stat_result.Size(),
 		permissions: stat_result.Mode().Perm(), remote_path: filepath.ToSlash(get_remote_path(local_path, remote_base)),
 		rsync_capable:       file_type == FileType_regular && stat_result.Size() > 4096,
 		compression_capable: file_type == FileType_regular && stat_result.Size() > 4096 && should_be_compressed(expanded_local_path, opts.Compress),
@@ -271,6 +270,17 @@ func files_for_send(opts *Options, args []string) (files []*File, err error) {
 			files = slices.Delete(files, idx, idx+1)
 		}
 	}
+	// The receiver reports file data and encoded link targets, but no bytes for directories.
+	for _, f := range files {
+		switch f.file_type {
+		case FileType_regular:
+			f.bytes_to_transmit = f.file_size
+		case FileType_link:
+			f.bytes_to_transmit = int64(len(f.hard_link_target))
+		case FileType_symlink:
+			f.bytes_to_transmit = int64(len(f.symbolic_link_target))
+		}
+	}
 	return files, nil
 }
 
@@ -383,10 +393,9 @@ func (self *SendManager) initialize() {
 	self.current_chunk_for_file_id = ""
 	self.prefix = fmt.Sprintf("\x1b]%d;id=%s;", kitty.FileTransferCode, self.request_id)
 	self.suffix = "\x1b\\"
+	self.progress_tracker.total_size_of_all_files = 0
 	for _, f := range self.files {
-		if f.file_size > 0 {
-			self.progress_tracker.total_size_of_all_files += f.file_size
-		}
+		self.progress_tracker.total_size_of_all_files += f.bytes_to_transmit
 	}
 	self.progress_tracker.total_bytes_to_transfer = self.progress_tracker.total_size_of_all_files
 }
@@ -429,17 +438,17 @@ type Progress struct {
 }
 
 func reduce_to_single_grapheme(text string) string {
-	limit := utf8.RuneCountInString(text)
-	if limit < 2 {
-		return text
-	}
-	for x := 1; x < limit; x++ {
-		tt, w := wcswidth.TruncateToVisualLengthWithWidth(text, x)
-		if w <= x {
-			return tt
+	// Return the leading graphemes up to and including the first one with
+	// non-zero width, so that names starting with stray zero-width characters
+	// are not reduced to nothing visible.
+	end := 0
+	for grapheme := range wcswidth.IteratorOverGraphemes(text) {
+		end += len(grapheme)
+		if wcswidth.Stringwidth(grapheme) > 0 {
+			break
 		}
 	}
-	return text
+	return text[:end]
 }
 
 func render_path_in_width(path string, width int) string {
@@ -447,9 +456,9 @@ func render_path_in_width(path string, width int) string {
 	if wcswidth.Stringwidth(path) <= width {
 		return path
 	}
-	parts := strings.Split(path, string(filepath.Separator))
-	reduced := strings.Join(utils.Map(reduce_to_single_grapheme, parts[:len(parts)-1]), string(filepath.Separator))
-	path = filepath.Join(reduced, parts[len(parts)-1])
+	parts := strings.Split(path, "/")
+	reduced := strings.Join(utils.Map(reduce_to_single_grapheme, parts[:len(parts)-1]), "/")
+	path = filepath.ToSlash(filepath.Join(reduced, parts[len(parts)-1]))
 	if wcswidth.Stringwidth(path) <= width {
 		return path
 	}
@@ -866,6 +875,16 @@ func (self *SendHandler) check_for_transmit_ok() (err error) {
 	return self.start_transfer()
 }
 
+// send_check_paths_line returns the line describing the transfer of df, with the
+// untrusted file names sanitized.
+func send_check_paths_line(ctx *markup.Context, df *File) string {
+	fn := utils.SanitizeName(df.remote_final_path)
+	if df.remote_initial_size > -1 {
+		fn = ctx.Red(fn)
+	}
+	return ctx.Prettify(fmt.Sprintf(":%s:`%s` ", df.file_type.Color(), df.file_type.ShortText())) + " " + df.display_name + "  →  " + fn
+}
+
 func (self *SendHandler) print_check_paths() {
 	if self.check_paths_printed {
 		return
@@ -873,13 +892,7 @@ func (self *SendHandler) print_check_paths() {
 	self.check_paths_printed = true
 	self.lp.Println(`The following file transfers will be performed. A red destination means an existing file will be overwritten.`)
 	for _, df := range self.manager.files {
-		fn := df.remote_final_path
-		if df.remote_initial_size > -1 {
-			fn = self.ctx.Red(fn)
-		}
-		self.lp.Println(
-			self.ctx.Prettify(fmt.Sprintf(":%s:`%s` ", df.file_type.Color(), df.file_type.ShortText())),
-			df.display_name, ` → `, fn)
+		self.lp.Println(send_check_paths_line(self.ctx, df))
 	}
 	hsize := humanize.Size(self.manager.progress_tracker.total_bytes_to_transfer)
 	if n := len(self.manager.files); n == 1 {
@@ -1289,7 +1302,7 @@ func send_loop(opts *Options, args []string, files []*File) (err error, rc int) 
 		fmt.Fprintf(os.Stderr, "Transfer of %d out of %d files failed\n", len(handler.failed_files), len(handler.manager.files))
 		for _, f := range handler.failed_files {
 			fmt.Println(handler.ctx.BrightRed(f.display_name))
-			fmt.Println(` `, f.err_msg)
+			fmt.Println(` `, utils.SanitizeText(f.err_msg))
 		}
 		for _, hint := range failure_hints(opts, args, handler.failed_files) {
 			fmt.Println()

@@ -441,6 +441,50 @@ class TestFloats(BaseTest):
         q(windows)
         self.assertTrue(f.is_visible_in_layout)
 
+    def test_closing_float_restores_previous_focus(self):
+        tab, q, windows = self.make_float_tab()
+        main = windows.active_window
+        a = self.add_tab_float(tab, 10)
+        b = self.add_tab_float(tab, 11)
+        c = self.add_tab_float(tab, 12)
+        overlay = CountingWindow(13)
+        q.add_window(windows, overlay, overlay_for=c.id)
+        for closing, previous in ((overlay, c), (c, b), (b, a), (a, main)):
+            self.assertIs(windows.active_window, closing)
+            with patch.object(previous, 'focus_changed') as focused:
+                windows.remove_window(closing)
+                focused.assert_called_once_with(True)
+            self.assertIs(windows.active_window, previous)
+        # The closed groups do not remain in the focus history
+        self.ae(list(windows.active_group_history), [windows.active_group.id])
+
+        # Closing a modal popup focuses the float below it
+        a = self.add_tab_float(tab, 20)
+        m = self.add_tab_float(tab, 21)
+        m.is_modal_popup = True
+        windows.remove_window(m)
+        self.assertIs(windows.active_window, a)
+        windows.remove_window(a)
+        self.assertIs(windows.active_window, main)
+
+        # Closing a float over a window focuses the window focused before it,
+        # which need not be its owner
+        tab, q, windows = self.make_float_tab(3)
+        owner, other = windows.groups[0], windows.all_windows[2]
+        windows.set_active_window_group_for(other)
+        f = CountingWindow(10)
+        q.add_window(windows, f, floating=parse_float_spec('size=10x5'), dock_owner=owner)
+        self.assertIs(windows.active_window, f)
+        windows.remove_window(f)
+        self.assertIs(windows.active_window, other)
+
+        # With no usable focus history, the focus goes to the owner
+        f = CountingWindow(11)
+        q.add_window(windows, f, floating=parse_float_spec('size=10x5'), dock_owner=owner)
+        windows.active_group_history.clear()
+        windows.remove_window(f)
+        self.assertIs(windows.active_main_group, owner)
+
     def test_closing_windows_closes_floats(self):
         q = make_layout(Tall)
         windows = make_windows(q, 2)
@@ -1321,11 +1365,10 @@ class TestFloats(BaseTest):
         windows.remove_window(nested)
         self.assertIs(windows.active_window, popup)
         self.assertIs(windows.modal_window, popup)
-        # When the popup is closed, the focus returns to the window that had it before
+        # When the popup is closed, the focus returns to the window that had it
+        # before the popup was shown, which need not be its owner
         windows.remove_window(popup)
         self.assertIsNone(windows.modal_window)
-        self.assertIs(windows.active_window, second)
-        tab.set_active_window(first)
         self.assertIs(windows.active_window, first)
         # A popup is no longer modal once the window it floats over is closed, the tab closes it
         popup = add_popup(12, windows.group_for_window(first))
@@ -1542,6 +1585,21 @@ class TestFloats(BaseTest):
         self.ae(msg([window('kitten', True)]), ('', 0))
         # Programs in modal windows created by launch are
         self.ae(msg([window('kitten', True), window('vim')])[1], 1)
+
+    def test_close_confirmation_counts_background_windows(self):
+        from kitty.boss import Boss
+
+        def window(*commands):
+            child = SimpleNamespace(background_processes=[{'cmdline': [cmd]} for cmd in commands])
+            return SimpleNamespace(is_kitty_popup=False, has_running_program=False, child=child)
+
+        self.set_options({'confirm_os_window_close': (-2, True)})
+        msg = Boss.close_windows_with_confirmation_msg.__get__(SimpleNamespace())
+        # Each window with background processes counts once towards the threshold,
+        # while the message still counts the processes
+        text, count = msg([window('cat', 'sleep')])
+        self.ae(count, 1)
+        self.ae(msg([window('cat'), window('sleep')]), (text, 2))
 
     def test_modal_popup_quit_and_menu_actions(self):
         from kitty.boss import Boss

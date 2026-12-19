@@ -86,24 +86,36 @@ func recent_slot(s *CellStyle) uint32 {
 	return h >> (32 - recent_cache_bits)
 }
 
-func (self *CellStyleTable) set_lookup(style *CellStyle) (uint32, bool) {
+// Whether the set must grow before another style is inserted, to keep it at
+// most half full, so that probing always finds an empty slot
+func (self *CellStyleTable) set_must_grow() bool {
+	return 2*(self.set_count+1) > uint32(len(self.set))
+}
+
+// The index of the style, if it is in the set. If not, empty is the slot of
+// the set it would be inserted in, if the set is not empty and does not have
+// to grow first, see set_insert(), -1 otherwise.
+func (self *CellStyleTable) set_lookup(style *CellStyle) (idx uint32, found bool, empty int) {
 	if len(self.set) == 0 {
-		return 0, false
+		return 0, false, -1
 	}
 	mask := uint32(len(self.set) - 1)
 	for i := hash_style(style) & mask; ; i = (i + 1) & mask {
 		idx := self.set[i]
 		if idx == 0 {
-			return 0, false
+			if self.set_must_grow() {
+				return 0, false, -1
+			}
+			return 0, false, int(i)
 		}
 		if self.styles[idx] == *style {
-			return idx, true
+			return idx, true, -1
 		}
 	}
 }
 
 func (self *CellStyleTable) set_insert(idx uint32) {
-	if 2*(self.set_count+1) > uint32(len(self.set)) {
+	if self.set_must_grow() {
 		old := self.set
 		self.set = make([]uint32, max(2*len(old), 64))
 		self.set_count = 0
@@ -215,7 +227,8 @@ func (self *CellStyleTable) Intern(style *CellStyle) uint32 {
 	if recent := self.recent[slot]; recent < uint32(len(self.styles)) && self.styles[recent] == *style {
 		return recent
 	}
-	if idx, found := self.set_lookup(style); found {
+	idx, found, empty := self.set_lookup(style)
+	if found {
 		self.recent[slot] = idx
 		return idx
 	}
@@ -223,9 +236,15 @@ func (self *CellStyleTable) Intern(style *CellStyle) uint32 {
 		self.misses_since_gc++
 		return self.approximate_match(style)
 	}
-	idx := self.Count()
+	idx = self.Count()
 	self.styles = append(self.styles, *style)
-	self.set_insert(idx)
+	if empty < 0 {
+		self.set_insert(idx)
+	} else {
+		// the slot that was found empty, without hashing and probing again
+		self.set[empty] = idx
+		self.set_count++
+	}
 	self.recent[slot] = idx
 	return idx
 }

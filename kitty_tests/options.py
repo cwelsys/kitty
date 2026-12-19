@@ -112,6 +112,100 @@ class TestConfParsing(BaseTest):
         finally:
             self.set_options()
 
+    def test_serialize_color_options(self) -> None:
+        # the colors, as written to the effective config, are parsed back to the same values
+        from kitty.config import load_config, serialize_color_options
+        from kitty.options.types import all_colors, defaults
+        from kitty.options.utils import macos_titlebar_color, scrollbar_color, titlebar_color
+
+        def round_trip(opts):
+            path = os.path.join(self.tdir, 'colors.conf')
+            lines = serialize_color_options(opts)
+            with open(path, 'w') as f:
+                f.write('\n'.join(lines))
+            parsed = load_config(path)
+            keys = [line.partition(' ')[0] for line in lines]
+            for key in keys:
+                self.ae(getattr(parsed, key), getattr(opts, key), key)
+            self.ae(self.error_messages, [])
+            return keys
+
+        keys = round_trip(defaults)
+        self.assertTrue(all_colors.issubset(keys))
+        for key in ('transparent_background_colors', 'background_image', 'background_image_layout', 'background_tint'):
+            self.assertIn(key, keys)
+        # a file name that is a glob, which, not escaped, would match another file
+        image = os.path.join(self.tdir, 'a[1]*.png')
+        for name in (image, os.path.join(self.tdir, 'a1x.png')):
+            open(name, 'wb').close()
+        opts = defaults._replace(
+            color20=None,
+            color3=Color(1, 2, 3),
+            cursor=None,
+            url_color=Color(0xAB, 0xCD, 0xEF),
+            scrollbar_handle_color=scrollbar_color('selection_background'),
+            scrollbar_track_color=scrollbar_color('#123456'),
+            wayland_titlebar_color=titlebar_color('background'),
+            macos_titlebar_color=macos_titlebar_color('dark'),
+            transparent_background_colors=((Color(255, 0, 0), 0.5), (Color(0, 0, 255), -1.0), (Color(0, 255, 0), -0.25)),
+            background_image=(image,),
+            background_image_layout='scaled',
+            background_image_linear=True,
+            background_tint=0.125,
+        )
+        round_trip(opts)
+        for val in (macos_titlebar_color('light'), titlebar_color('system'), titlebar_color('#fedcba')):
+            round_trip(opts._replace(macos_titlebar_color=val))
+        # several images, from a glob, cannot be one value
+        keys = round_trip(opts._replace(background_image=(image, image + '2')))
+        self.assertNotIn('background_image', keys)
+
+    def test_configured_background_image_change(self) -> None:
+        # the options and the stored image follow the configured background
+        # image as set_background_image() changes it, see Boss.set_background_image()
+        import stat
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from kitty.boss import Boss
+        from kitty.fast_data_types import get_options
+
+        stores, unlinked = [], []
+        boss = SimpleNamespace(stored_background_image='', stored_background_image_registered=False, atexit=SimpleNamespace(unlink=unlinked.append))
+        stored = os.path.join(self.tdir, 'sub', 'stored.png')
+        self.set_options({'background_image': ('/a.png', '/b.png'), 'background_image_layout': 'tiled'})
+        try:
+            with patch('kitty.boss.store_effective_config', lambda: stores.append(1)):
+
+                def change(path, stored_image='', data=b'', layout=None, **kw):
+                    Boss.on_configured_background_image_change(boss, path, stored_image, data, layout, kw.get('linear'), kw.get('tint'), kw.get('tint_gaps'))
+
+                # the image of remote control replaces the first of the configured images
+                change(stored, stored, b'png1', 'scaled', tint=0.5)
+                opts = get_options()
+                self.ae((opts.background_image, opts.background_image_layout, opts.background_tint), ((stored, '/b.png'), 'scaled', 0.5))
+                with open(stored, 'rb') as f:
+                    self.ae(f.read(), b'png1')
+                self.ae(stat.S_IMODE(os.stat(stored).st_mode), 0o600)
+                change(stored, stored, b'png2')
+                with open(stored, 'rb') as f:
+                    self.ae(f.read(), b'png2')
+                # it is deleted at exit, registered once, and when no longer used
+                self.ae(unlinked, [stored])
+                change('/c.png')
+                self.assertFalse(os.path.exists(stored))
+                self.ae(get_options().background_image, ('/c.png', '/b.png'))
+                change(stored, stored, b'png3')
+                self.ae(unlinked, [stored])
+                change(None)
+                self.assertFalse(os.path.exists(stored))
+                self.ae(get_options().background_image, ())
+                self.ae(get_options().background_image_layout, 'scaled')
+                self.ae(len(stores), 5)
+                self.ae([x for x in os.listdir(os.path.dirname(stored))], [])
+        finally:
+            self.set_options()
+
     def test_session_launch_option_expansion(self) -> None:
         from kitty.launch import LaunchSpec
         from kitty.options.types import defaults

@@ -25,7 +25,7 @@ var _ = fmt.Print
 
 func ShowError(err error) {
 	formatter := markup.New(tty.IsTerminal(os.Stderr.Fd()))
-	msg := formatter.Prettify(err.Error())
+	msg := formatter.Prettify(utils.SanitizeText(err.Error()))
 	fmt.Fprintln(os.Stderr, formatter.Err("Error")+":", msg)
 }
 
@@ -126,8 +126,30 @@ func (self *Command) ShowHelp() {
 	self.ShowHelpWithCommandString(strings.TrimSpace(self.CommandStringForUsage()))
 }
 
+// The command of the pager for help text, kitten in kitty.DefaultPager is
+// the executable running, which is the kitten executable
+func help_pager_cmd() []string {
+	ans := slices.Clone(kitty.DefaultPager)
+	if ans[0] == "kitten" {
+		if exe, err := os.Executable(); err == nil {
+			ans[0] = exe
+		}
+	}
+	return ans
+}
+
+// Whether help text is shown in the pager, rather than written to the
+// terminal. Not inside tmux, which does not support the kitty keyboard
+// protocol, without which the pager gets no keys.
+func help_pager_allowed() bool { return os.Getenv("TMUX") == "" }
+
 func ShowHelpInPager(text string) {
-	pager := exec.Command(kitty.DefaultPager[0], kitty.DefaultPager[1:]...)
+	if !help_pager_allowed() {
+		os.Stdout.WriteString(text)
+		return
+	}
+	cmd := help_pager_cmd()
+	pager := exec.Command(cmd[0], cmd[1:]...)
 	pager.Stdin = strings.NewReader(text)
 	pager.Stdout = os.Stdout
 	pager.Stderr = os.Stderr

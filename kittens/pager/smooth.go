@@ -4,6 +4,7 @@ package pager
 
 import (
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/kovidgoyal/kitty/tools/tui/loop"
@@ -33,9 +34,17 @@ type terminal interface {
 	// Define the region the rows are shown in, replacing it if it is
 	// defined, it is not shifted and its position is zero
 	define_region(horizontal bool, columns, rows int)
+	// Write escape codes that do not depend on where the cursor is
+	write(text string)
 	// Scroll the region to the position, in pixels
 	scroll_region_to(pos int)
 	remove_region()
+	// Show the cursor in the zero based cell, or hide it
+	show_cursor(x, y int)
+	hide_cursor()
+	// Show the pointer shape over the window, until it is popped
+	push_pointer_shape(shape loop.PointerShape)
+	pop_pointer_shape()
 }
 
 // The terminal of the loop
@@ -62,6 +71,20 @@ func (self loop_terminal) scroll_region_to(pos int) {
 }
 
 func (self loop_terminal) remove_region() { self.lp.RemoveSmoothScrollRegion(region_id) }
+
+func (self loop_terminal) write(text string) { self.lp.QueueWriteString(text) }
+
+func (self loop_terminal) show_cursor(x, y int) {
+	self.lp.MoveCursorTo(x+1, y+1)
+	self.lp.SetCursorVisible(true)
+}
+
+func (self loop_terminal) hide_cursor() { self.lp.SetCursorVisible(false) }
+
+func (self loop_terminal) push_pointer_shape(shape loop.PointerShape) {
+	self.lp.PushPointerShape(shape)
+}
+func (self loop_terminal) pop_pointer_shape() { self.lp.PopPointerShape() }
 
 // The smooth scroll region the rows are shown in, see
 // docs/smooth-scrolling-protocol.rst. Scrolling moves the cells of the rows on
@@ -94,8 +117,23 @@ func (self *app) define_region(horizontal bool) {
 		cell = self.cell_width
 	}
 	self.term.define_region(horizontal, int(self.columns), int(self.view.height))
+	// the images placed before can be outside the region, so they are placed in it again
+	self.images.forget_positions()
 	self.smooth = smooth_scroll{supported: true, horizontal_supported: self.smooth.horizontal_supported,
 		defined: true, horizontal: horizontal, cell: max(1, cell)}
+}
+
+// Place the images of the frame that are not where they are to be shown, and
+// delete those no longer shown, then send the virtual placements read, with
+// their images, if the terminal does not have them
+func (self *app) paint_images(frame Frame) {
+	self.images.update(frame.Images, self.term, self.src)
+	for _, p := range self.src.VirtualPlacements(self.virtual_sent) {
+		self.virtual_sent++
+		if self.images.transmit(p.Image, p.Cmd.Id, self.term, self.src) {
+			self.term.write(virtual_placement(&p.Cmd))
+		}
+	}
 }
 
 // The row of the window, rows after the end of the input are blank
@@ -172,10 +210,16 @@ func (self *app) scroll_smoothly(horizontal bool, pixels float64) (err error) {
 	}
 	sm.first += moved
 	self.term.scroll_region_to(sm.pos)
-	frame, err := v.Render()
+	self.images.moved(moved, horizontal)
+	// the rows of the hyperlink underlined under the mouse before the cells moved
+	hovered := self.rows_with_link(&self.frame, self.hovered_link(&self.frame))
+	self.sync_hover()
+	frame, err := self.render()
 	if err != nil {
 		return err
 	}
+	self.frame = frame
+	self.frame_shown()
 	if horizontal {
 		if err = self.paint_columns(moved); err != nil {
 			return err
@@ -185,6 +229,16 @@ func (self *app) scroll_smoothly(horizontal bool, pixels float64) (err error) {
 		for y := range self.painted {
 			self.painted[y] = self.row_at(frame.Rows, y)
 		}
+		// except for the underline of the hyperlink under the mouse, which
+		// does not move with the cells, so the rows with the hyperlink
+		// underlined before or now are drawn again
+		hovered = append(hovered, self.rows_with_link(&frame, self.hovered_link(&frame))...)
+		slices.Sort(hovered)
+		for _, y := range slices.Compact(hovered) {
+			if y < len(self.painted) {
+				self.term.draw(0, y, self.painted[y])
+			}
+		}
 	} else {
 		self.move_painted_rows(moved)
 		self.paint(frame.Rows)
@@ -193,6 +247,9 @@ func (self *app) scroll_smoothly(horizontal bool, pixels float64) (err error) {
 	if sm.offset == 0 && max(sm.pos, -sm.pos) > max_region_position {
 		self.define_region(horizontal)
 	}
+	// after the region is defined again, as that places the images again
+	self.paint_images(frame)
+	self.paint_scrollbar(&frame)
 	return nil
 }
 

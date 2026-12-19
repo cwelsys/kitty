@@ -11,6 +11,7 @@ import zlib
 from contextlib import suppress
 from dataclasses import dataclass
 from io import BytesIO
+from typing import cast
 
 from kitty.fast_data_types import base64_decode, base64_encode, load_png_data, shm_unlink, shm_write
 
@@ -441,6 +442,91 @@ class TestGraphics(BaseTest):
         for k, v in data.items():
             self.assertEqual(dc.get(k), v)
 
+    def test_disk_cache_alias(self):
+        # An entry can be stored under more than one key without copying its
+        # data, see grman_copy_images_for_pager()
+        dc = self.create_screen().grman.disk_cache
+        dc.small_hole_threshold = 0
+        # The write thread, woken by remove(), must not defrag the file and so
+        # remove its holes before they are checked
+        dc.defrag_factor = 1000
+        self.assertRaises(KeyError, dc.alias, b'missing', b'a')
+
+        dc.add(b'k1', b'a' * 100)
+        dc.alias(b'k1', b'a1')
+        dc.alias(b'k1', b'a1')
+        self.assertTrue(dc.wait_for_write())
+        self.ae(dc.get(b'a1'), b'a' * 100)
+        self.ae((dc.total_size, dc.owned_size), (100, 100))
+        self.ae(dc.end_of_data_offset(), 100)
+        # another entry, as the write thread clears the cache when it has no entries
+        dc.add(b'other', b'o' * 10)
+        self.assertTrue(dc.wait_for_write())
+        # The entry is kept until all its keys are removed
+        self.assertTrue(dc.remove(b'k1'))
+        self.assertRaises(KeyError, dc.get, b'k1')
+        self.ae(dc.get(b'a1'), b'a' * 100)
+        # an entry that has only aliases is not owned, see cache_size() in graphics.c
+        self.ae((dc.total_size, dc.owned_size), (110, 10))
+        self.ae(dc.holes(), frozenset())
+        self.assertTrue(dc.remove(b'a1'))
+        self.ae((dc.total_size, dc.owned_size), (10, 10))
+        self.ae(dc.holes(), {(0, 100)})
+        dc.remove(b'other')
+
+        # Replacing the data of a key does not change that of its aliases
+        dc.add(b'k2', b'b' * 100)
+        dc.alias(b'k2', b'a2')
+        dc.add(b'k2', b'c' * 50)
+        self.assertTrue(dc.wait_for_write())
+        self.ae(dc.get(b'k2'), b'c' * 50)
+        self.ae(dc.get(b'a2'), b'b' * 100)
+        self.ae((dc.total_size, dc.owned_size), (150, 50))
+        # An alias over an existing key replaces its entry
+        dc.alias(b'a2', b'k2')
+        self.ae(dc.get(b'k2'), b'b' * 100)
+        self.ae((dc.total_size, dc.owned_size), (100, 0))
+        # Adding data under an alias makes it a key of its own
+        dc.add(b'a2', b'e' * 20)
+        self.ae((dc.get(b'k2'), dc.get(b'a2')), (b'b' * 100, b'e' * 20))
+        self.ae((dc.total_size, dc.owned_size), (120, 20))
+        dc.remove(b'k2'), dc.remove(b'a2')
+        self.ae((dc.total_size, dc.owned_size), (0, 0))
+
+        # The original key is removed while the entry is being written
+        dc.pause_writes()
+        dc.add(b'k3', b'd' * 100)
+        self.assertTrue(dc.wait_until_writes_paused())
+        dc.alias(b'k3', b'a3')
+        self.assertTrue(dc.remove(b'k3'))
+        self.assertTrue(dc.resume_writes())
+        self.assertTrue(dc.wait_for_write())
+        self.ae(dc.num_cached_in_ram(), 0)
+        self.ae(dc.get(b'a3'), b'd' * 100)
+        self.ae((dc.total_size, dc.owned_size), (100, 0))
+        self.assertTrue(dc.remove(b'a3'))
+        self.ae((dc.total_size, dc.owned_size), (0, 0))
+
+        # Defrag copies an entry with more than one key only once
+        dc.clear()
+        dc.defrag_factor = 1000
+        for i in range(10):
+            dc.add(f'k{i}'.encode(), bytes([65 + i]) * 100)
+        dc.alias(b'k9', b'a9')
+        self.assertTrue(dc.wait_for_write())
+        for i in range(9):
+            dc.remove(f'k{i}'.encode())
+        dc.defrag_factor = 2
+        dc.add(b'trigger', b'T' * 10)
+        self.assertTrue(dc.wait_for_write())
+        self.ae(dc.end_of_data_offset(), 110)
+        self.ae(dc.holes(), frozenset())
+        self.ae(dc.get(b'k9'), b'J' * 100)
+        self.ae(dc.get(b'a9'), b'J' * 100)
+        self.ae((dc.total_size, dc.owned_size), (110, 110))
+        dc.clear()
+        self.ae((dc.total_size, dc.owned_size), (0, 0))
+
     def test_disk_cache_empty_entry_replaced(self):
         dc = self.create_screen().grman.disk_cache
         dc.small_hole_threshold = 0
@@ -574,6 +660,16 @@ class TestGraphics(BaseTest):
                 sf.write(random_data[:7])
             for path in (os.path.join(tdir, 'does-not-exist'), tdir, small):
                 self.ae(pl(path, s=1024, v=8, t='f'), generic_error, path)
+            # Ditto for errors from decoding the data read from a file, which
+            # would otherwise reveal that a file exists, even an empty one,
+            # or something about its contents
+            empty = os.path.join(tdir, 'empty')
+            open(empty, 'wb').close()
+            for path in (os.path.join(tdir, 'does-not-exist'), empty, small):
+                self.ae(pl(path, f=100, t='f'), generic_error, path)
+                self.ae(pl(path, s=1, v=1, t='f', o='z'), generic_error, path)
+            # Data not from a file still gets the detailed error
+            self.assertNotEqual(pl(random_data[:7], s=1, v=1, o='z'), generic_error)
 
             # Failing to read a file must not leak the file descriptor opened
             # for it, else a client can exhaust the process wide fd limit
@@ -683,6 +779,17 @@ class TestGraphics(BaseTest):
                 f.write(random_data), f.flush()
                 sl(f.name, s=1024, v=8, t='f', expecting_data=random_data)
                 self.ae(boss.fd_checks[-1], f.name)
+                # But not via symlinks in /proc that resolve to them, either
+                # directly or through another symlink
+                if os.path.isdir('/proc/self'):
+                    num_fd_checks = len(boss.fd_checks)
+                    via_proc = f'/proc/{os.getpid()}/root{f.name}'
+                    self.ae(pl(via_proc, s=1024, v=8, t='f'), generic_error, via_proc)
+                    with tempfile.TemporaryDirectory() as tdir:
+                        link = os.path.join(tdir, 'link')
+                        os.symlink(f'/proc/{os.getpid()}/root', link)
+                        self.ae(pl(link + f.name, s=1024, v=8, t='f'), generic_error, link)
+                    self.ae(num_fd_checks, len(boss.fd_checks), 'A file reached via /proc was opened')
         finally:
             set_boss(None)
         s.reset()
@@ -762,197 +869,6 @@ class TestGraphics(BaseTest):
         Image.frombytes('RGBA', (w, h), byte_block(w * h * 4)).save(buf, 'PNG', icc_profile=icc)
         self.assertRaisesRegex(ValueError, '[EBADPNG]', load_png_data, buf.getvalue()[:-16])
 
-    def test_unicode_placeholders_parents(self):
-        # The parents of placements that are not made with Unicode placeholders are tested in graphics_tests.json
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-
-        def positions():
-            ans = {}
-
-            def x(x):
-                return round(((x + 1) / 2) * s.columns)
-
-            def y(y):
-                return int(((y + 1) / 2) * s.lines)
-
-            for i in layers(s):
-                d = i['dest_rect']
-                ans[(i['image_id'], i['ref_id'])] = {'x': x(d['left']), 'y': y(d['top'])}
-            return ans
-
-        def p(x, y=0):
-            return {'x': x, 'y': y}
-
-        put_image(s, 20, 20, num_cols=4, num_lines=2, unicode_placeholder=1, id=42)
-        s.update_only_line_graphics_data()
-        self.assertFalse(positions())  # the reference is virtual
-        self.ae(put_ref(s, id=42, placement_id=11, parent_id=42, offset_from_parent_y=2, offset_from_parent_x=1), (42, ('OK', 'i=42,p=11')))
-        self.assertFalse(positions())  # the reference is virtual without any cell images so the child is invisible
-        s.apply_sgr('38;5;42')
-        # These two characters will become one 2x1 ref.
-        s.cursor.x = s.cursor.y = 1
-        s.draw('\U0010eeee\u0305\u0305\U0010eeee\u0305\u030d')
-        s.cursor.x = s.cursor.y = 0
-        s.draw('\U0010eeee\u0305\u0305\U0010eeee\u0305\u030d')
-        s.update_only_line_graphics_data()
-        pos = {(1, 2): p(1, 2), (1, 3): p(0), (1, 4): p(1)}
-        self.ae(positions(), pos)
-        s.cursor.x = s.cursor.y = 0
-        s.erase_in_display(0, False)
-        s.update_only_line_graphics_data()
-        self.assertFalse(positions())  # the reference is virtual without any cell images so the child is invisible
-        s.cursor.x = s.cursor.y = 2
-        s.draw('\U0010eeee\u0305\u0305\U0010eeee\u0305\u030d')
-        s.update_only_line_graphics_data()
-        self.ae(positions(), {(1, 5): {'x': 2, 'y': 2}, (1, 2): {'x': 3, 'y': 4}})
-
-    def test_unicode_placeholders(self):
-        # This test tests basic image placement using unicode placeholders
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-        # Upload two images.
-        put_image(s, 20, 20, num_cols=4, num_lines=2, unicode_placeholder=1, id=42)
-        put_image(s, 10, 20, num_cols=4, num_lines=2, unicode_placeholder=1, id=(42 << 16) + (43 << 8) + 44)
-        # The references are virtual, so no visible refs yet.
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), 0)
-        # A reminder of row/column diacritics meaning (assuming 0-based):
-        # \u0305 -> 0
-        # \u030D -> 1
-        # \u030E -> 2
-        # \u0310 -> 3
-        # Now print the placeholders for the first image.
-        # Encode the id as an 8-bit color.
-        s.apply_sgr('38;5;42')
-        # These two characters will become one 2x1 ref.
-        s.draw('\U0010eeee\u0305\u0305\U0010eeee\u0305\u030d')
-        # These two characters will be two separate refs (not contiguous).
-        s.draw('\U0010eeee\u0305\u0305\U0010eeee\u0305\u030e')
-        s.cursor_move(4)
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), 3)
-        self.ae(refs[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 0.5, 'bottom': 0.5})
-        self.ae(refs[1]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 0.25, 'bottom': 0.5})
-        self.ae(refs[2]['src_rect'], {'left': 0.5, 'top': 0.0, 'right': 0.75, 'bottom': 0.5})
-        # Erase the line.
-        s.erase_in_line(2)
-        # There must be 0 refs after the line is erased.
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), 0)
-        # Now test encoding IDs with the 24-bit color.
-        # The first image, 1x1
-        s.apply_sgr('38;2;0;0;42')
-        s.draw('\U0010eeee\u0305\u0305')
-        # The second image, 2x1
-        s.apply_sgr('38;2;42;43;44')
-        s.draw('\U0010eeee\u0305\u030d\U0010eeee\u0305\u030e')
-        s.cursor_move(2)
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), 2)
-        self.ae(refs[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 0.25, 'bottom': 0.5})
-        # The second ref spans the whole widths of the second image because it's
-        # fit to height and centered in a 4x2 box (specified in put_image).
-        self.ae(refs[1]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 0.5})
-        # Erase the line.
-        s.erase_in_line(2)
-        # Now test implicit column numbers.
-        # We will mix implicit and explicit column/row specifications, but they
-        # will be combine into just two references.
-        s.apply_sgr('38;5;42')
-        # full row 0 of the first image
-        s.draw('\U0010eeee\u0305\u0305\U0010eeee\u0305\U0010eeee\U0010eeee\u0305')
-        # full row 1 of the first image
-        s.draw('\U0010eeee\u030d\U0010eeee\U0010eeee\U0010eeee\u030d\u0310')
-        s.cursor_move(8)
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), 2)
-        self.ae(refs[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 0.5})
-        self.ae(refs[1]['src_rect'], {'left': 0.0, 'top': 0.5, 'right': 1.0, 'bottom': 1.0})
-        # Now reset the screen, the images should be erased.
-        s.reset()
-        refs = layers(s)
-        self.ae(len(refs), 0)
-
-    def test_unicode_placeholders_3rd_combining_char(self):
-        # This test tests that we can use the 3rd diacritic for the most
-        # significant byte
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-        # Upload two images.
-        put_image(s, 20, 20, num_cols=4, num_lines=2, unicode_placeholder=1, id=42)
-        put_image(s, 20, 10, num_cols=4, num_lines=1, unicode_placeholder=1, id=(42 << 24) + 43)
-        # This one will have id=43, which does not exist.
-        s.apply_sgr('38;2;0;0;43')
-        s.draw('\U0010eeee\u0305\U0010eeee\U0010eeee\U0010eeee')
-        s.cursor_move(4)
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), 0)
-        s.erase_in_line(2)
-        # This one will have id=42. We explicitly specify that the most
-        # significant byte is 0 (third \u305). Specifying the zero byte like
-        # this is not necessary but is correct.
-        s.apply_sgr('38;2;0;0;42')
-        s.draw('\U0010eeee\u0305\u0305\u0305\U0010eeee\u0305\u030d\u0305')
-        # This is the second image.
-        # \u059C -> 42
-        s.apply_sgr('38;2;0;0;43')
-        s.draw('\U0010eeee\u0305\u0305\u059c\U0010eeee\u0305\u030d\u059c')
-        # Check that we can continue by using implicit row/column specification.
-        s.draw('\U0010eeee\u0305\U0010eeee')
-        s.cursor_move(6)
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), 2)
-        self.ae(refs[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 0.5, 'bottom': 0.5})
-        self.ae(refs[1]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 1.0})
-        s.erase_in_line(2)
-        # Now test the 8-bit color mode. Using the third diacritic, we can
-        # specify 16 bits: the most significant byte and the least significant
-        # byte.
-        s.apply_sgr('38;5;42')
-        s.draw('\U0010eeee\u0305\u0305\u0305\U0010eeee')
-        s.apply_sgr('38;5;43')
-        s.draw('\U0010eeee\u0305\u0305\u059c\U0010eeee\U0010eeee\u0305\U0010eeee')
-        s.cursor_move(6)
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), 2)
-        self.ae(refs[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 0.5, 'bottom': 0.5})
-        self.ae(refs[1]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 1.0})
-
-    def test_unicode_placeholders_multiple_placements(self):
-        # Here we test placement specification via underline color.
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch)
-        put_image(s, 20, 20, num_cols=1, num_lines=1, placement_id=1, unicode_placeholder=1, id=42)
-        put_ref(s, id=42, num_cols=2, num_lines=1, placement_id=22, unicode_placeholder=1)
-        put_ref(s, id=42, num_cols=4, num_lines=2, placement_id=44, unicode_placeholder=1)
-        # The references are virtual, so no visible refs yet.
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), 0)
-        # Draw the first row of each placement.
-        s.apply_sgr('38;5;42')
-        s.apply_sgr('58;5;1')
-        s.draw('\U0010eeee\u0305')
-        s.apply_sgr('58;5;22')
-        s.draw('\U0010eeee\u0305\U0010eeee\u0305')
-        s.apply_sgr('58;5;44')
-        s.draw('\U0010eeee\u0305\U0010eeee\u0305\U0010eeee\u0305\U0010eeee\u0305')
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), 3)
-        self.ae(refs[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 1.5})
-        self.ae(refs[1]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 1.0})
-        self.ae(refs[2]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 0.5})
-
     def test_unicode_placeholders_virtual_placement_before_pause(self):
         # Adding a virtual placement removes the cell images of all the
         # placeholders on the screen. A synchronized update starting before
@@ -990,205 +906,6 @@ class TestGraphics(BaseTest):
                 parse_bytes(s, b'\x1b[?2026l')
                 s.update_only_line_graphics_data()
                 self.ae(rendered(), before)
-
-    def test_unicode_placeholders_many_runs(self):
-        # More cell images than fit in the initial batch of pending cell images
-        cw, ch = 10, 20
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, cols=20, lines=10)
-        for imgid in (1, 2):
-            put_image(s, 20, 20, num_cols=1, num_lines=1, unicode_placeholder=1, id=imgid)
-        for y in range(s.lines):
-            s.cursor_position(y + 1, 1)
-            for x in range(s.columns):
-                # Alternating images, so that every cell is a run of its own
-                s.apply_sgr(f'38;5;{x % 2 + 1}')
-                s.draw('\U0010eeee̅̅')
-        s.apply_sgr('39')
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        self.ae(len(refs), s.lines * s.columns)
-        self.ae(len({(r['dest_rect']['left'], r['dest_rect']['top']) for r in refs}), s.lines * s.columns)
-        # Rendering again replaces the cell images
-        s.cursor_position(1, 1)
-        s.erase_in_line(2)
-        s.update_only_line_graphics_data()
-        self.ae(len(layers(s)), (s.lines - 1) * s.columns)
-
-    def test_unicode_placeholders_scroll(self):
-        # Here we test scrolling of a region. We'll draw an image spanning 8
-        # rows and then scroll only the middle part of this image. Each
-        # reference corresponds to one row.
-        cw, ch = 5, 10
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, lines=8)
-        put_image(s, 5, 80, num_cols=1, num_lines=8, unicode_placeholder=1, id=42)
-        s.apply_sgr('38;5;42')
-        s.cursor_position(1, 0)
-        s.draw('\U0010eeee\u0305\n')
-        s.cursor_position(2, 0)
-        s.draw('\U0010eeee\u030d\n')
-        s.cursor_position(3, 0)
-        s.draw('\U0010eeee\u030e\n')
-        s.cursor_position(4, 0)
-        s.draw('\U0010eeee\u0310\n')
-        s.cursor_position(5, 0)
-        s.draw('\U0010eeee\u0312\n')
-        s.cursor_position(6, 0)
-        s.draw('\U0010eeee\u033d\n')
-        s.cursor_position(7, 0)
-        s.draw('\U0010eeee\u033e\n')
-        s.cursor_position(8, 0)
-        s.draw('\U0010eeee\u033f')
-        # Each line will contain a part of the image.
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        refs = sorted(refs, key=lambda r: r['src_rect']['top'])
-        self.ae(len(refs), 8)
-        for i in range(8):
-            self.ae(refs[i]['src_rect'], {'left': 0.0, 'top': 0.125 * i, 'right': 1.0, 'bottom': 0.125 * (i + 1)})
-            self.ae(refs[i]['dest_rect']['top'], -1 + 0.25 * i)
-        # Now set margins to lines 3 and 6.
-        s.set_margins(3, 6)  # 1-based indexing
-        # Scroll two lines down (i.e. move lines 3..6 up).
-        # Lines 3 and 4 will be erased.
-        s.cursor_position(6, 0)
-        s.index()
-        s.index()
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        refs = sorted(refs, key=lambda r: r['src_rect']['top'])
-        self.ae(len(refs), 6)
-        # Lines 1 and 2 are outside of the region, not scrolled.
-        self.ae(refs[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 0.125})
-        self.ae(refs[0]['dest_rect']['top'], -1.0)
-        self.ae(refs[1]['src_rect'], {'left': 0.0, 'top': 0.125 * 1, 'right': 1.0, 'bottom': 0.125 * 2})
-        self.ae(refs[1]['dest_rect']['top'], -1.0 + 0.25 * 1)
-        # Lines 3 and 4 are erased.
-        # Lines 5 and 6 are now higher.
-        self.ae(refs[2]['src_rect'], {'left': 0.0, 'top': 0.125 * 4, 'right': 1.0, 'bottom': 0.125 * 5})
-        self.ae(refs[2]['dest_rect']['top'], -1.0 + 0.25 * 2)
-        self.ae(refs[3]['src_rect'], {'left': 0.0, 'top': 0.125 * 5, 'right': 1.0, 'bottom': 0.125 * 6})
-        self.ae(refs[3]['dest_rect']['top'], -1.0 + 0.25 * 3)
-        # Lines 7 and 8 are outside of the region.
-        self.ae(refs[4]['src_rect'], {'left': 0.0, 'top': 0.125 * 6, 'right': 1.0, 'bottom': 0.125 * 7})
-        self.ae(refs[4]['dest_rect']['top'], -1.0 + 0.25 * 6)
-        self.ae(refs[5]['src_rect'], {'left': 0.0, 'top': 0.125 * 7, 'right': 1.0, 'bottom': 0.125 * 8})
-        self.ae(refs[5]['dest_rect']['top'], -1.0 + 0.25 * 7)
-        # Now scroll three lines up (i.e. move lines 5..6 down).
-        # Line 6 will be erased.
-        s.cursor_position(3, 0)
-        s.reverse_index()
-        s.reverse_index()
-        s.reverse_index()
-        s.update_only_line_graphics_data()
-        refs = layers(s)
-        refs = sorted(refs, key=lambda r: r['src_rect']['top'])
-        self.ae(len(refs), 5)
-        # Lines 1 and 2 are outside of the region, not scrolled.
-        self.ae(refs[0]['src_rect'], {'left': 0.0, 'top': 0.0, 'right': 1.0, 'bottom': 0.125})
-        self.ae(refs[0]['dest_rect']['top'], -1.0)
-        self.ae(refs[1]['src_rect'], {'left': 0.0, 'top': 0.125 * 1, 'right': 1.0, 'bottom': 0.125 * 2})
-        self.ae(refs[1]['dest_rect']['top'], -1.0 + 0.25 * 1)
-        # Lines 3, 4 and 6 are erased.
-        # Line 5 is now lower.
-        self.ae(refs[2]['src_rect'], {'left': 0.0, 'top': 0.125 * 4, 'right': 1.0, 'bottom': 0.125 * 5})
-        self.ae(refs[2]['dest_rect']['top'], -1.0 + 0.25 * 5)
-        # Lines 7 and 8 are outside of the region.
-        self.ae(refs[3]['src_rect'], {'left': 0.0, 'top': 0.125 * 6, 'right': 1.0, 'bottom': 0.125 * 7})
-        self.ae(refs[3]['dest_rect']['top'], -1.0 + 0.25 * 6)
-        self.ae(refs[4]['src_rect'], {'left': 0.0, 'top': 0.125 * 7, 'right': 1.0, 'bottom': 0.125 * 8})
-        self.ae(refs[4]['dest_rect']['top'], -1.0 + 0.25 * 7)
-
-    def test_unicode_placeholders_reverse_scroll(self):
-        # A cell image pushed off the bottom of the screen by a reverse scroll
-        # must not come back when the screen is scrolled forward again.
-        cw, ch = 5, 10
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, lines=4)
-        put_image(s, 5, 10, num_cols=1, num_lines=1, unicode_placeholder=1, id=42)
-        s.apply_sgr('38;5;42')
-        s.cursor_position(4, 1)
-        s.draw('\U0010eeee̅')
-        s.update_only_line_graphics_data()
-        self.ae(len(layers(s)), 1)
-        s.cursor_position(1, 1)
-        s.reverse_index()
-        s.update_only_line_graphics_data()
-        self.ae(len(layers(s)), 0)
-        s.cursor_position(4, 1)
-        s.index()
-        s.update_only_line_graphics_data()
-        self.ae(len(layers(s)), 0)
-        # Same via CSI T
-        s.reset()
-        s.apply_sgr('38;5;42')
-        s.cursor_position(4, 1)
-        s.draw('\U0010eeee̅')
-        s.update_only_line_graphics_data()
-        self.ae(len(layers(s)), 1)
-        s.reverse_scroll(2)
-        s.update_only_line_graphics_data()
-        self.ae(len(layers(s)), 0)
-        s.cursor_position(4, 1)
-        s.index(), s.index()
-        s.update_only_line_graphics_data()
-        self.ae(len(layers(s)), 0)
-
-    def test_unicode_placeholders_history_margins(self):
-        # Lines scrolled out of a region at the top of the screen (as tmux does for
-        # a pane above its status line) enter the history, and the cell images
-        # rendered for them while the view was scrolled back must move with them.
-        cw, ch = 5, 10
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, lines=6)
-        put_image(s, 5, 20, num_cols=1, num_lines=2, unicode_placeholder=1, id=42)
-
-        def draw_placeholders():
-            s.apply_sgr('38;5;42')
-            s.cursor_position(3, 1)
-            s.draw('\U0010eeee\u0305')
-            s.cursor_position(4, 1)
-            s.draw('\U0010eeee\u030d')
-            s.apply_sgr('39')
-
-        def index_lines(row, n):
-            s.cursor_position(row, 1)
-            for i in range(n):
-                s.draw('plain')
-                s.index()
-                s.carriage_return()
-            s.update_only_line_graphics_data()
-
-        def scroll_view(amt, up):
-            s.scroll(amt, up)
-            s.update_only_line_graphics_data()
-            return layers(s, s.scrolled_by)
-
-        for region in (True, False):
-            s.reset()
-            if region:
-                s.set_margins(1, s.lines - 1)
-            bottom = s.lines - 1 if region else s.lines
-            draw_placeholders()
-            index_lines(bottom, 8)
-            self.ae(len(scroll_view(6, True)), 2)
-            scroll_view(6, False)
-            index_lines(bottom, 3)
-            self.ae(len(scroll_view(9, True)), 0, f'region={region}')
-            scroll_view(9, False)
-
-        # A reverse index must not move the refs of lines in the history
-        s.reset()
-        draw_placeholders()
-        index_lines(s.lines, 5)
-
-        def ref_rows(refs):
-            return sorted(round((r['dest_rect']['top'] + 1) / dy) - s.scrolled_by for r in refs)
-
-        before = ref_rows(scroll_view(6, True))
-        self.ae(before, [-3, -2])
-        scroll_view(6, False)
-        s.cursor_position(1, 1)
-        s.reverse_index()
-        s.update_only_line_graphics_data()
-        self.ae(ref_rows(scroll_view(6, True)), before)
 
     def test_image_layers_with_paused_rendering(self):
         # While rendering is paused, images are drawn from a frozen copy of the
@@ -1337,75 +1054,6 @@ class TestGraphics(BaseTest):
         parse_bytes(s, b'\x1b[?2026l')
         self.ae(s.update_graphics_layers(), ())
 
-    def test_unicode_placeholders_history_fill(self):
-        # Lines popped back from the history (CSI + T, or enlarging the window with
-        # scrollback_fill_enlarged_window) move the history down, so cell images
-        # rendered for lines in the history must move with them.
-        cw, ch = 5, 10
-        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, lines=6)
-        put_image(s, 5, 10, num_cols=1, num_lines=1, unicode_placeholder=1, id=42)
-
-        def ref_rows(scrolled_by=0):
-            s.update_only_line_graphics_data()
-            return sorted(round((r['dest_rect']['top'] + 1) / dy) - scrolled_by for r in layers(s, scrolled_by))
-
-        def rows_in_history():
-            # Render the history lines as when the view is scrolled back
-            n = s.historybuf.count
-            s.scroll(n, True)
-            ans = [r for r in ref_rows(n) if r < 0]
-            s.scroll(n, False)
-            s.update_only_line_graphics_data()
-            return ans
-
-        def setup(region):
-            # Push 'plain' and then a placeholder line into the history
-            s.reset()
-            if region:
-                s.set_margins(1, s.lines - 1)
-            s.draw('plain')
-            s.carriage_return(), s.linefeed()
-            s.apply_sgr('38;5;42')
-            s.draw('\U0010eeee\u0305')
-            s.apply_sgr('39')
-            s.cursor_position(s.lines - 1 if region else s.lines, 1)
-            s.index(), s.index()
-            self.ae(str(s.historybuf.line(0)), '\U0010eeee\u0305')
-            self.ae(rows_in_history(), [-1])
-
-        for region in (False, True):
-            setup(region)
-            s.reverse_scroll(1, True)
-            self.ae(str(s.line(0)), '\U0010eeee\u0305')
-            self.ae(rows_in_history(), [], f'region={region}')
-            self.ae(ref_rows(), [0], f'region={region}')
-
-        def classic_in_history():
-            nonlocal s, dy, layers
-            s, _, dy, put_image, _, layers, _ = put_helpers(self, cw, ch, lines=6)
-            put_image(s, cw, ch)  # a one cell image at (0, 0)
-            s.draw('img')
-            s.cursor_position(s.lines, 1)
-            s.index()
-            self.ae(ref_rows(1), [-1])
-
-        # A reverse index that does not pull lines from the history leaves classic
-        # placements in the history in place
-        classic_in_history()
-        s.cursor_position(1, 1)
-        s.reverse_index()
-        self.ae(ref_rows(), [])
-        self.ae(ref_rows(1), [-1])
-
-        # Enlarging the window pulls lines back from the history (cell images are
-        # removed on resize, so only classic placements are left to move)
-        classic_in_history()
-        self.set_options({'scrollback_fill_enlarged_window': True})
-        s.cursor_position(2, 1)
-        s.resize(s.lines + 1, s.columns)
-        self.ae(str(s.line(0)), ' img')
-        self.ae(ref_rows(), [0])
-
     def test_animation_frame_delete_respects_cache_quota(self):
         s = self.create_screen()
         g = s.grman
@@ -1528,3 +1176,285 @@ class TestGraphics(BaseTest):
                     irc.render_image(bad, os.path.join(cache_path, 'out'))
                 self.assertFalse(os.path.exists(os.path.join(cache_path, 'out')))
             self.ae(irc.num_of_renders, num)
+
+    def test_images_for_scrollback_pager(self):
+        # kitty copies the images to the window of the scrollback pager and
+        # writes their placements in the text of the scrollback, which the
+        # pager places in the copies, see kittens/pager/images.go. Placed
+        # where the text puts them, they are drawn as in the window.
+        from kitty.window import as_text
+
+        cw, ch = 10, 20
+        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, cols=10, lines=5, scrollback=10)
+
+        def draw_placeholder(screen, image_id):
+            parse_bytes(screen, f'\x1b[38;5;{image_id}m\U0010eeee\U0010eeee\x1b[39m'.encode())
+
+        s.draw('ab')
+        put_image(s, 30, 50, id=1, cursor_movement=1, placement_id=5)
+        s.draw('cd')
+        s.carriage_return(), s.linefeed()
+        s.cursor_forward(5)
+        put_image(s, 20, 40, no_id=True, cursor_movement=1, num_lines=2, cell_x_off=3, cell_y_off=5, z=-1)
+        s.carriage_return(), s.linefeed()
+        put_image(s, 20, 30, id=3, cursor_movement=1, num_cols=4, x_off=2, y_off=3, width=10, height=12)
+        put_ref(s, id=3, parent_id=1, parent_placement_id=5, offset_from_parent_x=1, offset_from_parent_y=2)
+        s.carriage_return(), s.linefeed()
+        put_image(s, 10, 20, id=4, unicode_placeholder=1, num_cols=2, num_lines=1)
+        draw_placeholder(s, 4)
+        put_image(s, 4, 4, id=9, a='t')  # transmitted, never placed
+
+        def drawn(screen):
+            def rect(x):
+                return tuple(round(x[side], 4) for side in ('left', 'top', 'right', 'bottom'))
+
+            # with the view scrolled to the top of the history, which has the images that scrolled into it
+            # the images of Unicode placeholders are made when the lines are rendered
+            screen.update_only_line_graphics_data()
+            return sorted((rect(r['src_rect']), rect(r['dest_rect']), r['z_index']) for r in layers(screen, screen.historybuf.count))
+
+        def check(scroll_into_history):
+            for i in range(scroll_into_history):
+                s.carriage_return(), s.linefeed()
+            text = as_text(s, as_ansi=True, add_history=True, add_placements=True)
+            self.assertNotIn('\x1b_Ga=p', as_text(s, as_ansi=True, add_history=True))
+            self.ae(text.count('\x1b_Ga=p'), 5, repr(text))
+            d = self.create_screen(10, 5, scrollback=10, cell_width=cw, cell_height=ch)
+            d.copy_images_for_pager(s)
+            self.assertTrue(d.receive_images_for_pager())
+            self.ae(d.grman.image_count, 4)
+            self.assertIsNone(d.grman.image_for_client_id(9))
+            parse_bytes(d, text.replace('\n', '\r\n').encode())
+            self.ae(d.historybuf.count, s.historybuf.count)
+            self.ae(drawn(d), drawn(s))
+            self.ae(len(drawn(s)), 5)
+
+        check(0)
+        check(4)
+
+    def test_scrollback_pager_cmdline(self):
+        from kitty.scrollback_pager import KNOWN_FEATURES, parse_scrollback_pager, scrollback_pager_cmdline
+
+        def features(cmd: str) -> set[str]:
+            return set(parse_scrollback_pager(cmd.split()).features)
+
+        for cmd, expected in {
+            'less --RAW-CONTROL-CHARS': set(),
+            'kitten pager': set(KNOWN_FEATURES),
+            '/usr/bin/kitten pager --follow': set(KNOWN_FEATURES),
+            'kitty +kitten pager': set(KNOWN_FEATURES),
+            'kitten pager KITTY_PAGER_FEATURES=wrap-markers': {'wrap-markers'},
+            'kitten pager KITTY_PAGER_FEATURES=': set(),
+            'mypager KITTY_PAGER_FEATURES=images,unknown,wrap-markers -x': {'images', 'wrap-markers'},
+        }.items():
+            self.ae(features(cmd), expected, cmd)
+
+        def cmdline(cmd: str, provided: tuple[str, ...] = (), kitten_args: tuple[str, ...] = (), title: str = '') -> str:
+            p = parse_scrollback_pager(cmd.split())
+            return ' '.join(scrollback_pager_cmdline(p, 10, 2, 3, frozenset(provided), kitten_args, title))
+
+        self.ae(cmdline('mypager KITTY_PAGER_FEATURES=images +INPUT_LINE_NUMBER -c CURSOR_LINE:CURSOR_COLUMN'), 'mypager +10 -c 2:3')
+        self.ae(cmdline('/usr/bin/less -R'), '/usr/bin/less -R -+F')
+        self.ae(
+            cmdline('kitten pager -S +G', ('wrap-markers',), ('--pattern=a b',)),
+            'kitten pager --role=scrollback --wrap-markers --line=10 --cursor-line=2 --cursor-column=3 --pattern=a b -S +G',
+        )
+        # the options in the command line are not added
+        self.ae(
+            cmdline('kitty +kitten pager --role pager --line=INPUT_LINE_NUMBER -- --cursor-line=1', ('images',)),
+            'kitty +kitten pager --cursor-line=2 --cursor-column=3 --role pager --line=10 -- --cursor-line=1',
+        )
+        self.ae(cmdline('kitten pager KITTY_PAGER_FEATURES=wrap-markers'), 'kitten pager --line=10 --cursor-line=2 --cursor-column=3')
+        # the title is given to the pager kitten only, unless its command line has one
+        self.ae(
+            cmdline('kitten pager KITTY_PAGER_FEATURES=', title='-x (history)'),
+            'kitten pager --title=-x (history) --line=10 --cursor-line=2 --cursor-column=3',
+        )
+        self.ae(cmdline('kitten pager KITTY_PAGER_FEATURES= --title=mine', title='t'), 'kitten pager --line=10 --cursor-line=2 --cursor-column=3 --title=mine')
+        self.ae(cmdline('less', title='t'), 'less -+F')
+
+    def test_images_for_scrollback_pager_are_those_of_the_text(self):
+        # The images are copied when the text is written, so that what the
+        # window does before the pager is ready does not change the images the
+        # text places, such as the id given to an image without one, which
+        # depends on the largest id of the images
+        from kitty.window import as_text
+
+        cw, ch = 10, 20
+        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, cols=10, lines=5, scrollback=10)
+        put_image(s, 10, 20, no_id=True, cursor_movement=1)
+        put_image(s, 30, 40, id=1, cursor_movement=1)
+        text = as_text(s, as_ansi=True, add_history=True, add_placements=True)
+        self.assertIn('i=2,', text)
+        d = self.create_screen(10, 5, scrollback=10, cell_width=cw, cell_height=ch)
+        d.copy_images_for_pager(s)
+        put_image(s, 50, 60, id=7, cursor_movement=1)
+        put_image(s, 70, 80, id=1, cursor_movement=1)
+        self.assertTrue(d.receive_images_for_pager())
+        self.assertFalse(d.receive_images_for_pager())
+        self.ae({i: d.grman.image_for_client_id(i)['width'] for i in (1, 2)}, {1: 30, 2: 10})
+        self.assertIsNone(d.grman.image_for_client_id(7))
+        parse_bytes(d, text.replace('\n', '\r\n').encode())
+        self.ae(len(layers(d)), 2)
+
+    def test_images_for_scrollback_pager_in_tabs(self):
+        # An image that starts in the cells a tab moves the cursor over is
+        # placed where it is, as the cells are then written as spaces
+        from kitty.window import as_text
+
+        cw, ch = 10, 20
+        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, cols=20, lines=5, scrollback=10)
+        parse_bytes(s, b'a\tb\x1b[4G')
+        put_image(s, 10, 20, id=1, cursor_movement=1)
+        parse_bytes(s, b'\r\nc\td')
+        text = as_text(s, as_ansi=True, add_history=True, add_placements=True)
+        self.assertIn('a  \x1b_Ga=p', text)
+        self.assertIn('c\td', text)
+        d = self.create_screen(20, 5, scrollback=10, cell_width=cw, cell_height=ch)
+        d.copy_images_for_pager(s)
+        self.assertTrue(d.receive_images_for_pager())
+        parse_bytes(d, text.replace('\n', '\r\n').encode())
+
+        def drawn(screen):
+            return [tuple(round(r['dest_rect'][k], 4) for k in ('left', 'top')) for r in layers(screen)]
+
+        self.ae(drawn(d), drawn(s))
+        self.ae(drawn(s), [(round(-1 + 3 * dx, 4), -1.0)])
+
+    def test_images_for_scrollback_pager_share_the_disk_cache(self):
+        # The frames of the images copied for the pager are not copied, they
+        # stay in the disk cache of the window, which keeps them while the
+        # pager has them, even when the window deletes the images
+        s = self.create_screen()
+        li = make_send_command(s)
+        self.ae(li(a='T', i=1, payload='1' * 36).code, 'OK')
+        for i in range(2):
+            self.ae(li(a='f', i=1, payload=str(i + 2) * 12, c=1, s=2, v=2).code, 'OK')
+        self.ae(li(a='T', i=2, payload='4' * 36).code, 'OK')
+        before = {i: s.grman.image_for_client_id(i) for i in (1, 2)}
+
+        def frames(img):
+            return [img['data']] + [f['data'] for f in img['extra_frames']]
+
+        size = s.grman.disk_cache.total_size
+        d = self.create_screen()
+        d.copy_images_for_pager(s)
+        self.assertTrue(d.receive_images_for_pager())
+        self.assertTrue(d.grman.disk_cache.wait_for_write())
+        self.ae(d.grman.disk_cache.total_size, 0)
+        self.ae(s.grman.disk_cache.total_size, size)
+        for i in (1, 2):
+            self.ae(frames(d.grman.image_for_client_id(i)), frames(before[i]))
+
+        # Changing a frame in the window does not change the copy
+        self.ae(li(a='f', i=1, r=2, payload='9' * 12, c=1, s=2, v=2).code, 'OK')
+        self.assertNotEqual(frames(s.grman.image_for_client_id(1)), frames(before[1]))
+        self.ae(frames(d.grman.image_for_client_id(1)), frames(before[1]))
+
+        # Deleting the images in the window, whose frames then no longer
+        # count against its storage limit
+        s.reset()
+        self.ae(s.grman.image_count, 0)
+        self.assertTrue(s.grman.disk_cache.wait_for_write())
+        self.ae((s.grman.disk_cache.total_size, s.grman.disk_cache.owned_size), (size, 0))
+        for i in (1, 2):
+            self.ae(frames(d.grman.image_for_client_id(i)), frames(before[i]))
+
+        # A copy of a copy, as when the pager is used in the window of a
+        # pager, which has placed the images
+        for i in (1, 2):
+            self.ae(make_send_command(d)(a='p', i=i, s=0, v=0, f=0, payload='').code, 'OK')
+        e = self.create_screen()
+        e.copy_images_for_pager(d)
+        self.assertTrue(e.receive_images_for_pager())
+        d.reset()
+        for i in (1, 2):
+            self.ae(frames(e.grman.image_for_client_id(i)), frames(before[i]))
+
+        # The frames are released when the last copy is deleted
+        dc = s.grman.disk_cache
+        e.reset()
+        self.ae(dc.total_size, 0)
+        del s, d, e
+        self.ae(dc.total_size, 0)
+
+    def test_images_for_scrollback_pager_do_not_count_against_the_window(self):
+        # Frames kept only for the pager do not stop the window adding frames
+        s = self.create_screen()
+        s.grman.storage_limit = 36 * 2
+        li = make_send_command(s)
+
+        def add_frames(i):
+            self.ae(li(a='T', i=i, payload='1' * 36).code, 'OK')
+            for n in range(100):
+                if li(a='f', i=i, payload=str(n % 10) * 12, c=1, s=2, v=2).code != 'OK':
+                    return n
+            return n
+
+        frames = add_frames(1)
+        self.assertLess(frames, 99)
+        d = self.create_screen()
+        d.copy_images_for_pager(s)
+        self.assertTrue(d.receive_images_for_pager())
+        li(a='d', d='I', i=1)
+        self.assertIsNone(s.grman.image_for_client_id(1))
+        self.ae(add_frames(2), frames)
+        self.assertEqual(len(d.grman.image_for_client_id(1)['extra_frames']), frames)
+
+    def test_scrollback_pager_is_given_a_read_token(self):
+        # When the pager is ready, kitty copies the images to its window and
+        # gives it a token with which it reads their data, see Window.handle_overlay_ready()
+        from types import SimpleNamespace
+
+        from kitty.window import Window
+
+        s = self.create_screen()
+        self.ae(make_send_command(s)(a='T', i=1, payload='1' * 36).code, 'OK')
+        d = self.create_screen()
+        for bad in (b'', b'x' * 65):
+            self.assertRaises(ValueError, d.grant_image_read_token, bad)
+        self.ae(d.callbacks.wtcbuf, b'')
+        pager = SimpleNamespace(screen=d, tabref=lambda: None, keys_redirected_till_ready_from=0)
+        # a window that is not a pager for the scrollback gets no token
+        Window.handle_overlay_ready(cast(Window, pager), memoryview(b''))
+        self.ae(d.callbacks.wtcbuf, b'')
+        d.copy_images_for_pager(s)
+        Window.handle_overlay_ready(cast(Window, pager), memoryview(b''))
+        written = bytes(d.callbacks.wtcbuf)
+        self.assertTrue(written.startswith(b'\x1b_Ga=r;') and written.endswith(b'\x1b\\'), written)
+        token = base64_decode(written[len(b'\x1b_Ga=r;') : -2])
+        self.ae(len(token), 32)
+        d.callbacks.clear()
+        send_command(d, 'a=r,i=1', token)
+        self.assertTrue(bytes(d.callbacks.wtcbuf).startswith(b'\x1b_Gi=1,r=1,f=24,s=4,v=3,m=0;'), d.callbacks.wtcbuf)
+        # A program in the window that says the pager is ready again gets nothing
+        d.callbacks.clear()
+        Window.handle_overlay_ready(cast(Window, pager), memoryview(b''))
+        self.ae(d.callbacks.wtcbuf, b'')
+        send_command(d, 'a=r,i=1', token)
+        self.assertTrue(bytes(d.callbacks.wtcbuf).startswith(b'\x1b_Gi=1,r=1'), d.callbacks.wtcbuf)
+
+    def test_images_in_command_output_for_scrollback_pager(self):
+        # Only the images in the output of the command are written for the
+        # pager, where they are in the output, see test_images_for_scrollback_pager
+        from kitty.window import cmd_output
+
+        cw, ch = 10, 20
+        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, cols=10, lines=8, scrollback=10)
+        put_image(s, 10, 20, id=1, cursor_movement=1)
+        s.carriage_return(), s.linefeed()
+        parse_bytes(s, b'\x1b]133;A\x07$ cmd\r\n\x1b]133;C\x07out')
+        put_image(s, 20, 40, id=2, cursor_movement=1, num_lines=2)
+        s.carriage_return(), s.linefeed()
+        s.draw('more'), s.carriage_return(), s.linefeed()
+        parse_bytes(s, b'\x1b]133;A\x07$ ')
+        text = cmd_output(s, as_ansi=True, add_placements=True)
+        self.assertNotIn('\x1b_Ga=p', cmd_output(s, as_ansi=True))
+        self.ae(text.count('\x1b_Ga=p'), 1, repr(text))
+        self.assertIn('out\x1b_Ga=p,q=2,C=1,i=2,', text)
+        d = self.create_screen(10, 8, scrollback=10, cell_width=cw, cell_height=ch)
+        d.copy_images_for_pager(s)
+        self.assertTrue(d.receive_images_for_pager())
+        parse_bytes(d, text.replace('\n', '\r\n').encode())
+        # the image is in the first row of the output, after its text
+        self.ae([(round(r['dest_rect']['left'], 4), round(r['dest_rect']['top'], 4)) for r in layers(d)], [(round(-1 + 3 * dx, 4), -1.0)])

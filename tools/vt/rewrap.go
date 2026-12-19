@@ -44,6 +44,10 @@ type rewrap_state struct {
 	prev_src_line_ended_with_wrap                                              bool
 	current_src_line_has_multline_cells, current_dest_line_has_multiline_cells bool
 	dest_line_from_linebuf, src_is_in_linebuf                                  bool
+	// Whether the src line, which continues the line above, has a bidi
+	// record, which the dest row its cells are copied to takes if it has
+	// none, see join_bidi_record()
+	join_bidi bool
 }
 
 func (r *rewrap_state) src_xnum() uint  { return r.src_lb.xnum }
@@ -124,12 +128,29 @@ func (r *rewrap_state) first_dest_line() {
 }
 
 // Add a line to the destination history with the attributes of the src line.
-// The cells of the new line are blank.
+// The cells of the new line are blank, as pushing a line with no cells clears
+// them, and Line() marks them all as used, for the caller to write.
 func (r *rewrap_state) hb_next_dest_line(continued bool) Line {
 	hb := r.dest_hb
 	hb.SetLastCharAsContinuation(0, continued)
-	hb.push(Line{Cells: make([]Cell, hb.xnum), Attrs: r.src_line.Attrs, text_cache: hb.text_cache})
+	hb.push(Line{Attrs: r.src_line.Attrs, text_cache: hb.text_cache})
 	return hb.Line(0)
+}
+
+// The attrs of the dest row being written
+func (r *rewrap_state) dest_row_attrs() *LineAttrs {
+	if r.dest_line_from_linebuf {
+		return &r.dest_lb.attrs[r.dest_y]
+	}
+	return r.dest_hb.attrs_at(r.dest_hb.index_of(0))
+}
+
+// A continuation joined onto a dest row without a bidi record brings its own
+func (r *rewrap_state) join_bidi_record() {
+	r.join_bidi = false
+	if a := r.dest_row_attrs(); a.Bidi_stamp() == 0 {
+		line_attrs_set_bidi(a, r.src_line.Attrs)
+	}
 }
 
 func (r *rewrap_state) move_placed_cursors_up() {
@@ -161,6 +182,8 @@ func (r *rewrap_state) linebuf_next_dest_line(continued bool) uint {
 
 func (r *rewrap_state) next_dest_line(continued bool) {
 	r.dest_x = 0
+	// the new row has the attrs of the src line
+	r.join_bidi = false
 	r.current_dest_line_has_multiline_cells = false
 	switch {
 	case r.dest_line_from_linebuf:
@@ -306,6 +329,9 @@ func (r *rewrap_state) multiline_copy_src_to_dest() {
 		}
 		r.find_space_in_dest(mc_width)
 		copy(r.dest_line.Cells[r.dest_x:r.dest_x+mc_width], r.src_line.Cells[r.src_x:r.src_x+mc_width])
+		if r.join_bidi {
+			r.join_bidi_record()
+		}
 		r.update_tracked_cursors(mc_width, r.src_y, r.dest_y, r.src_x_limit)
 		if num_rows > 1 {
 			r.copy_multiline_extra_lines(mc_width, num_rows)
@@ -333,6 +359,9 @@ func (r *rewrap_state) fast_copy_src_to_dest() {
 			}
 		}
 		copy(r.dest_line.Cells[r.dest_x:r.dest_x+num], r.src_line.Cells[r.src_x:r.src_x+num])
+		if r.join_bidi {
+			r.join_bidi_record()
+		}
 		r.update_tracked_cursors(num, r.src_y, r.dest_y, r.src_x_limit)
 		r.src_x += num
 		r.dest_x += num
@@ -365,6 +394,8 @@ func (r *rewrap_state) rewrap() {
 			} else {
 				r.first_dest_line()
 			}
+		} else {
+			r.join_bidi = line_bidi_record(r.src_line) != 0
 		}
 		if r.current_src_line_has_multline_cells || r.current_dest_line_has_multiline_cells {
 			r.multiline_copy_src_to_dest()
@@ -414,6 +445,7 @@ func resize_screen_buffers(lb *LineBuf, hb *HistoryBuf, lines, columns uint, cur
 		if ans.hb.xnum != hb.xnum && ans.hb.pagerhist.len() > 0 {
 			ans.hb.pagerhist.rewrap_needed = true
 		}
+		ans.hb.pager_history_close_bidi_if_empty()
 	}
 	ans.num_content_lines_before = r.num_content_lines_before
 	ans.num_content_lines_after = min(r.dest_y+1, ans.lb.ynum)

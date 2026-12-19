@@ -8,7 +8,7 @@ import (
 
 var _ = fmt.Print
 
-// All the cells of the screen: the history and both line buffers. The slices
+// All the cells of the screen: the history, both line buffers and the overflow buffers of the smooth scroll regions. The slices
 // are those of the buffers, not copies. Cells of the history are given before
 // the cells of the screen, with in_history set.
 func (self *Screen) for_each_cells(f func(cells []Cell, in_history bool)) {
@@ -16,10 +16,13 @@ func (self *Screen) for_each_cells(f func(cells []Cell, in_history bool)) {
 	// table is garbage collected with reduced precision, see CellStyleTable.GCMap()
 	f(self.main_linebuf.cells, false)
 	f(self.alt_linebuf.cells, false)
+	for i := range self.smooth_scroll.regions {
+		f(self.smooth_scroll.regions[i].overflow.cells, false)
+	}
 	// the callers change only cells that are not blank, and zero values map to zero, so blank cells stay blank and
-	// the lines need not be marked as having all their cells used
+	// the lines need not be marked as having all their cells used, and the blank cells after the used ones are skipped
 	for y := self.historybuf.Count(); y > 0; y-- {
-		f(self.historybuf.cells_at_untracked(self.historybuf.index_of(y-1)), true)
+		f(self.historybuf.used_cells_at_untracked(self.historybuf.index_of(y-1)), true)
 	}
 }
 
@@ -44,6 +47,7 @@ func (self *Screen) GarbageCollectTextCache() {
 	self.text_cache.GCEnd(gc)
 	// the GC remaps all cache indices so the memoized tab indices are stale
 	self.tab_cache = [16]uint32{}
+	self.glyph_registry().forget_bound_indices()
 }
 
 func (self *Screen) garbage_collect_style_table(quantize_bits uint, degraded_if_full bool) {
@@ -103,7 +107,7 @@ func (self *Screen) garbage_collect_hyperlink_pool(preserve_hyperlinks_in_histor
 	if preserve_hyperlinks_in_history {
 		for y := self.historybuf.Count(); y > 0; y-- {
 			// only cells that have a hyperlink are changed, so blank cells stay blank
-			remap(self.historybuf.cells_at_untracked(self.historybuf.index_of(y - 1)))
+			remap(self.historybuf.used_cells_at_untracked(self.historybuf.index_of(y - 1)))
 		}
 	}
 	first, second := self.main_linebuf, self.alt_linebuf
@@ -112,6 +116,9 @@ func (self *Screen) garbage_collect_hyperlink_pool(preserve_hyperlinks_in_histor
 	}
 	remap(first.cells)
 	remap(second.cells)
+	for i := range self.smooth_scroll.regions {
+		remap(self.smooth_scroll.regions[i].overflow.cells)
+	}
 	if self.active_hyperlink_id != 0 {
 		self.active_hyperlink_id = self.Hyperlinks.GCMap(gc, self.active_hyperlink_id)
 	}

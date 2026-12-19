@@ -81,6 +81,41 @@ has in kitty and many other terminal emulators. It is advisory only, terminal
 emulators may not support dynamic colors for these or they may have other
 effects. Setting the ANSI color table colors to dynamic is not allowed.
 
+.. _color_control_kitty_keys:
+
+kitty specific keys
+^^^^^^^^^^^^^^^^^^^^^^^
+
+kitty also reports the following colors, so that programs can match their
+looks to it, for example, to draw a scrollbar or hyperlinks the way kitty does.
+These keys are **kitty specific**, other terminal emulators are not obliged
+to support them, or even to have such colors, and may report them as unknown
+fields, so programs must have a fallback for when they are not reported. They
+can only be queried, attempts to set or reset them are ignored, as they are
+colors of kitty as a whole, not of the window of the program.
+
+================================= ===============================================
+key                               meaning
+================================= ===============================================
+url_color                         The color of the underline of hyperlinks,
+                                  see :opt:`url_color`
+scrollbar_handle_color            The color of the handle of the scrollbar, see
+                                  :opt:`scrollbar_handle_color`
+scrollbar_track_color             The color of the track of the scrollbar, see
+                                  :opt:`scrollbar_track_color`
+active_tab_foreground             The colors of the active tab in the tab bar,
+active_tab_background             see :opt:`active_tab_foreground`
+inactive_tab_foreground           The colors of the inactive tabs in the tab bar,
+inactive_tab_background           see :opt:`inactive_tab_foreground <active_tab_foreground>`
+================================= ===============================================
+
+The colors are reported as kitty draws them for the window of the program, so
+scrollbar colors that are the foreground or selection background of the
+window are reported as those colors. If such a color is not defined, as when
+selections are drawn in reverse video, the value is empty. The opacity of the
+scrollbar is not included in its colors. The tab bar colors are those of the
+tab bar of the OS window of the program, also when it is not shown.
+
 Querying current color values
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

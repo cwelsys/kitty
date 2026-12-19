@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/kovidgoyal/kitty/tools/cli/markup"
+	"github.com/kovidgoyal/kitty/tools/utils"
 )
 
 var _ = fmt.Print
@@ -127,4 +129,47 @@ func TestSendFailureHints(t *testing.T) {
 	th([]string{"a", home + "/Downloads"}, []*File{eisdir(home + "/Downloads")}, "trailing slash", `\~/Downloads`)
 	opts.Mode = "mirror"
 	th([]string{"a", "/x/d"}, []*File{eisdir("/x/d")})
+}
+
+func TestRenderPathInWidth(t *testing.T) {
+	check := func(path string, width int, expected string) {
+		t.Helper()
+		if actual := render_path_in_width(path, width); actual != expected {
+			t.Errorf("render_path_in_width(%q, %d) = %q, want %q", path, width, actual, expected)
+		}
+	}
+	check("資料/文書/a.txt", 11, "資/文/a.txt")
+	check("🌷flowers/e\u0301cole/a.txt", 10, "🌷/e\u0301/a.txt")
+	check("projects/docs/a.txt", 9, "p/d/a.txt")
+	check("/資料/文書/a.txt", 12, "/資/文/a.txt")
+	check("資料/文書/a.txt", 8, "資/文/a…")
+	check("\u0301xy/a.txt", 7, "\u0301x/a.txt")
+}
+
+func TestCheckPathsSanitized(t *testing.T) {
+	ctx := markup.New(false)
+	evil := "x\x1b]52;c;aGVsbG8=\x07\u009b31m\ry"
+	check := func(line string) {
+		t.Helper()
+		if strings.ContainsAny(line, "\x1b\x07\r\u009b") {
+			t.Fatalf("Unsanitized control codes in: %q", line)
+		}
+		if !strings.Contains(line, "x␛]52;c;aGVsbG8=␇") {
+			t.Fatalf("Sanitized name not present in: %q", line)
+		}
+	}
+	tdir := t.TempDir()
+	src := filepath.Join(tdir, evil)
+	if err := os.WriteFile(src, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files, err := files_for_send(&Options{}, []string{src, "/dest/" + evil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files[0].remote_final_path = files[0].remote_path
+	check(send_check_paths_line(ctx, files[0]))
+
+	rf := &remote_file{display_name: utils.SanitizeName(evil), expanded_local_path: filepath.Join(tdir, evil)}
+	check(receive_check_paths_line(ctx, rf))
 }

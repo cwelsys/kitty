@@ -79,6 +79,7 @@ from .fast_data_types import (
     get_window_logo_settings_if_not_default,
     glfw_get_keyboard_repeat_interval,
     glfw_get_system_color_theme,
+    global_queryable_colors,
     is_css_pointer_name_valid,
     is_modifier_key,
     is_os_window_focused,
@@ -110,7 +111,7 @@ from .options.types import Options
 from .options.utils import mouse_wheel_buttons
 from .program_status import ProgramStatus
 from .progress import Progress
-from .rgb import to_color
+from .rgb import color_from_int, to_color
 from .terminfo import get_capabilities
 from .types import CloseEvent, MouseEvent, NeighborsMap, OverlayType, WindowGeometry, ac, run_once
 from .typing_compat import BossType, ChildType, EdgeLiteral, TabType, TypedDict
@@ -531,16 +532,25 @@ def pagerhist(screen: Screen, as_ansi: bool = False, add_wrap_markers: bool = Tr
 
 
 def as_text(
-    screen: Screen, as_ansi: bool = False, add_history: bool = False, add_wrap_markers: bool = False, alternate_screen: bool = False, add_cursor: bool = False
+    screen: Screen,
+    as_ansi: bool = False,
+    add_history: bool = False,
+    add_wrap_markers: bool = False,
+    alternate_screen: bool = False,
+    add_cursor: bool = False,
+    add_placements: bool = False,
 ) -> str:
+    # add_placements: the ANSI text of the main screen and its history places its images, for the scrollback pager, see
+    # Screen.copy_images_for_pager()
     lines: list[str] = []
     add_history = add_history and not (screen.is_using_alternate_linebuf() ^ alternate_screen)
+    add_placements = add_placements and as_ansi and add_history
     if alternate_screen:
         f = screen.as_text_alternate
     else:
         f = screen.as_text_non_visual if add_history else screen.as_text
     # The history is put before the screen, see below, which continues its last bidi paragraph
-    f(lines.append, as_ansi, add_wrap_markers, add_history, False)
+    f(lines.append, as_ansi, add_wrap_markers, add_history, False, add_placements)
     ctext = ''
     if add_cursor:
         ctext += '\x1b[?25' + ('h' if screen.cursor_visible else 'l')
@@ -557,7 +567,9 @@ def as_text(
     if add_history:
         pht = pagerhist(screen, as_ansi, add_wrap_markers)
         h: list[str] = [pht] if pht else []
-        screen.as_text_for_history_buf(h.append, as_ansi, add_wrap_markers, bool(pht), True)
+        if add_placements:
+            h.insert(0, screen.pager_virtual_placements())
+        screen.as_text_for_history_buf(h.append, as_ansi, add_wrap_markers, bool(pht), True, add_placements)
         if h:
             if as_ansi:
                 h[-1] += '\x1b[m'
@@ -610,9 +622,12 @@ def text_sanitizer(as_ansi: bool, add_wrap_markers: bool) -> Callable[[str], str
     return remove_wrap_markers
 
 
-def cmd_output(screen: Screen, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False) -> str:
+def cmd_output(
+    screen: Screen, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False, add_placements: bool = False
+) -> str:
+    # add_placements: the ANSI text places the images of the output, for the scrollback pager, see as_text()
     lines: list[str] = []
-    search_in_pager_hist = screen.cmd_output(which, lines.append, as_ansi, add_wrap_markers)
+    search_in_pager_hist = screen.cmd_output(which, lines.append, as_ansi, add_wrap_markers, False, False, add_placements)
     if search_in_pager_hist:
         pht = pagerhist(screen, as_ansi, add_wrap_markers, True)
         if pht:
@@ -621,6 +636,8 @@ def cmd_output(screen: Screen, which: CommandOutput = CommandOutput.last_run, as
         x = lines[i]
         if x.startswith('\x1b]133;C'):
             lines[i] = x.partition('\\')[-1]
+    if add_placements and as_ansi:
+        lines.insert(0, screen.pager_virtual_placements())
     return ''.join(lines)
 
 
@@ -680,7 +697,37 @@ def transparent_background_color_control(cp: ColorProfile, responses: list[tuple
     return False
 
 
-def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview = '') -> tuple[str, bool]:
+# The kitty specific keys of OSC 21, see docs/color-stack.rst
+kitty_tab_bar_colors = ('active_tab_foreground', 'active_tab_background', 'inactive_tab_foreground', 'inactive_tab_background')
+kitty_queryable_colors = frozenset(('url_color', 'scrollbar_handle_color', 'scrollbar_track_color') + kitty_tab_bar_colors)
+# The colors of the tab bar of the OS window of a window, as it draws them
+TabBarColors = Callable[[], dict[str, Color]]
+
+
+def queryable_color(cp: ColorProfile, key: str, tab_bar_colors: TabBarColors | None = None) -> Color | None:
+    # The color of one of kitty_queryable_colors as kitty draws it for the
+    # window of the color profile. The scrollbar colors can be the foreground or
+    # the selection background of the window, see scrollbar_color() in
+    # shaders.c, the latter is None when selections are in reverse video. The
+    # tab bar colors are those of the tab bar of its OS window, which set-colors
+    # changes, or those of the options, if it has none.
+    if key in kitty_tab_bar_colors:
+        if tab_bar_colors is not None:
+            return tab_bar_colors()[key]
+        c: Color = getattr(get_options(), key)
+        return c
+    val = global_queryable_colors()[key]
+    if key == 'url_color':
+        return color_from_int(val)
+    match val & 0xFF:
+        case 0:
+            return cp.default_fg
+        case 1:
+            return cp.highlight_bg
+    return color_from_int(val >> 8)
+
+
+def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview = '', tab_bar_colors: TabBarColors | None = None) -> tuple[str, bool]:
     # OSC 21, returns the payload of the reply, if any, and whether any colors
     # were changed
     if isinstance(value, (bytes, memoryview)):
@@ -694,6 +741,9 @@ def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview =
         # The field name is base64 encoded rather than echoed verbatim, otherwise
         # this escape code could be abused to make the terminal emit arbitrary text
         responses.append(('unknown', base64_encode(key).decode('ascii')))
+
+    def serialize_color(c: Color | None) -> str:
+        return '' if c is None else f'rgb:{c.red:02x}/{c.green:02x}/{c.blue:02x}'
 
     for rec in value.split(';'):
         key, sep, val = rec.partition('=')
@@ -710,6 +760,12 @@ def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview =
             else:
                 mark_unknown(key)
             continue
+        if key in kitty_queryable_colors:
+            # kitty specific colors, of global options, which programs can only
+            # query, setting or resetting them is ignored
+            if sep == '=' and val == '?':
+                responses.append((key, serialize_color(queryable_color(cp, key, tab_bar_colors))))
+            continue
         attr = {
             'foreground': 'default_fg',
             'background': 'default_bg',
@@ -723,9 +779,6 @@ def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview =
         if not attr and not 0 <= colnum <= 255:
             mark_unknown(key)
             continue
-
-        def serialize_color(c: Color | None) -> str:
-            return '' if c is None else f'rgb:{c.red:02x}/{c.green:02x}/{c.blue:02x}'
 
         if sep == '=':
             if val == '?':
@@ -986,6 +1039,14 @@ class Window:
         self.last_cmd_cmdline = ''
         self.last_cmd_exit_status = 0
         self.actions_on_close: list[Callable[['Window'], None]] = []
+        # Like actions_on_close, but they only report on the window to whoever
+        # launched it, so unlike actions_on_close they do not prevent the window
+        # from being serialized, see launch()
+        self.reporting_actions_on_close: list[Callable[['Window'], None]] = []
+        # The token the run-shell kitten reports the exit of the program
+        # launched with --hold with, and the callback for the wait status of the
+        # program, see launch()
+        self.on_held_program_exit: tuple[bytes, Callable[[int], None]] | None = None
         self.actions_on_focus_change: list[Callable[['Window', bool], None]] = []
         self.actions_on_removal: list[Callable[['Window'], None]] = []
         self.current_marker_spec: tuple[str, str | tuple[tuple[int, str], ...]] | None = None
@@ -1693,8 +1754,8 @@ class Window:
             # implemented in unix CLI programs.
             # See for example: https://github.com/kovidgoyal/kitty/issues/8011
             try:
-                parts = tuple(map(int, raw_data.split(';')))[1:]
-            except Exception:
+                parts = tuple(map(int, raw_data[2:].rstrip(';').split(';')))
+            except ValueError:
                 log_error(f'Ignoring malformed OSC 9;4 progress report: {raw_data!r}')
                 return
             self.progress.update(*parts[:2])
@@ -2094,8 +2155,21 @@ class Window:
 
     def program_status_report(self, raw_data: memoryview) -> None:
         # OSC 7501 https://www.superlogical.com/rex/docs/build/program-status
-        from .program_status import InvalidReport
+        from .program_status import InvalidReport, process_exit_report
 
+        if self.on_held_program_exit is not None and (report := process_exit_report(raw_data)) is not None:
+            from secrets import compare_digest
+
+            token, cb = self.on_held_program_exit
+            status, reported_token = report
+            if compare_digest(token, reported_token):
+                self.on_held_program_exit = None
+                try:
+                    cb(status)
+                except Exception:
+                    import traceback
+
+                    traceback.print_exc()
         try:
             reply, changed = self.program_status.handle_escape_code(raw_data)
         except InvalidReport as e:
@@ -2212,13 +2286,22 @@ class Window:
 
     def color_control(self, code: int, value: str | bytes | memoryview = '') -> None:
         bg_before = self.screen.color_profile.default_bg
-        response, changed = color_control(self.screen.color_profile, code, value)
+        response, changed = color_control(self.screen.color_profile, code, value, self.tab_bar_colors)
         if response:
             self.screen.send_escape_code_to_child(ESC_OSC, response)
         if changed:
             self.screen.mark_as_dirty()
             if self.screen.color_profile.default_bg != bg_before:
                 get_boss().default_bg_changed_for(self.id, via_escape_code=True)
+
+    def tab_bar_colors(self) -> dict[str, Color]:
+        # The colors of the tab bar of the OS window, as it draws them, or
+        # those of the options, if it has none
+        tm = get_boss().os_window_map.get(self.os_window_id)
+        if tm is None:
+            opts = get_options()
+            return {k: getattr(opts, k) for k in kitty_tab_bar_colors}
+        return tm.tab_bar.current_colors
 
     def set_dynamic_color(self, code: int, value: str | bytes | memoryview = '') -> None:
         if isinstance(value, (bytes, memoryview)):
@@ -2322,6 +2405,11 @@ class Window:
         self.kitten_result_processors.append(callback)
 
     def handle_overlay_ready(self, msg: memoryview) -> None:
+        # The scrollback pager is ready, on the screen it places the images of
+        # the scrollback on, see Boss.display_scrollback()
+        if self.screen.receive_images_for_pager():
+            # with which the pager reads the data of the images, to save them
+            self.screen.grant_image_read_token(os.urandom(32))
         tab = self.tabref()
         if tab is not None:
             tab.move_window_to_top_of_group(self)
@@ -2615,14 +2703,14 @@ class Window:
     @ac(
         'mouse',
         """
-        Show clicked command output in a pager like less
+        Show clicked command output in a pager
 
         Requires :ref:`shell_integration` to work
         """,
     )
     def mouse_show_command_output(self) -> None:
         if click_mouse_cmd_output(self.os_window_id, self.tab_id, self.id, False):
-            self.show_cmd_output(CommandOutput.last_visited, 'Clicked command output')
+            self.show_cmd_output(CommandOutput.last_visited)
 
     # }}}
 
@@ -2669,12 +2757,20 @@ class Window:
             del self.screen
 
     def as_text(
-        self, as_ansi: bool = False, add_history: bool = False, add_wrap_markers: bool = False, alternate_screen: bool = False, add_cursor: bool = False
+        self,
+        as_ansi: bool = False,
+        add_history: bool = False,
+        add_wrap_markers: bool = False,
+        alternate_screen: bool = False,
+        add_cursor: bool = False,
+        add_placements: bool = False,
     ) -> str:
-        return as_text(self.screen, as_ansi, add_history, add_wrap_markers, alternate_screen, add_cursor)
+        return as_text(self.screen, as_ansi, add_history, add_wrap_markers, alternate_screen, add_cursor, add_placements)
 
-    def cmd_output(self, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False) -> str:
-        return cmd_output(self.screen, which, as_ansi, add_wrap_markers)
+    def cmd_output(
+        self, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False, add_placements: bool = False
+    ) -> str:
+        return cmd_output(self.screen, which, as_ansi, add_wrap_markers, add_placements)
 
     def get_cwd_of_child(self, oldest: bool = False) -> str | None:
         return self.child.get_foreground_cwd(oldest) or self.child.current_cwd
@@ -2742,11 +2838,16 @@ class Window:
     def ssh_kitten_cmdline(self) -> list[str]:
         return self.ssh_kitten_cmdline_with_pid()[1]
 
-    def pipe_data(self, text: str, has_wrap_markers: bool = False) -> PipeData:
+    def pipe_data(self, text: str, has_wrap_markers: bool = False, keep_wrap_markers: bool = False) -> PipeData:
+        # keep_wrap_markers: the text keeps its wrap markers, rather than its rows being made lines
         text = text or ''
         if has_wrap_markers:
-            text = text.replace('\r\n', '\n').replace('\r', '\n')
-        lines = text.count('\n')
+            # the rows, which end with a \r, followed by a \n if the row is not continued, or a \n
+            lines = text.count('\n') + text.count('\r') - text.count('\r\n')
+            if not keep_wrap_markers:
+                text = text.replace('\r\n', '\n').replace('\r', '\n')
+        else:
+            lines = text.count('\n')
         input_line_number = lines - (self.screen.lines - 1) - self.screen.scrolled_by
         return {
             'input_line_number': input_line_number,
@@ -3093,83 +3194,122 @@ class Window:
 
     # actions {{{
 
-    @ac('sc', 'Show scrollback in a pager like less')
+    @ac('sc', 'Show scrollback in a pager')
     def show_scrollback(self) -> Optional['Window']:
-        text = self.as_text(as_ansi=True, add_history=True, add_wrap_markers=True)
-        data = self.pipe_data(text, has_wrap_markers=True)
-        cursor_on_screen = self.screen.scrolled_by < self.screen.lines - self.screen.cursor.y
-        return get_boss().display_scrollback(self, data['text'], data['input_line_number'], report_cursor=cursor_on_screen)
+        return self.show_scrollback_in_pager()
 
-    @ac(
-        'sc',
-        """
-        Search scrollback in a pager like less. If there is selected text, it is automatically searched for.
-        Note that this assumes that pressing the / key triggers search mode in the page configured as the
-        scrollback pager.
-    """,
-    )
-    def search_scrollback(self) -> None:
-        text = self.text_for_selection()
-        w = self.show_scrollback()
-        if w is not None:
+    def show_scrollback_in_pager(self, search_for: str | None = None) -> Optional['Window']:
+        # search_for: the text to search for in the pager, empty to open its search prompt, see search_scrollback()
+        boss = get_boss()
+        pager = boss.scrollback_pager()
+        # the images of the main screen are in its text only, see as_text()
+        with_images = not self.screen.is_using_alternate_linebuf() and 'images' in pager.features
+        with_wrap_markers = 'wrap-markers' in pager.features
+        text = self.as_text(as_ansi=True, add_history=True, add_wrap_markers=True, add_placements=with_images)
+        data = self.pipe_data(text, has_wrap_markers=True, keep_wrap_markers=with_wrap_markers)
+        cursor_on_screen = self.screen.scrolled_by < self.screen.lines - self.screen.cursor.y
+        kitten_args: list[str] = []
+        if search_for is not None and pager.kitten_args_at:
+            # the searches of the pager kitten are of a line, see --pattern
+            search_for = search_for.strip().partition('\n')[0].rstrip()
+            kitten_args.append(f'--pattern={search_for}' if search_for else '--start-in=search')
+        w = boss.display_scrollback(
+            self,
+            data['text'],
+            data['input_line_number'],
+            report_cursor=cursor_on_screen,
+            with_images=with_images,
+            with_wrap_markers=with_wrap_markers,
+            pager=pager,
+            kitten_args=kitten_args,
+        )
+        if w is not None and search_for is not None and not pager.kitten_args_at:
+            # other pagers are assumed to search with the / key, as less does
             w.send_key('/')
-            if text:
-                btext = text.encode()
+            if search_for:
+                btext = search_for.encode()
                 sanitized = replace_c0_codes_except_nl_space_tab(btext)
                 if not w.screen.in_bracketed_paste_mode:
                     sanitized = sanitized.replace(b'\n', b'\x1bE')
                 w.screen.paste_bytes(sanitized)
                 w.send_key('enter')
-
-    def show_cmd_output(self, which: CommandOutput, title: str = 'Command output', as_ansi: bool = True, add_wrap_markers: bool = True) -> None:
-        text = self.cmd_output(which, as_ansi=as_ansi, add_wrap_markers=add_wrap_markers)
-        text = text.replace('\r\n', '\n').replace('\r', '\n')
-        get_boss().display_scrollback(self, text, title=title, report_cursor=False)
+        return w
 
     @ac(
         'sc',
         """
-        Show output from the first shell command on screen in a pager like less
+        Search scrollback in a pager. If there is selected text, it is automatically searched for.
+        Note that this assumes that pressing the / key triggers search mode in the pager configured as the
+        scrollback pager, if it is not the pager kitten.
+    """,
+    )
+    def search_scrollback(self) -> None:
+        self.show_scrollback_in_pager(search_for=self.text_for_selection())
+
+    def cmd_output_title(self, which: CommandOutput) -> str:
+        # The command of the output followed by (output), if it is known,
+        # which it is for the output of the last command run only, as the
+        # shell integration tells, see cmd_output_marking()
+        cmdline = ''
+        if self.last_cmd_cmdline and self.screen.cmd_output_is_latest(which):
+            cmdline = sanitize_title(self.last_cmd_cmdline.replace('\\\n', ' ')).strip()
+        return _('{} (output)').format(cmdline or self.title)
+
+    def show_cmd_output(self, which: CommandOutput, as_ansi: bool = True, add_wrap_markers: bool = True) -> None:
+        boss = get_boss()
+        pager = boss.scrollback_pager()
+        with_images = as_ansi and not self.screen.is_using_alternate_linebuf() and 'images' in pager.features
+        with_wrap_markers = add_wrap_markers and 'wrap-markers' in pager.features
+        text = self.cmd_output(which, as_ansi=as_ansi, add_wrap_markers=add_wrap_markers, add_placements=with_images)
+        if not with_wrap_markers:
+            text = text.replace('\r\n', '\n').replace('\r', '\n')
+        title = self.cmd_output_title(which)
+        boss.display_scrollback(self, text, title=title, report_cursor=False, with_images=with_images, with_wrap_markers=with_wrap_markers, pager=pager)
+
+    @ac(
+        'sc',
+        """
+        Show output from the first shell command on screen in a pager
 
         Requires :ref:`shell_integration` to work
         """,
     )
     def show_first_command_output_on_screen(self) -> None:
-        self.show_cmd_output(CommandOutput.first_on_screen, 'First command output on screen')
+        self.show_cmd_output(CommandOutput.first_on_screen)
 
     @ac(
         'sc',
         """
-        Show output from the last shell command in a pager like less
+        Show output from the last shell command in a pager
 
         Requires :ref:`shell_integration` to work
         """,
     )
     def show_last_command_output(self) -> None:
-        self.show_cmd_output(CommandOutput.last_run, 'Last command output')
+        self.show_cmd_output(CommandOutput.last_run)
 
     @ac(
         'sc',
         """
         Show the first command output below the last scrolled position via scroll_to_prompt
-        or the last mouse clicked command output in a pager like less
+        or the last mouse clicked command output in a pager
 
         Requires :ref:`shell_integration` to work
         """,
     )
     def show_last_visited_command_output(self) -> None:
-        self.show_cmd_output(CommandOutput.last_visited, 'Last visited command output')
+        self.show_cmd_output(CommandOutput.last_visited)
 
     @ac(
         'sc',
         """
-        Show the last non-empty output from a shell command in a pager like less
+        Show the last non-empty output from a shell command in a pager
 
         Requires :ref:`shell_integration` to work
         """,
     )
     def show_last_non_empty_command_output(self) -> None:
-        self.show_cmd_output(CommandOutput.last_non_empty, 'Last non-empty command output')
+        self.show_cmd_output(CommandOutput.last_non_empty)
 
     @ac(
         'cp',

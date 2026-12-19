@@ -481,6 +481,7 @@ class Child:
         hold: bool = False,
         pass_fds: tuple[int, ...] = (),
         remote_control_fd: int = -1,
+        process_exit_token_fd: int = -1,
         hold_after_ssh: bool = False,
         startup_command_via_shell_integration: Sequence[str] | str = (),
         launch_request: Optional['LaunchRequest'] = None,
@@ -496,6 +497,8 @@ class Child:
         self.argv = list(argv)
         self.pass_fds = pass_fds
         self.remote_control_fd = remote_control_fd
+        # The pipe with the token for launch --hold --wait-for-child-to-exit, see launch()
+        self.process_exit_token_fd = process_exit_token_fd
         if cwd_from:
             try:
                 cwd = cwd_from.modify_argv_for_launch_with_cwd(self.argv, env, hold_after_ssh=hold_after_ssh) or cwd
@@ -719,14 +722,31 @@ class Child:
                     kitty_wrappers.append(KittyWrapper(wrapper_argv, True, tuple(argv[pos + 1 :])))
                 if inner_hold_argv:
                     kitty_wrappers.append(KittyWrapper(inner_hold_argv, True))
+        from .program_status import PROCESS_EXIT_TOKEN_FD_ENV_VAR
+
+        # Any value of this in the environment is stale, copied from another process
+        self.final_env.pop(PROCESS_EXIT_TOKEN_FD_ENV_VAR, None)
+        env_items = [f'{k}={v}' for k, v in self.final_env.items()]
+        env_with_pid: str | None = None
         if hold:
             hold_argv = cmdline_for_hold()
             argv = hold_argv + argv
             final_exe = argv[0]
             # run-shell runs the command as a child and then execs the shell
             kitty_wrappers.insert(0, KittyWrapper(tuple(hold_argv), True))
+            if self.process_exit_token_fd > -1:
+                # Only for this run-shell, which is run first, so that it takes
+                # the token before anything else runs. It is not given to a
+                # launch wrapper that holds the window, as it may not pass it
+                # to the run-shell it runs, but to the command. The identity of
+                # the pipe and the pid of the child, which run-shell is exec()ed
+                # as, are included, so that run-shell does not use some other
+                # file that has the same number when the variable is stale.
+                st = os.fstat(self.process_exit_token_fd)
+                pass_fds += (self.process_exit_token_fd,)
+                env_with_pid = f'{PROCESS_EXIT_TOKEN_FD_ENV_VAR}={self.process_exit_token_fd}:{st.st_dev}:{st.st_ino}:'
         self.kitty_wrappers = tuple(kitty_wrappers)
-        env = tuple(f'{k}={v}' for k, v in self.final_env.items())
+        env = tuple(env_items)
         pid = fast_data_types.spawn(
             final_exe,
             cwd,
@@ -742,6 +762,7 @@ class Child:
             kitten_exe(),
             opts.forward_stdio,
             pass_fds,
+            env_with_pid,
         )
         os.close(slave)
         self.pid = pid

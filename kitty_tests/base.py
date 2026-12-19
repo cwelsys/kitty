@@ -16,7 +16,7 @@ import termios
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from itertools import product
 from typing import Literal, NotRequired, TypedDict, cast
 from unittest import TestCase
@@ -29,6 +29,7 @@ from kitty.fast_data_types import (
     CURSOR_BLOCK,
     CURSOR_HOLLOW,
     CURSOR_UNDERLINE,
+    ESC_OSC,
     NO_CURSOR_SHAPE,
     TEXT_SIZE_CODE,
     ColorProfile,
@@ -87,6 +88,13 @@ class Callbacks:
         self.last_cmd_at = 0
         self.last_cmd_cmdline = ''
         self.last_cmd_exit_status = sys.maxsize
+
+    def new_screen(self, lines: int, columns: int, scrollback: int = 0, cell_width: int = 10, cell_height: int = 20, window_id: int = 0) -> Screen:
+        # The color callbacks need the screen's color profile, so always create
+        # screens via this method to ensure it is set.
+        s = Screen(self, lines, columns, scrollback, cell_width, cell_height, window_id, self)
+        self.color_profile = s.color_profile
+        return s
 
     def write(self, data) -> None:
         self.wtcbuf += bytes(data)
@@ -405,6 +413,9 @@ class SharedTestStep(TypedDict, total=False):
     visual_lines: dict[str, str]
     cmd_output: dict[str, str]
     cmd_output_ansi: dict[str, str]
+    # the ANSI text of the output, placing the images in it
+    cmd_output_ansi_placements: dict[str, str]
+    as_text: dict[str, str]
     continued: dict[str, bool]
     hyperlink_ids: dict[str, list[int]]
     selections: dict[str, list[int]]
@@ -419,14 +430,23 @@ class SharedTestStep(TypedDict, total=False):
     wcswidth: dict[str, int]
     written: str
     written_params: list[object]
+    written_template: str
     current_colors: dict[str, str | None]
     response_code: str | None
     images: dict[str, dict[str, object] | None]
     layer_count: int
     layers: list[dict[str, object]]
+    layers_scrolled_by: int
+    drawn_layers: list[dict[str, object]]
+    smooth_scroll_regions: dict[str, dict[str, object]]
+    smooth_scroll_region_count: int
+    smooth_scroll_overflow: dict[str, dict[str, list[str]]]
     numbered_images: dict[str, dict[str, object] | None]
     callbacks: dict[str, object]
     clear_callbacks: bool
+    bidi_records: dict[str, list[object]]
+    bound_glyphs: list[tuple[int, int, str | None]]
+    glyph_usage: dict[str, int]
     multiline_chars: Literal['in_bounds', 'not_torn']
 
 
@@ -543,7 +563,7 @@ IMAGE_KEYS = ('width', 'height', 'client_id', 'client_number', 'is_4byte_aligned
 
 
 # The attributes of the layers checked by the shared tests, besides src_rect and dest_rect
-LAYER_KEYS = ('group_count', 'z_index', 'image_id', 'ref_id', 'indexed_px_sz', 'is_unscaled')
+LAYER_KEYS = ('group_count', 'z_index', 'image_id', 'ref_id', 'indexed_px_sz', 'is_unscaled', 'smooth_scroll_region')
 
 
 class GraphicsFrame(TypedDict):
@@ -613,12 +633,22 @@ class EventDump(list[str | list[object]]):
             self.append([event, *args])
 
 
+def reply_to_pointer_shape(screen: Screen, data: str | bytes) -> None:
+    # OSC 22, as handled by Window.set_dynamic_color()
+    from kitty.window import set_pointer_shape
+
+    if ret := set_pointer_shape(screen, data if isinstance(data, str) else str(data, 'utf-8', 'replace')):
+        screen.send_escape_code_to_child(ESC_OSC, '22;' + ret)
+
+
 def as_json(x: object) -> object:
     # tuples as lists and sets as sorted lists, for comparison with values from JSON
     if isinstance(x, (list, tuple)):
         return list(map(as_json, x))
     if isinstance(x, (set, frozenset)):
         return sorted(map(as_json, x), key=repr)
+    if isinstance(x, dict):
+        return {k: as_json(v) for k, v in x.items()}
     return x
 
 
@@ -696,6 +726,16 @@ def cells_in(pos: list[object]) -> Iterator[tuple[int, int]]:
             yield x, y
 
 
+def shared_screen_options(options: dict[str, object]) -> dict[str, object]:
+    # the options of a screen in the shared tests, as given to create_screen(), detect_url_regex is a list of expressions
+    if 'detect_url_regex' in options:
+        patterns = options['detect_url_regex']
+        if not isinstance(patterns, list):
+            raise TypeError(f'detect_url_regex must be a list of expressions, not: {patterns!r}')
+        options = {**options, 'detect_url_regex': {str(p): str(p) for p in patterns}}
+    return options
+
+
 class BaseTest(TestCase):
     ae = TestCase.assertEqual
     maxDiff = 2048
@@ -734,17 +774,16 @@ class BaseTest(TestCase):
 
     def create_screen(self, cols=5, lines=5, scrollback=5, cell_width=10, cell_height=20, options=None):
         self.set_options(options)
-        c = Callbacks()
-        s = Screen(c, lines, cols, scrollback, cell_width, cell_height, 0, c)
-        c.color_profile = s.color_profile
+        s = Callbacks().new_screen(lines, cols, scrollback, cell_width, cell_height)
         if not hasattr(self, '_screens_to_verify_styles'):
             self._screens_to_verify_styles = []
         self._screens_to_verify_styles.append(s)
         return s
 
-    def run_shared_tests(self, name: str) -> None:
+    def run_shared_tests(self, name: str, screen_options: dict[str, object] | None = None) -> None:
         # Run the tests in kitty_tests/name, the test data shared with the Go
-        # VT implementation, see the description in kitty_tests/parser_tests.json
+        # VT implementation, see the description in kitty_tests/parser_tests.json.
+        # screen_options override the options of every screen of the tests.
         for test in load_shared_tests(name):
             if combinations := test.get('combinations'):
                 for combination in product(*map(enumerate, combinations)):
@@ -752,10 +791,10 @@ class BaseTest(TestCase):
                     with self.subTest(test['name'], combination=indices):
                         steps = [step for _, alt in combination for step in alt] + test['steps']
                         subject = {k: v for k, v in test.items() if k in ('screen', 'line', 'historybuf')}
-                        self.run_shared_test(cast(SharedTest, {'name': f'{test["name"]} combination {indices}', **subject, 'steps': steps}))
+                        self.run_shared_test(cast(SharedTest, {'name': f'{test["name"]} combination {indices}', **subject, 'steps': steps}), screen_options)
             else:
                 with self.subTest(test['name']):
-                    self.run_shared_test(test)
+                    self.run_shared_test(test, screen_options)
 
     def check_image(self, expected: dict[str, object] | None, img: GraphicsImage | None, msg: str) -> None:
         # The images and numbered_images checks of the shared tests, see kitty_tests/parser_tests.json
@@ -907,9 +946,25 @@ class BaseTest(TestCase):
                     obj = getattr(obj, attr)
                 self.ae(val, obj, f'{msg} {path}')
 
-    def run_shared_test(self, test: SharedTest) -> None:
+    def run_shared_test(self, test: SharedTest, screen_options: dict[str, object] | None = None) -> None:
         if is_buffer_test(test):
             return self.run_shared_buffer_test(test)
+        try:
+            self.run_shared_screen_test(test, screen_options)
+        finally:
+            # set by the vg_set_window_limits op
+            fast_data_types.vg_set_window_limits()
+
+    def run_shared_screen_test(self, test: SharedTest, screen_options: dict[str, object] | None) -> None:
+        screens: list[Screen] = []
+        try:
+            self._run_shared_screen_test(test, screen_options, screens)
+        finally:
+            for s in screens:
+                # break the reference cycle of the pointer shape handler, screens are not garbage collected
+                s.callbacks.set_pointer_shape = lambda data: None
+
+    def _run_shared_screen_test(self, test: SharedTest, screen_options: dict[str, object] | None, screens: list[Screen]) -> None:
         s: Screen | None = None
         for i, step in enumerate(test['steps']):
             msg = f'{test["name"]} step {i}'
@@ -921,14 +976,33 @@ class BaseTest(TestCase):
                     scrollback=sc.get('scrollback', 5),
                     cell_width=sc.get('cell_width', 10),
                     cell_height=sc.get('cell_height', 20),
-                    options={**sc.get('options', {}), **{k: to_color(v, True) for k, v in sc.get('colors', {}).items()}},
+                    options={
+                        **shared_screen_options(sc.get('options', {})),
+                        **{k: to_color(v, True) for k, v in sc.get('colors', {}).items()},
+                        **(screen_options or {}),
+                    },
                 )
                 cell_size = sc.get('cell_width', 10), sc.get('cell_height', 20)
+                s.callbacks.set_pointer_shape = partial(reply_to_pointer_shape, s)
+                screens.append(s)
             c: Callbacks = s.callbacks
             result: object = None
             for name, *args in step.get('ops', ()):
                 if not isinstance(name, str):
                     raise TypeError(f'{msg}: invalid op name: {name!r}')
+                if name in ('parse_vg', 'vg_set_window_limits'):
+                    # functions of the glyph protocol that are not methods of the screen
+                    if name == 'vg_set_window_limits':
+                        result = fast_data_types.vg_set_window_limits(*args)
+                        continue
+                    payload, vb = args
+                    if not isinstance(payload, str) or not isinstance(vb, list):
+                        raise TypeError(f'{msg}: invalid parse_vg args: {args!r}')
+                    try:
+                        result = fast_data_types.parse_vg(payload.encode(), tuple(vb))
+                    except ValueError as e:
+                        result = {'error': str(e)}
+                    continue
                 if name == 'set':
                     path, val = args
                     if not isinstance(path, str):
@@ -969,11 +1043,20 @@ class BaseTest(TestCase):
                 if not 0 <= int(y) < s.lines:
                     raise IndexError(f'{msg} visual line out of bounds: {y}')
                 self.ae(text, str(s.visual_line(int(y))), f'{msg} visual line: {y}')
-            for key, as_ansi in (('cmd_output', False), ('cmd_output_ansi', True)):
+            for key, as_ansi, with_placements in (
+                ('cmd_output', False, False),
+                ('cmd_output_ansi', True, False),
+                ('cmd_output_ansi_placements', True, True),
+            ):
                 for which, text in step.get(key, {}).items():
                     output: list[str] = []
-                    s.cmd_output(int(which), output.append, as_ansi)
+                    s.cmd_output(int(which), output.append, as_ansi, False, False, False, with_placements)
                     self.ae(text, ''.join(output), f'{msg} {key}: {which}')
+            if 'as_text' in step:
+                from kitty.window import as_text
+
+                for flags, text in step['as_text'].items():
+                    self.ae(text, as_text(s, **{f: True for f in flags.split(',') if f}), f'{msg} as_text: {flags}')
             for y, cont in step.get('continued', {}).items():
                 self.ae(cont, s.linebuf.is_continued(int(y)), msg)
             for y, widths in step.get('widths', {}).items():
@@ -994,6 +1077,8 @@ class BaseTest(TestCase):
                 obj: object = s
                 for attr in path.split('.'):
                     obj = getattr(obj, attr)
+                if isinstance(obj, bytes):
+                    obj = obj.decode()
                 self.ae(val, obj, f'{msg} {path}')
             if 'linebuf' in step:
                 self.ae(step['linebuf'], str(s.linebuf), msg)
@@ -1026,6 +1111,13 @@ class BaseTest(TestCase):
                 self.ae(width, fast_data_types.wcswidth(text), msg)
             if 'written' in step:
                 self.ae(unescape_bytes(step['written']), c.wtcbuf, msg)
+            if 'written_template' in step:
+                # with the version of kitty for {primary}, {secondary} and {version}, as in the replies to CSI > c and XTVERSION
+                from kitty.constants import version
+
+                expected = step['written_template'].replace('{primary}', str(version.major + 4000)).replace('{secondary}', str(version.minor))
+                expected = expected.replace('{version}', f'{version.major}.{version.minor}.{version.patch}')
+                self.ae(unescape_bytes(expected), c.wtcbuf, msg)
             if 'current_colors' in step:
                 self.ae(step['current_colors'], {name: current_color(s.color_profile, name) for name in step['current_colors']}, msg)
             if 'written_params' in step:
@@ -1043,11 +1135,37 @@ class BaseTest(TestCase):
                 for ident, expected in step.get(key, {}).items():
                     self.check_image(expected, cast(GraphicsImage | None, lookup(int(ident))), f'{msg} {key}: {ident}')
             if 'layer_count' in step or 'layers' in step:
-                layers = s.grman.update_layers(s.scrolled_by, -1, -1, 2 / s.columns, 2 / s.lines, s.columns, s.lines, *cell_size)
+                # the layers as if the screen was scrolled back by layers_scrolled_by, without the smooth scroll regions
+                scrolled_by = step.get('layers_scrolled_by', s.scrolled_by)
+                layers = s.grman.update_layers(scrolled_by, -1, -1, 2 / s.columns, 2 / s.lines, s.columns, s.lines, *cell_size)
                 if 'layer_count' in step:
                     self.ae(step['layer_count'], len(layers), f'{msg} layer_count')
                 if 'layers' in step:
                     self.check_layers(step['layers'], layers, f'{msg} layers')
+            if 'drawn_layers' in step:
+                # the layers as they are drawn, with the smooth scroll regions
+                self.check_layers(step['drawn_layers'], s.update_graphics_layers(), f'{msg} drawn_layers')
+            if 'smooth_scroll_region_count' in step:
+                self.ae(step['smooth_scroll_region_count'], len(s.smooth_scroll_regions()), f'{msg} smooth_scroll_region_count')
+            for ident, expected_region in step.get('smooth_scroll_regions', {}).items():
+                regions = {r['id']: r for r in s.smooth_scroll_regions()}
+                self.assertIn(int(ident), regions, f'{msg} smooth_scroll_regions: {ident}')
+                for key, val in expected_region.items():
+                    self.ae(val, regions[int(ident)][key], f'{msg} smooth_scroll_regions: {ident} {key}')
+            for ident, sides in step.get('smooth_scroll_overflow', {}).items():
+                for side, rows in sides.items():
+                    if side not in ('before', 'after'):
+                        raise KeyError(f'{msg}: invalid smooth_scroll_overflow side: {side}')
+                    self.ae(tuple(rows), s.smooth_scroll_overflow(int(ident), side == 'before'), f'{msg} smooth_scroll_overflow: {ident} {side}')
+            for y, record in step.get('bidi_records', {}).items():
+                self.ae(tuple(record), s.test_bidi_line_record(int(y)), f'{msg} bidi_records: {y}')
+            for x, y, payload in step.get('bound_glyphs', ()):
+                self.ae(payload, s.registered_glyph_at(x, y), f'{msg} bound_glyphs: {x}, {y}')
+            if 'glyph_usage' in step:
+                # only the keys given are checked, the memory only on 64 bit systems, as it is counted with the sizes of C structs
+                usage = s.glyph_usage()
+                expected = {k: v for k, v in step['glyph_usage'].items() if sys.maxsize > 2**32 or not k.endswith('_memory')}
+                self.ae(expected, {k: usage[k] for k in expected}, f'{msg} glyph_usage')
             for attr, val in step.get('callbacks', {}).items():
                 self.ae(val, as_json(getattr(c, attr)), msg)
             if 'multiline_chars' in step:
@@ -1148,7 +1266,7 @@ class PTY:
         self.set_window_size(rows=rows, columns=columns)
         self.needs_da1 = needs_da1
         self.callbacks = Callbacks(self)
-        self.screen = Screen(self.callbacks, rows, columns, scrollback, cell_width, cell_height, window_id, self.callbacks)
+        self.screen = self.callbacks.new_screen(rows, columns, scrollback, cell_width, cell_height, window_id)
         self.received_bytes = b''
 
     def spawn_child(self, argv, rows, columns, cwd, env, stdin_fd):

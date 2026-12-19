@@ -9,8 +9,10 @@ import (
 	"hash/crc32"
 	"image"
 	"image/color"
+	"image/png"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -219,5 +221,46 @@ func TestGraphicsCommandErrorsAreLogged(t *testing.T) {
 	}
 	if !slices.Equal(logged, expected) {
 		t.Fatalf("expected %q got %q", expected, logged)
+	}
+}
+
+func TestGrantImageReadToken(t *testing.T) {
+	s, err := NewScreen(10, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	s.Output = &out
+	for _, token := range [][]byte{nil, make([]byte, max_image_read_token_size+1)} {
+		if s.GrantImageReadToken(token) == nil {
+			t.Fatalf("a token of %d bytes was accepted", len(token))
+		}
+	}
+	if out.Len() != 0 || s.main_grman.read_token != nil || s.alt_grman.read_token != nil {
+		t.Fatalf("a refused token was granted: %q", out.String())
+	}
+	token := make([]byte, max_image_read_token_size)
+	if err := s.GrantImageReadToken(token); err != nil {
+		t.Fatal(err)
+	}
+	if !s.main_grman.is_read_token(token) || !s.alt_grman.is_read_token(token) {
+		t.Fatalf("the token was not granted to both screens")
+	}
+}
+
+// Decoding a large PNG with transparency, as from an image viewer
+func BenchmarkDecodePNG(b *testing.B) {
+	img := image.NewNRGBA(image.Rect(0, 0, 1024, 1024))
+	for i := range img.Pix {
+		img.Pix[i] = uint8(i * 7 / 3)
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		if _, _, _, code, msg := decode_png(buf.Bytes()); code != "" {
+			b.Fatal(code, msg)
+		}
 	}
 }

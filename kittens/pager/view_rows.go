@@ -16,6 +16,9 @@ type row_link struct {
 	url         string
 	// The text of the link in the row, as shown
 	text string
+	// The id of the hyperlink in the screen of the window, the cells of the
+	// same hyperlink, as kitty identifies them, by its id and URL, have it
+	id uint16
 }
 
 // What is in a row shown, see Frame
@@ -58,16 +61,15 @@ func (self *View) row_info(w *window, top, bottom int) (ans []RowInfo) {
 			}
 			var link *row_link
 			var text []rune
-			// the text of a cell, the other cells of a multicell char have none
-			cell_text := func(x uint) []rune {
-				chars := l.TextAt(x)
-				if chars == nil {
-					return nil
+			// add the text of a cell, the other cells of a multicell char have none
+			append_cell_text := func(x uint) {
+				if c := &l.Cells[x]; c.W2.Is_multicell() != 0 && (c.W2.X() != 0 || c.W2.Y() != 0) {
+					return
 				}
-				if len(chars) == 0 || chars[0] == 0 || chars[0] == '\t' {
-					return []rune{' '}
+				start := len(text)
+				if text = l.AppendTextAt(text, x); len(text) == start || text[start] == 0 || text[start] == '\t' {
+					text = append(text[:start], ' ')
 				}
-				return chars
 			}
 			end_link := func() {
 				if link != nil {
@@ -81,16 +83,15 @@ func (self *View) row_info(w *window, top, bottom int) (ans []RowInfo) {
 					end_link()
 					continue
 				}
-				url := s.Hyperlinks.Get(id, true)
-				if link != nil && link.url == url {
+				if link != nil && link.id == id {
 					link.last = x - x_shown
-					text = append(text, cell_text(x)...)
+					append_cell_text(x)
 					continue
 				}
 				end_link()
-				info.links = append(info.links, row_link{first: x - x_shown, last: x - x_shown, url: url})
+				info.links = append(info.links, row_link{first: x - x_shown, last: x - x_shown, url: s.Hyperlinks.Get(id, true), id: id})
 				link = &info.links[len(info.links)-1]
-				text = append(text, cell_text(x)...)
+				append_cell_text(x)
 			}
 			end_link()
 		}

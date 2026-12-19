@@ -1192,7 +1192,7 @@ def find_c_files() -> Tuple[List[str], List[str]]:
     # ringbuf
     ans.append('3rdparty/ringbuf/ringbuf.c')
     # base64
-    ans.extend(glob.glob('3rdparty/base64/lib/arch/*/codec.c'))
+    ans.extend(sorted(glob.glob('3rdparty/base64/lib/arch/*/codec.c')))
     ans.append('3rdparty/base64/lib/tables/tables.c')
     ans.append('3rdparty/base64/lib/codec_choose.c')
     ans.append('3rdparty/base64/lib/lib.c')
@@ -2008,7 +2008,7 @@ def compile_python(base_path: str) -> None:
         base_path,
         rx=exclude,
         force=True,
-        optimize=(0, 1, 2),  # type: ignore
+        optimize=(0, 1, 2),
         quiet=1,
         workers=0,
         invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,

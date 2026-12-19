@@ -751,17 +751,29 @@ the builtin progress bar regardless of this setting.
 
 opt(
     'scrollback_pager',
-    'less --chop-long-lines --RAW-CONTROL-CHARS +INPUT_LINE_NUMBER',
+    'kitten pager',
     option_type='to_cmdline',
     long_text="""
 Program with which to view scrollback in a new window. The scrollback buffer is
 passed as STDIN to this program. If you change it, make sure the program you use
 can handle ANSI escape sequences for colors and text formatting.
-INPUT_LINE_NUMBER in the command line above will be replaced by an integer
+INPUT_LINE_NUMBER in the command line will be replaced by an integer
 representing which line should be at the top of the screen. Similarly
 CURSOR_LINE and CURSOR_COLUMN will be replaced by the current cursor position or
 set to 0 if there is no cursor, for example, when showing the last command
 output.
+
+The default is the :doc:`pager kitten </kittens/pager>`, which shows the images
+in the scrollback, and re-wraps its lines when its window is resized. kitty adds
+the options it needs to its command line, those that are not in it already,
+such as :option:`--line <kitty +kitten pager --line>` for INPUT_LINE_NUMBER, so it can be
+used without them. To use :program:`less`, the previous default, use::
+
+    scrollback_pager less --chop-long-lines --RAW-CONTROL-CHARS +INPUT_LINE_NUMBER
+
+Other pagers can tell kitty which of its features they support with an
+argument such as :code:`KITTY_PAGER_FEATURES=images,wrap-markers`, which is
+removed from the command line, see :ref:`scrollback_pager_features`.
 
 If you would rather use neovim to view the scrollback, use something like this::
 
@@ -1122,7 +1134,7 @@ A comma separated list of actions to take when pasting or dropping text into the
 The supported paste actions are:
 
 :code:`quote-urls-at-prompt`:
-    If the text being pasted is a URL and the cursor is at a shell prompt,
+    If the text being pasted is a URL that needs quoting and the cursor is at a shell prompt,
     automatically quote the URL (needs :opt:`shell_integration`).
 :code:`replace-dangerous-control-codes`
     Replace dangerous control codes from pasted text, without confirmation.
@@ -2830,6 +2842,8 @@ The syntax for specifying colors is: :code:`color@opacity`, where the :code:`@op
 part is optional. When unspecified, the value of :opt:`background_opacity` is used. For example::
 
     transparent_background_colors red@0.5 #00ff00@0.3
+
+A value of :code:`none` means no colors, the default.
 
 Note that you must also set :opt:`background_opacity` to something less than 1 for this setting to work properly.
 """,

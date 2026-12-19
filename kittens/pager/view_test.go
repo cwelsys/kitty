@@ -424,6 +424,41 @@ func TestViewLongLines(t *testing.T) {
 	}
 }
 
+func TestViewScrollsInLongLastLine(t *testing.T) {
+	// scrolling a row at a time in a long line that has not ended, which is
+	// done without laying out all of it, as the rows are known to be in it
+	r := rand.New(rand.NewPCG(15, 16))
+	var b strings.Builder
+	b.WriteString("first\n")
+	write_long_lines(&b, r, 1, 3*row_checkpoint_interval, true)
+	data := strings.TrimSuffix(b.String(), "\n")
+	s := new_source(r, 512, data)
+	for _, columns := range []uint{7, 80} {
+		ref := full_layout(t, s, columns)
+		v := new_test_view(t, s, false, columns, 10)
+		last_top := max(0, ref.num_rows()-10)
+		for top := 0; top < last_top+3; {
+			step := 1
+			if top > 400 {
+				step = 1 + r.IntN(30)
+			}
+			scrolled, err := v.ScrollRows(step)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := min(top+step, last_top)
+			if scrolled != want-top {
+				t.Fatalf("scrolled by %d not %d from %d", scrolled, want-top, top)
+			}
+			top = want
+			check_rows(t, v, ref.rows(top, top+10), "scrolling by %d to %d at %d columns", step, top, columns)
+			if top == last_top {
+				break
+			}
+		}
+	}
+}
+
 // A layout of all of the input with lines that are not wrapped, as long as
 // they are narrower than the columns
 func nowrap_reference(t *testing.T, s *Source, columns uint) *window {
@@ -692,6 +727,8 @@ func giant_lines_data(r *rand.Rand, scaled bool) string {
 func TestWindowSkipsOutsideBand(t *testing.T) {
 	r := rand.New(rand.NewPCG(19, 20))
 	pattern := strings.Repeat("0123456789", 5000)
+	// images transmitted every thousand columns, each another one
+	images := strings.Repeat(pattern[:1000]+"\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\", 60) + "\n"
 	for _, tc := range []struct {
 		name    string
 		data    string
@@ -705,6 +742,7 @@ func TestWindowSkipsOutsideBand(t *testing.T) {
 		// the lower parts of the scaled char move the cursor in the line
 		// below it, which ends with a move back, so it is laid out from its start
 		{"scaled text above a long line", "\x1b]66;s=2;W\x07" + pattern[:20000] + "\n" + pattern + "\rZ\n", []int{17000, 30000}, true, true},
+		{"images in long lines", strings.Repeat(images, 3), []int{0, 30000, 50000}, false, false},
 	} {
 		s := new_source(r, 512, tc.data)
 		generation, _, _ := s.State()
@@ -729,6 +767,18 @@ func TestWindowSkipsOutsideBand(t *testing.T) {
 			}
 			if diff := cmp.Diff(expected.h.line_widths, actual.h.line_widths); diff != "" {
 				t.Fatalf("%s: band at %d, line widths:\n%s", tc.name, origin, diff)
+			}
+			// the images placed in the band, which are those of the commands that placed them
+			in_band := func(w *window) (ans []string) {
+				for _, p := range w.h.placements {
+					if p.col >= origin && p.col < origin+256 {
+						ans = append(ans, fmt.Sprintf("%d %d %d", p.n, p.image, p.g.Id))
+					}
+				}
+				return
+			}
+			if diff := cmp.Diff(in_band(expected), in_band(actual)); diff != "" {
+				t.Fatalf("%s: band at %d, images:\n%s", tc.name, origin, diff)
 			}
 			// bands in the lines need the bytes before them that move the cursor
 			// back, those after the lines do not, unless multiline chars are

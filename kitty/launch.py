@@ -15,9 +15,18 @@ from .cli import parse_args
 from .cli_stub import LaunchCLIOptions
 from .clipboard import set_clipboard_string, set_primary_selection
 from .constants import is_wayland
-from .fast_data_types import COLOR_LAYER_WINDOW, add_timer, get_boss, get_options, get_os_window_title, patch_color_profiles
+from .fast_data_types import (
+    COLOR_LAYER_WINDOW,
+    add_timer,
+    current_focused_os_window_id,
+    get_boss,
+    get_options,
+    get_os_window_title,
+    patch_color_profiles,
+)
 from .launch_wrapper import LaunchRequest
 from .options.utils import env as parse_env
+from .program_status import PROCESS_EXIT_TOKEN_FD_ENV_VAR
 from .tabs import Tab, TabManager
 from .types import (
     DockSpec,
@@ -745,9 +754,15 @@ def tab_for_window(boss: Boss, opts: LaunchCLIOptions, target_tab: Tab | None, n
 
     def create_tab(tm: TabManager | None = None) -> Tab:
         if tm is None:
+            # Showing a focused OS window activates kitty on macOS, raising it
+            # above the application in use. When there is no active window,
+            # nothing is focused after the launch, so focus the new OS window.
+            focus_on_show = not opts.keep_focus or boss.active_window is None
             if opts.type == 'os-panel':
                 ps = os_panel_settings_from_panel_opts(opts.os_panel)
-                oswid = boss.add_os_panel(ps.layer_shell_config, ps.wclass or opts.os_window_class, ps.wname or opts.os_window_name)
+                oswid = boss.add_os_panel(
+                    ps.layer_shell_config, ps.wclass or opts.os_window_class, ps.wname or opts.os_window_name, focus_on_show=focus_on_show
+                )
             else:
                 x, y = (None, None) if is_wayland() else parse_os_window_position(opts.os_window_position)
                 oswid = boss.add_os_window(
@@ -757,6 +772,7 @@ def tab_for_window(boss: Boss, opts: LaunchCLIOptions, target_tab: Tab | None, n
                     override_title=opts.os_window_title or None,
                     x=x,
                     y=y,
+                    focus_on_show=focus_on_show,
                 )
             tm = boss.os_window_map[oswid]
             tm.created_in_session_name = add_to_session
@@ -958,6 +974,40 @@ def tab_containing(window: Window) -> Tab | None:
     return tab if tab is not None and window in tab else None
 
 
+def process_exit_token_pipe(token: str) -> int:
+    # The read end of a pipe with only the token in it, the run-shell kitten
+    # reads it from there, as it would be in /proc if it were in its environment
+    r, w = os.pipe()
+    try:
+        os.write(w, token.encode())  # atomic, as it is shorter than PIPE_BUF
+        # the child only keeps the passed file descriptors that are inheritable
+        os.set_inheritable(r, True)
+    except BaseException:
+        os.close(r)
+        raise
+    finally:
+        os.close(w)
+    return r
+
+
+def watch_for_held_program_exit(boss: Boss, window: Window, token: str, child_death_callback: Callable[[int, Exception | None], None]) -> None:
+    # The program run with --hold is run by the run-shell kitten, which then
+    # runs the shell, so it tells kitty when the program exits, with the token.
+    # If it does not, because the window is closed before the program exits or
+    # a launch wrapper holds the window, the exit of the process of the window
+    # is reported, as without --hold.
+    def report(exit_status: int, exc: Exception | None = None) -> None:
+        nonlocal reported
+        window.on_held_program_exit = None
+        if not reported:
+            reported = True
+            child_death_callback(exit_status, exc)
+
+    reported = False
+    window.on_held_program_exit = token.encode(), report
+    boss.monitor_pid(window.child.pid or 0, report)
+
+
 def _launch(
     boss: Boss,
     opts: LaunchCLIOptions,
@@ -1016,6 +1066,12 @@ def _launch(
                     etm.set_active_tab(existing)
             return existing if isinstance(existing, Window) else existing.active_window
     env = get_env(opts, source_child, base_env)
+    process_exit_token = ''
+    if child_death_callback is not None and opts.hold and opts.type not in non_window_launch_types:
+        # the run-shell kitten reports the exit of the program with this token
+        import secrets
+
+        process_exit_token = secrets.token_hex(16)
     kw: LaunchKwds = {
         'allow_remote_control': opts.allow_remote_control,
         'remote_control_passwords': parse_remote_control_passwords(opts.allow_remote_control, opts.remote_control_password),
@@ -1093,6 +1149,8 @@ def _launch(
     if opts.copy_cmdline and source_child:
         cmd = source_child.foreground_cmdline
     active = boss.active_window
+    # Checked before creating the new window, as a new OS window can take the focus
+    kitty_was_focused = current_focused_os_window_id() > 0
     if cmd:
         final_cmd: list[str] = []
         for x in cmd:
@@ -1203,21 +1261,31 @@ def _launch(
             kw['os_window_dock'] = True
         watchers = load_watch_modules(opts.watcher)
         launch_request = LaunchRequest(opts.type, source_window.id if source_window else None, tuple(parse_var(opts.var))) if use_launch_wrapper else None
+        token_fd = process_exit_token_pipe(process_exit_token) if process_exit_token else -1
         with Window.set_ignore_focus_changes_for_new_windows(opts.keep_focus):
-            new_window: Window = tab.new_window(
-                env=env or None,
-                watchers=watchers or None,
-                is_clone_launch=is_clone_launch,
-                next_to=next_to,
-                startup_command_via_shell_integration=startup_command_via_shell_integration,
-                restored_scrollback=restored_scrollback,
-                dock_owner=dock_owner,
-                launch_request=launch_request,
-                **kw,
-            )
+            try:
+                new_window: Window = tab.new_window(
+                    env=env or None,
+                    watchers=watchers or None,
+                    is_clone_launch=is_clone_launch,
+                    next_to=next_to,
+                    startup_command_via_shell_integration=startup_command_via_shell_integration,
+                    restored_scrollback=restored_scrollback,
+                    dock_owner=dock_owner,
+                    launch_request=launch_request,
+                    process_exit_token_fd=token_fd,
+                    **kw,
+                )
+            finally:
+                # the child has its own copy, if it was given one
+                if token_fd > -1:
+                    os.close(token_fd)
             new_window.created_in_session_name = add_to_session
             if child_death_callback is not None:
-                boss.monitor_pid(new_window.child.pid or 0, child_death_callback)
+                if process_exit_token:
+                    watch_for_held_program_exit(boss, new_window, process_exit_token, child_death_callback)
+                else:
+                    boss.monitor_pid(new_window.child.pid or 0, child_death_callback)
             if new_window.creation_spec:
                 if opts.watcher:
                     new_window.creation_spec = new_window.creation_spec._replace(watchers=tuple(opts.watcher))
@@ -1235,9 +1303,17 @@ def _launch(
                 # A new OS window might not be focused yet, as the window
                 # manager can focus it after it is created, for instance, on
                 # X11, so always switch back to the OS window of the active
-                # window, rather than only when it is not focused.
+                # window, rather than only when it is not focused. When kitty
+                # did not have the focus, only restore the active window inside
+                # kitty, as focusing an OS window would raise kitty above the
+                # application the user is working in, unless the window manager
+                # focused the new OS window anyway.
+                kitty_was_focused = kitty_was_focused or current_focused_os_window_id() > 0
                 boss.set_active_window(
-                    active, switch_os_window_if_needed=True, for_keep_focus=True, force_os_window_switch=new_window.os_window_id != active.os_window_id
+                    active,
+                    switch_os_window_if_needed=kitty_was_focused,
+                    for_keep_focus=True,
+                    force_os_window_switch=kitty_was_focused and new_window.os_window_id != active.os_window_id,
                 )
             if not Window.initial_ignore_focus_changes_context_manager_in_operation:
                 new_window.ignore_focus_changes = False
@@ -1601,6 +1677,8 @@ def excluded_env_vars() -> frozenset[str]:
             'RPS1',
             'PROMPT_COMMAND',
             'SHLVL',
+            # only valid for the window it was created for
+            PROCESS_EXIT_TOKEN_FD_ENV_VAR,
             # conda state env vars
             'CONDA_SHLVL',
             'CONDA_PREFIX',

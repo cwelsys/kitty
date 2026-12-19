@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/shirou/gopsutil/v4/process"
 	"golang.org/x/sys/unix"
@@ -203,12 +204,22 @@ func RunShell(shell_cmd []string, shell_integration_env_var_val, cwd string) (er
 var debugprintln = tty.DebugPrintln
 var _ = debugprintln
 
-func RunCommandRestoringTerminalToSaneStateAfter(cmd []string) {
+func RunCommandRestoringTerminalToSaneStateAfter(cmd []string, process_exit_token string) {
 	exe := utils.FindExe(cmd[0])
 	c := exec.Command(exe, cmd[1:]...)
 	c.Stdout = os.Stdout
 	c.Stdin = os.Stdin
 	c.Stderr = os.Stderr
+	// as a shell reports a command it cannot run, if it does not start
+	wait_status := 127 << 8
+	var wait_err error
+	defer func() {
+		// after kitty is told the command exited, so that it is not in the
+		// output of the command, see launch --capture-output
+		if wait_err != nil {
+			fmt.Fprintln(os.Stderr, cmd[0], "failed with error:", wait_err)
+		}
+	}()
 	term, err := tty.OpenControllingTerm()
 	if err == nil {
 		var state_before unix.Termios
@@ -222,7 +233,7 @@ func RunCommandRestoringTerminalToSaneStateAfter(cmd []string) {
 					loop.RESTORE_PRIVATE_MODE_VALUES,
 					"\x1b[=u", // reset kitty keyboard protocol to legacy
 					"\x1bP@kitty-restore-cursor-appearance|\a",
-					PROGRAM_STATUS_PROCESS_EXITED,
+					ProgramStatusProcessExited(wait_status, process_exit_token),
 				}, ""))
 				_ = term.Tcsetattr(tty.TCSANOW, &state_before)
 				term.Close()
@@ -240,9 +251,11 @@ func RunCommandRestoringTerminalToSaneStateAfter(cmd []string) {
 		return
 	}
 	signal.Notify(ignore_sigint_channel, os.Interrupt)
-	err = c.Wait()
+	wait_err = c.Wait()
 	signal.Reset(os.Interrupt)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, cmd[0], "failed with error:", err)
+	if c.ProcessState != nil {
+		if ws, ok := c.ProcessState.Sys().(syscall.WaitStatus); ok {
+			wait_status = int(ws)
+		}
 	}
 }

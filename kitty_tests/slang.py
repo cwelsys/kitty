@@ -48,12 +48,14 @@ from kitty.shaders.slang import (
     pipeline_definition,
     pointer_map_shaders,
     program_metadata,
+    rebuild_if_stale,
     slangc_version,
     spirv_validation_command,
     text_contrast_is_identity,
     topological_layers,
     topological_sort,
     variant_name,
+    write_if_changed,
 )
 
 from .base import BaseTest
@@ -1167,6 +1169,25 @@ float4 main(uint vertex_id : SV_VertexID) : SV_Position { return float4(vertex_i
                 )
             finally:
                 os.unlink(tf_path)
+
+    def test_rebuild_if_stale(self):
+        with tempfile.TemporaryDirectory() as tdir:
+            marker = os.path.join(tdir, 'marker')
+            builds = 0
+
+            def rebuild() -> None:
+                nonlocal builds
+                builds += 1
+                write_if_changed(marker, 'unchanged')
+
+            self.assertTrue(rebuild_if_stale(marker, 1, rebuild))  # missing marker
+            os.utime(marker, (10, 10))
+            self.assertFalse(rebuild_if_stale(marker, 10, rebuild))
+            self.ae(builds, 1)
+            # inputs changed but the rebuild leaves the marker contents unchanged
+            self.assertTrue(rebuild_if_stale(marker, 20, rebuild))
+            self.assertFalse(rebuild_if_stale(marker, 20, rebuild))
+            self.ae(builds, 2)
 
     def _content_hash(self) -> str:
         h = hashlib.md5(usedforsecurity=False)

@@ -18,6 +18,8 @@ type URLConfig struct {
 	Prefixes []string
 	// Chars that are never part of a URL
 	ExcludedChars string
+	// The expressions of the detect_url_regex option, for text that is not a URL, from CompileDetectURLRegex()
+	Regexes []DetectURLRegex
 }
 
 // The default of the url_prefixes option, with no excluded chars
@@ -626,6 +628,8 @@ func (self *Screen) DetectURL(cfg *URLConfig, x, y uint, mark bool) int {
 		y_extended := y
 		self.extend_url(cfg, line, &url_end, &y_extended, sentinel, newlines_allowed, last_hostname_char_pos, scale)
 		self.mark_url(url_start, y, url_end, y_extended)
+	} else if len(cfg.Regexes) > 0 && self.detect_url_with_regex(cfg.Regexes, x, y) {
+		has_url = true
 	}
 	if !has_url || !mark {
 		self.mark_url(0, 0, 0, 0)

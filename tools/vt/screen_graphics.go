@@ -75,6 +75,10 @@ func (self *Screen) HandleGraphicsCommand(cmd *GraphicsCommand, payload []byte) 
 	if response != "" {
 		self.write_escape_code("\x1b_" + response + "\x1b\\")
 	}
+	if data := self.grman.read_reply; data != "" {
+		self.grman.read_reply = ""
+		self.write_escape_code(data)
+	}
 	if x != self.Cursor.X || y != self.Cursor.Y {
 		in_margins := self.cursor_within_margins()
 		if self.Cursor.X >= self.columns {
@@ -85,5 +89,10 @@ func (self *Screen) HandleGraphicsCommand(cmd *GraphicsCommand, payload []byte) 
 			self.scroll_past_image(self.Cursor.Y - self.margin_bottom)
 		}
 		self.ensure_bounds(false, in_margins)
+	}
+	if cmd.Unicode_placement != 0 {
+		// the placeholders are drawn again for virtual placements that are added or changed
+		self.dirty_line_graphics(0, self.lines, self.IsMainLineBuf())
+		self.ssr_dirty_overflow_line_graphics()
 	}
 }

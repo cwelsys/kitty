@@ -3,6 +3,7 @@
 package pager
 
 import (
+	"bytes"
 	"fmt"
 	"regexp"
 	"slices"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode"
+
+	"github.com/kovidgoyal/kitty/tools/utils"
 )
 
 var _ = fmt.Print
@@ -29,9 +32,9 @@ func compare_matches(a, b Match) int {
 }
 
 // The regular expression for a query. A query that has no upper case
-// letters is case insensitive. The query is a regular expression if regex
-// is set, otherwise it is the text to find.
-func compile_query(query string, regex bool) (*regexp.Regexp, error) {
+// letters is case insensitive, unless case_sensitive is set. The query is a
+// regular expression if regex is set, otherwise it is the text to find.
+func compile_query(query string, regex, case_sensitive bool) (*regexp.Regexp, error) {
 	if query == "" {
 		return nil, fmt.Errorf("Nothing to search for")
 	}
@@ -39,7 +42,7 @@ func compile_query(query string, regex bool) (*regexp.Regexp, error) {
 	if !regex {
 		pattern = regexp.QuoteMeta(query)
 	}
-	if !has_upper_case_text(query, regex) {
+	if !case_sensitive && !has_upper_case_text(query, regex) {
 		pattern = "(?i)" + pattern
 	}
 	return regexp.Compile(pattern)
@@ -96,14 +99,48 @@ func has_upper_case_text(query string, regex bool) bool {
 	return false
 }
 
-// The non-empty matches of the regular expression in the text of a line
-func find_in_line(re *regexp.Regexp, line int, text []byte, ans []Match) []Match {
-	for _, m := range re.FindAllIndex(text, -1) {
+// The non-empty matches of the regular expression in the text of a line, at
+// most the first most of them if most is not negative. Empty matches count
+// towards most, so only use it with expressions that cannot match empty text.
+func find_in_line(re *regexp.Regexp, line int, text []byte, ans []Match, most int) []Match {
+	for _, m := range re.FindAllIndex(text, most) {
 		if m[1] > m[0] {
 			ans = append(ans, Match{line, m[0], m[1]})
 		}
 	}
 	return ans
+}
+
+// The matches of query in the text of a line, which cannot overlap, at most
+// the first most of them if most is not negative
+func find_text_in_line(query []byte, line int, text []byte, ans []Match, most int) []Match {
+	for start := 0; most != 0; most-- {
+		idx := bytes.Index(text[start:], query)
+		if idx < 0 {
+			break
+		}
+		start += idx
+		ans = append(ans, Match{line, start, start + len(query)})
+		start += len(query)
+	}
+	return ans
+}
+
+func is_ascii(s string) bool {
+	for i := range len(s) {
+		if s[i] > 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func ascii_to_lower(b []byte) {
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
 }
 
 // The most matches that are kept, a search with more stops there
@@ -128,9 +165,18 @@ type Search struct {
 	re    *regexp.Regexp
 	Query string
 	Regex bool
-	src   *Source
+	// Whether the search is case sensitive, whatever the query is
+	CaseSensitive bool
+	// Whether the matches are the lines that do not match, each a match of
+	// no text at the start of its line, as with ! in less, see invert()
+	Invert bool
+	src    *Source
 	// The most matches that are kept, see max_matches
 	limit int
+	// Whether input that is only printable ASCII chars and newlines is
+	// searched without laying it out, see run_plain(), which tests turn off
+	// to compare the results
+	plain bool
 
 	lock sync.Mutex
 	// The generation of the input that was searched, see Source.Clear()
@@ -150,13 +196,35 @@ type Search struct {
 	wakeup chan struct{}
 }
 
-// A search of the input for the query, which is started by run()
+// A search of the input for the query, which is started by run(), that
+// ignores case if the query has no upper case letters
 func NewSearch(src *Source, query string, regex bool) (*Search, error) {
-	re, err := compile_query(query, regex)
+	return new_search(src, query, regex, false)
+}
+
+// A search of the input for the query, as NewSearch(), which is case
+// sensitive, whatever the query is, if case_sensitive is set
+func new_search(src *Source, query string, regex, case_sensitive bool) (*Search, error) {
+	re, err := compile_query(query, regex, case_sensitive)
 	if err != nil {
 		return nil, err
 	}
-	return &Search{re: re, Query: query, Regex: regex, src: src, limit: max_matches, wakeup: make(chan struct{}, 1)}, nil
+	return &Search{re: re, Query: query, Regex: regex, CaseSensitive: case_sensitive, src: src, limit: max_matches, plain: true, wakeup: make(chan struct{}, 1)}, nil
+}
+
+// Find the lines that do not match, before the search is run
+func (self *Search) invert() {
+	// lines are found by their text
+	self.Invert, self.plain = true, false
+}
+
+// A search of the source for what the search searches for, to be run
+func (self *Search) clone_for(src *Source) *Search {
+	ans, _ := new_search(src, self.Query, self.Regex, self.CaseSensitive)
+	if self.Invert {
+		ans.invert()
+	}
+	return ans
 }
 
 // Tell the search that the input changed or ended, so that it searches what is new
@@ -179,14 +247,87 @@ type line_scanner struct {
 	// The line whose text is being collected, and the next of its rows to add to it
 	line, next_row int
 	text           line_text
+	// The rows of the line, with the escape codes of their formatting and
+	// hyperlinks, if with_ansi is set, see filter.go
+	with_ansi bool
+	ansi      []string
 }
 
 func new_line_scanner(src *Source, generation uint64) (*line_scanner, error) {
-	w, err := new_window(src, generation, checkpoint{safe: true}, layout{wrap: true, columns: search_columns}, search_history, nil)
+	w, err := new_window(src, generation, checkpoint{safe: true, clear_of_images: true}, layout{wrap: true, columns: search_columns}, search_history, nil)
 	if err != nil {
 		return nil, err
 	}
 	return &line_scanner{w: w, text: line_text{text_only: true}}, nil
+}
+
+// A scanner that starts at the checkpoint of the source for the line, so
+// that the lines before it are not laid out
+func new_line_scanner_at(src *Source, generation uint64, line int) (*line_scanner, error) {
+	_, cp, ok := src.CheckpointForLine(generation, line)
+	if !ok {
+		return nil, fmt.Errorf("The text was replaced")
+	}
+	w, err := new_window(src, generation, cp, layout{wrap: true, columns: search_columns}, search_history, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &line_scanner{w: w, line: cp.line, text: line_text{text_only: true}}, nil
+}
+
+// The text of the lines, from first up to and including last, without their
+// formatting, see line_text, fewer at the end of the input
+func line_texts(src *Source, first, last int) ([]string, error) {
+	generation, _, _ := src.State()
+	first = max(0, first)
+	sc, err := new_line_scanner_at(src, generation, first)
+	if err != nil {
+		return nil, err
+	}
+	ans := make([]string, 0, max(0, last-first+1))
+	found := func(line int, text []byte) bool {
+		if line >= first && line <= last {
+			ans = append(ans, string(text))
+		}
+		return line < last
+	}
+	for sc.line <= last && sc.w.parse_more() {
+		sc.collect(false, false, found)
+	}
+	if sc.line <= last {
+		sc.collect(true, true, found)
+	}
+	return ans, nil
+}
+
+// The number of lines read at a time by scan_lines()
+const scan_batch = 256
+
+// The first line from the line, or the last one before it, if not forward,
+// for whose text, see line_texts(), found is true, -1 if there is none, of
+// the first num_lines lines
+func scan_lines(src *Source, num_lines, line int, forward bool, found func(text string, line int) bool) (int, error) {
+	for start := line; ; {
+		first, last := start, start+scan_batch-1
+		if !forward {
+			first, last = start-scan_batch+1, start
+		}
+		first, last = max(0, first), min(last, num_lines-1)
+		if first > last {
+			return -1, nil
+		}
+		texts, err := line_texts(src, first, last)
+		if err != nil || len(texts) == 0 {
+			return -1, err
+		}
+		for k := range texts {
+			i := utils.IfElse(forward, k, len(texts)-1-k)
+			if found(texts[i], first+i) {
+				return first + i, nil
+			}
+		}
+		start = utils.IfElse(forward, last+1, first-1)
+	}
 }
 
 // The row from which rows can still change, as text drawn later can only
@@ -227,23 +368,61 @@ func (self *line_scanner) collect(ended, check_multiline bool, found func(line i
 		self.next_row = max(self.next_row, first, w.first_row())
 		for upto := min(limit, complete); self.next_row < upto; self.next_row++ {
 			self.text.append_row(w.row_line(self.next_row), self.next_row)
+			if self.with_ansi {
+				self.ansi = append(self.ansi, w.text_rect(self.next_row, self.next_row+1, 0, w.layout.columns)...)
+			}
 		}
 		if !line_ended || self.next_row < limit {
 			break
 		}
 		keep_going := found(self.line, self.text.text)
 		self.text.reset()
+		self.ansi = self.ansi[:0]
 		self.line++
+		w.forget_lines_before(self.line)
 		if !keep_going {
 			return
 		}
 	}
 }
 
+// Start the search of the generation of the input over, without matches.
+// Returns whether it searched another generation before.
+func (self *Search) restart(generation uint64) (restarted bool) {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	restarted = self.generation != 0
+	self.generation, self.matches, self.truncated, self.done, self.searched = generation, nil, false, false, 0
+	return
+}
+
+// Keep the matches found, and the number of lines from the first that were
+// searched. The search is done if at_end, or if there are more matches than
+// are kept, which are dropped. changed is called if there are new matches or
+// the search is done. Returns the number of matches kept and whether the
+// search is done.
+func (self *Search) keep(found []Match, searched int, at_end bool, changed func()) (kept int, done bool) {
+	self.lock.Lock()
+	if room := self.limit - len(self.matches); len(found) > room {
+		found, self.truncated, at_end = found[:room], true, true
+	}
+	self.matches = append(self.matches, found...)
+	kept = len(self.matches)
+	self.searched, self.done = searched, at_end
+	self.lock.Unlock()
+	if len(found) > 0 || at_end {
+		changed()
+	}
+	return kept, at_end
+}
+
 // Find the matches in the input, as it grows, until the input has ended and
 // all of it was searched, or the search is cancelled. changed is called when
 // there are new matches or the search is done.
 func (self *Search) run(input_done func() bool, changed func()) {
+	if self.plain && input_done() && self.run_plain(changed) {
+		return
+	}
 	var sc *line_scanner
 	// the matches found since they were last added to self.matches, and
 	// the number of those, which only this goroutine changes
@@ -251,8 +430,23 @@ func (self *Search) run(input_done func() bool, changed func()) {
 	kept := 0
 	// one match more than are kept is looked for, to know if there are more
 	too_many := func() bool { return kept+len(found) > self.limit }
+	// whether the lines are the last ones, once the input ended
+	last := false
 	add_matches := func(line int, text []byte) bool {
-		found = find_in_line(self.re, line, text, found)
+		if self.Invert {
+			// not a line, if there is nothing after the last newline
+			if !self.re.Match(text) && !(last && line == sc.w.last_line() && len(text) == 0) {
+				found = append(found, Match{line, 0, 0})
+			}
+			return !too_many()
+		}
+		most := -1
+		if !self.Regex {
+			// the query is not empty and is literal text, so it cannot
+			// match empty text, and only the matches needed are looked for
+			most = self.limit + 1 - kept - len(found)
+		}
+		found = find_in_line(self.re, line, text, found, most)
 		return !too_many()
 	}
 	for !self.cancelled.Load() {
@@ -268,12 +462,8 @@ func (self *Search) run(input_done func() bool, changed func()) {
 				changed()
 				return
 			}
-			self.lock.Lock()
-			restarted := self.generation != 0
-			self.generation, self.matches, self.truncated, self.done, self.searched = generation, nil, false, false, 0
-			self.lock.Unlock()
 			found, kept = found[:0], 0
-			if restarted {
+			if self.restart(generation) {
 				changed()
 			}
 		}
@@ -293,26 +483,11 @@ func (self *Search) run(input_done func() bool, changed func()) {
 		if !parsed {
 			// all of the input there is was parsed, so search the lines
 			// that ended, unless what is drawn next can change them
+			last = at_end
 			sc.collect(at_end, true, add_matches)
 		}
-		self.lock.Lock()
-		if generation != self.generation {
-			// cannot happen, as only this goroutine changes it
-			self.lock.Unlock()
-			continue
-		}
-		if room := self.limit - len(self.matches); len(found) > room {
-			found, self.truncated, at_end = found[:room], true, true
-		}
-		self.matches = append(self.matches, found...)
-		kept = len(self.matches)
 		// the lines without text after the last newline do not count
-		self.searched = min(sc.line, num_lines)
-		self.done = at_end
-		self.lock.Unlock()
-		if len(found) > 0 || at_end {
-			changed()
-		}
+		kept, at_end = self.keep(found, min(sc.line, num_lines), at_end, changed)
 		found = found[:0]
 		if at_end {
 			return
@@ -321,6 +496,88 @@ func (self *Search) run(input_done func() bool, changed func()) {
 			<-self.wakeup
 		}
 	}
+}
+
+// Search all of the input, if it has ended and has only printable ASCII chars
+// and newlines, so that the text of each line is its bytes, without laying
+// it out, which takes most of the time of a search. Returns false if the
+// input is not such, or changed, for run() to search it as other input. So
+// input that is still being read, that has tabs, carriage returns, escape
+// codes or chars that are not ASCII anywhere in it, is not searched here.
+func (self *Search) run_plain(changed func()) bool {
+	generation, size, num_lines := self.src.State()
+	if !self.src.IsPlain(generation) {
+		return false
+	}
+	self.restart(generation)
+	var found []Match
+	var partial []byte // the start of a line, which continues in the next chunk
+	line, kept, done := 0, 0, false
+	// A literal ASCII query is found as text, which is faster than with the
+	// regexp. A query with no upper case letters, which is not case
+	// sensitive, is found in lower case, in the lower case text of the
+	// lines. That gives the same matches as the regexp as the query and the
+	// input are ASCII.
+	literal := !self.Regex && is_ascii(self.Query)
+	fold := literal && !self.CaseSensitive && !has_upper_case_text(self.Query, false)
+	query, lower := []byte(self.Query), []byte(nil)
+	if fold {
+		ascii_to_lower(query)
+	}
+	search := func(text []byte) {
+		switch {
+		case !literal:
+			most := -1
+			if !self.Regex {
+				// see run()
+				most = self.limit + 1 - kept - len(found)
+			}
+			found = find_in_line(self.re, line, text, found, most)
+		case fold:
+			lower = append(lower[:0], text...)
+			ascii_to_lower(lower)
+			text = lower
+			fallthrough
+		default:
+			found = find_text_in_line(query, line, text, found, self.limit+1-kept-len(found))
+		}
+		line++
+	}
+	for offset := int64(0); offset < size; {
+		if self.cancelled.Load() {
+			return true
+		}
+		data := self.src.DataAt(generation, offset, chunk_size)
+		if data == nil {
+			return false
+		}
+		offset += int64(len(data))
+		for len(data) > 0 && kept+len(found) <= self.limit {
+			idx := bytes.IndexByte(data, '\n')
+			if idx < 0 {
+				partial = append(partial, data...)
+				break
+			}
+			if len(partial) > 0 {
+				partial = append(partial, data[:idx]...)
+				search(partial)
+				partial = partial[:0]
+			} else {
+				search(data[:idx])
+			}
+			data = data[idx+1:]
+		}
+		if kept, done = self.keep(found, min(line, num_lines), false, changed); done {
+			return true
+		}
+		found = found[:0]
+	}
+	if len(partial) > 0 {
+		// the last line, which has no newline after it
+		search(partial)
+	}
+	self.keep(found, min(line, num_lines), true, changed)
+	return true
 }
 
 // The first match after the match, or before it if not forward, wrapping
@@ -408,8 +665,38 @@ func (self *Search) status(m *Match) string {
 	}
 	if m != nil {
 		if i, found := slices.BinarySearchFunc(self.matches, *m, compare_matches); found {
+			if self.Invert {
+				return fmt.Sprintf("line %d of %d%s", i+1, len(self.matches), more)
+			}
 			return fmt.Sprintf("match %d of %d%s", i+1, len(self.matches), more)
 		}
 	}
+	if self.Invert {
+		return fmt.Sprintf("%d%s lines", len(self.matches), more)
+	}
 	return fmt.Sprintf("%d%s matches", len(self.matches), more)
+}
+
+// How far the search got: the generation of the input it searched, the
+// number of matches it kept and the number of lines it searched, which
+// change whenever its matches do
+func (self *Search) progress() (generation uint64, matches, searched int) {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	return self.generation, len(self.matches), self.searched
+}
+
+// Call found with each line that has matches, in order, until it returns false
+func (self *Search) matched_lines(found func(line int) bool) {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	prev := -1
+	for _, m := range self.matches {
+		if m.Line != prev {
+			prev = m.Line
+			if !found(m.Line) {
+				return
+			}
+		}
+	}
 }

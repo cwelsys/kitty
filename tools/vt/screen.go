@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 )
 
 var _ = fmt.Print
@@ -65,17 +66,24 @@ type Screen struct {
 	// must end it when it times out.
 	RenderingPaused bool
 	bidi_rtl        bool
+	// The SCP direction saved by the bare XTSAVE, terminal-global like saved_modes
+	saved_bidi_rtl  bool
 	main_bidi_stash bidi_stash
+	// Whether a bidi record was written since the last hard reset, so that lines can have records, see screen_bidi.go
+	bidi_records bool
 	// The size of a cell in pixels, for reporting the size of the screen. If
 	// zero the reports give a size of zero.
 	CellWidth, CellHeight uint
 	last_visited_prompt   last_visited_prompt_state
 	// The images placed on the main and alternate screens, grman is the one of the screen in use
 	main_grman, alt_grman, grman *graphics_manager
+	// The cell images of the rows being rendered, see UpdateLineGraphics()
+	cell_image_batch cell_image_batch
 	// What the program may have the terminal read when it transmits images in files, by default everything
 	ImageFilePolicy ImageFilePolicy
 	// Whether any multiline chars (scale > 1) were drawn since the last reset
 	multiline_chars_used bool
+	smooth_scroll        smooth_scroll_state
 	selections           selections_state
 	// The ranges of the cells of the URL or hyperlink under the mouse
 	url_ranges selections_state
@@ -83,7 +91,14 @@ type Screen struct {
 	ColorProfile ColorProfile
 	// The characters, other than letters and digits, that are part of words when selecting by word
 	SelectByWordCharacters, SelectByWordCharactersForward string
-	prompt_settings                                       prompt_settings
+	// The kitty options default_pointer_shape and pointer_shape_when_grabbed,
+	// for the replies to pointer shape queries
+	DefaultPointerShape, PointerShapeWhenGrabbed string
+	// The pointer shapes set by programs with OSC 22, see screen_pointer.go
+	main_pointer_shapes, alt_pointer_shapes pointer_shape_stack
+	// The working directory the program last reported, see ProcessCwdNotification()
+	last_reported_cwd []byte
+	prompt_settings   prompt_settings
 	// Replies to the child are written here. If nil they are discarded, errors
 	// writing to it are ignored.
 	Output io.Writer
@@ -93,6 +108,8 @@ type Screen struct {
 	tab_cache [16]uint32
 	// The text of a cell, to avoid allocating it when drawing combining chars
 	text_scratch []rune
+	// When the text cache was last collected to release glyphs when the glyph protocol limits were reached
+	last_glyph_limit_gc_at time.Time
 	// The char repeated by RepeatCharacter, so that it does not allocate
 	repeat_buf *[64]rune
 }
@@ -107,7 +124,10 @@ func NewScreen(columns, lines, scrollback uint) (*Screen, error) {
 	if err != nil {
 		return nil, err
 	}
-	ans := &Screen{columns: columns, lines: lines, text_cache: tc, historybuf: hb, Hyperlinks: NewHyperlinkPool(), ColorProfile: NewColorProfile()}
+	ans := &Screen{
+		columns: columns, lines: lines, text_cache: tc, historybuf: hb, Hyperlinks: NewHyperlinkPool(), ColorProfile: NewColorProfile(),
+		DefaultPointerShape: "beam", PointerShapeWhenGrabbed: "arrow",
+	}
 	ans.Hyperlinks.Collect = ans.garbage_collect_hyperlink_pool
 	hb.Hyperlinks = ans.Hyperlinks
 	ans.main_linebuf = NewLineBuf(columns, lines, tc)
@@ -120,6 +140,14 @@ func NewScreen(columns, lines, scrollback uint) (*Screen, error) {
 	ans.key_encoding_flags = &ans.main_key_encoding_flags
 	ans.reset_state(true)
 	return ans, nil
+}
+
+// Release the glyphs registered with the glyph protocol and those bound to cells, which count towards the limits
+// shared by all screens. The screen must not be used afterwards. Closing is optional, the glyphs of screens that are
+// not closed are released some time after they are garbage collected, which can cause registrations on other screens
+// to fail in the meantime. Calling it more than once is harmless.
+func (self *Screen) Close() {
+	self.text_cache.ReleaseGlyphs()
 }
 
 func (self *Screen) Columns() uint           { return self.columns }
@@ -142,11 +170,14 @@ func init_tabstops(tabstops []bool) {
 
 func (self *Screen) reset_state(is_hard_reset bool) {
 	self.pause_rendering(false)
+	self.SmoothScrollRemoveAll()
 	if is_hard_reset && !self.IsMainLineBuf() {
 		self.toggle_screen_buffer(true, true)
 	}
 	self.main_key_encoding_flags, self.alt_key_encoding_flags = [8]uint8{}, [8]uint8{}
 	self.extra_cursors = extra_cursors_state{}
+	self.main_pointer_shapes, self.alt_pointer_shapes = pointer_shape_stack{}, pointer_shape_stack{}
+	self.last_reported_cwd = nil
 	self.ColorProfile.Reset()
 	self.last_graphic_char = 0
 	self.main_savepoint.valid, self.alt_savepoint.valid = false, false
@@ -155,13 +186,16 @@ func (self *Screen) reset_state(is_hard_reset bool) {
 		self.main_linebuf.Clear()
 		self.alt_linebuf.Clear()
 		self.historybuf.Clear()
+		// no line is left with a record
+		self.bidi_records = false
 		self.main_grman.clear(false) // dont delete images in scrollback
 		self.alt_grman.clear(true)
 		self.Hyperlinks.Clear()
+		self.glyph_registry().clear_all()
 	}
 	self.Modes = ScreenModes{DECAWM: true, DECTCEM: true, DECARM: true}
 	self.saved_modes = self.Modes
-	self.main_bidi_stash, self.bidi_rtl = bidi_stash{}, false
+	self.main_bidi_stash, self.bidi_rtl, self.saved_bidi_rtl = bidi_stash{}, false, false
 	self.active_hyperlink_id = 0
 	self.charset = charset_state{}
 	self.prompt_settings = prompt_settings{}
@@ -179,6 +213,10 @@ func (self *Screen) reset_state(is_hard_reset bool) {
 	self.CursorPosition(1, 1)
 	if is_hard_reset {
 		self.reset_style_table_if_unused()
+		// Release glyphs registered with the glyph protocol that were bound to cells that no longer exist
+		if vg_live_glyph_memory() > 0 {
+			self.GarbageCollectTextCache()
+		}
 	}
 }
 
@@ -333,6 +371,11 @@ func (self *Screen) fill_tab_cells(x, diff uint) {
 }
 
 func (self *Screen) TabN(n uint) {
+	if self.bidi_records {
+		// The tab cells are written outside the draw loop, which checks the rows it writes. A tab does not take a
+		// leading mark's direction.
+		self.bidi_line_gets_text(self.Cursor.Y)
+	}
 	for range max(1, n) {
 		x := self.Cursor.X
 		self.Tab()
@@ -409,6 +452,8 @@ func (self *Screen) RestoreCursor() {
 
 func (self *Screen) toggle_screen_buffer(save_cursor, clear_alt_screen bool) {
 	to_alt := self.IsMainLineBuf()
+	// The regions are on the screen being switched away from
+	self.SmoothScrollRemoveAll()
 	self.active_hyperlink_id = 0
 	if to_alt {
 		if clear_alt_screen {
@@ -449,7 +494,8 @@ func (self *Screen) Reset() { self.reset_state(true) }
 func (self *Screen) SoftReset() {
 	x, y := self.Cursor.X, self.Cursor.Y
 	self.reset_state(false)
-	self.Cursor.X, self.Cursor.Y = x, y
+	// clamped like C does, which also ends a pending wrap
+	self.Cursor.X, self.Cursor.Y = min(x, self.columns-1), min(y, self.lines-1)
 }
 
 func (self *Screen) DesignateCharset(which uint8, charset byte) {

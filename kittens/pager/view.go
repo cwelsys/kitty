@@ -5,6 +5,7 @@ package pager
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/kovidgoyal/kitty/tools/vt"
 )
@@ -64,6 +65,46 @@ type View struct {
 	// The columns of a row that are selected, see SetSelection()
 	selection_bounds func(line, row, max_x int) (start, end int)
 	selection_style  func(*vt.CellStyle)
+	// The cell the mouse is over, in the columns and rows of RowInfo, the
+	// cells of the hyperlink there, if any, having their style changed by
+	// hover_style, if not nil, see SetHover()
+	hover_x, hover_y int
+	hover_style      func(*vt.CellStyle)
+	// The size of a cell in pixels, zero if not known, in which case no images are shown
+	cell_width, cell_height int
+	// Counts the rows of the input, see rows.go, and is called by the
+	// goroutine counting them when it is done, nil for counting them
+	// when they are needed instead, as in tests
+	rows         *row_counter
+	rows_counted func()
+	// Whether the rows are not counted, for a view that is rendered once
+	no_row_count bool
+	// The row at which the line gone to by a jump is shown
+	jump_target jump_target
+}
+
+// Set the size of a cell in pixels, for laying out images
+func (self *View) SetCellSize(width, height int) { self.cell_width, self.cell_height = width, height }
+
+// The images in the view, whose rows start at the row top of the window, see images.go
+func (self *View) images_shown(w *window, top int) (ans []shown_image) {
+	if self.cell_width <= 0 || self.cell_height <= 0 {
+		return
+	}
+	// placements are sorted by row, so only those starting in the rows an image can reach the view from are looked at
+	ps := w.h.placements
+	first, _ := slices.BinarySearchFunc(ps, top-w.h.max_image_rows, func(p placement, row int) int { return p.row - row })
+	for i := first; i < len(ps) && ps[i].row < top+int(self.height); i++ {
+		p := &ps[i]
+		x := p.col
+		if !self.wrap {
+			x -= self.x
+		}
+		if s, ok := p.shown(x, p.row-top, int(self.columns), int(self.height), self.cell_width, self.cell_height); ok {
+			ans = append(ans, s)
+		}
+	}
+	return
 }
 
 // A view of the input, which stays at the end of it as it grows if follow is set and it is at the end
@@ -126,8 +167,14 @@ func (self *View) layout() layout {
 // The last checkpoint from which the row of the line is laid out exactly, see window.exact_for()
 func (self *View) checkpoint_for(line, row int) checkpoint {
 	_, cp, ok := self.src.CheckpointForLine(self.generation, line)
+	// images placed in the lines above can reach the line
+	first, images_above := line, ok && cp.image_lines > 0
+	if images_above {
+		first = cp.line - cp.image_lines
+		_, cp, ok = self.src.CheckpointForLine(self.generation, first)
+	}
 	if ok && !cp.safe {
-		_, cp, ok = self.src.CheckpointForLine(self.generation, line-unsafe_lines)
+		_, cp, ok = self.src.CheckpointForLine(self.generation, first-unsafe_lines)
 	}
 	if !ok {
 		// the input started again, the view is reset by SourceChanged(),
@@ -135,7 +182,9 @@ func (self *View) checkpoint_for(line, row int) checkpoint {
 		cp = checkpoint{}
 	}
 	if self.wrap {
-		if c, ok := self.cache().before(line, row); ok && c.offset > cp.offset {
+		// a checkpoint that no image placed before it reaches, in the line
+		// or above, as a window laid out from it would not know of the image
+		if c, ok := self.cache().before(line, row); ok && c.offset > cp.offset && c.clear_of_images {
 			cp = c
 		}
 	}
@@ -188,14 +237,14 @@ func (self *View) rows_of_line(line int) (int, bool, error) {
 	var err error
 	w := self.win
 	switch {
-	case w != nil && w.generation == self.generation && w.layout.wrap == self.wrap && (!self.wrap || w.layout.columns == self.columns) &&
-		w.counts_rows_of(line) && line <= w.last_line():
+	case self.win_counts_rows_of(line):
 		// the window has the line, the rows of which do not depend on its
 		// band when lines are not wrapped
 	default:
 		// the rows of a long line are counted from a checkpoint in it, if
-		// there is one, as the rows above it in the line are known
-		if cp, ok := c.before(line+1, 0); ok && self.wrap && cp.line == line {
+		// there is one, as the rows above it in the line are known, unless
+		// images placed before it reach it, as the window can be shown
+		if cp, ok := c.before(line+1, 0); ok && self.wrap && cp.line == line && cp.clear_of_images {
 			w, err = self.window_from(cp, line, cp.row+1)
 		} else {
 			w, err = self.window_for(line, 0)
@@ -215,6 +264,29 @@ func (self *View) rows_of_line(line int) (int, bool, error) {
 	return n, false, nil
 }
 
+// Whether the window has the line and can count its rows
+func (self *View) win_counts_rows_of(line int) bool {
+	w := self.win
+	return w != nil && w.generation == self.generation && w.layout.wrap == self.wrap && (!self.wrap || w.layout.columns == self.columns) &&
+		w.counts_rows_of(line) && line <= w.last_line()
+}
+
+// Whether the line is known to have more than n rows, as the window laid out
+// the rows after them, which are complete, see window.parse_to_row(). Then the
+// rows of the line need not be counted, which means laying out all of it, a
+// long time for a long line, which is not cached if it is the last.
+func (self *View) has_more_rows_than(line, n int) bool {
+	if !self.win_counts_rows_of(line) {
+		return false
+	}
+	w := self.win
+	row := w.line_start(line) + n
+	if line < w.last_line() {
+		return row < w.line_start(line+1)
+	}
+	return row < w.h.cursor_row()-unsafe_lines
+}
+
 // Scroll down, without checking for the end of the input, returns the
 // number of rows scrolled
 func (self *View) scroll_down(rows int) (scrolled int, err error) {
@@ -222,11 +294,15 @@ func (self *View) scroll_down(rows int) (scrolled int, err error) {
 		if _, _, err := self.locate(); err != nil {
 			return scrolled, err
 		}
+		skip := self.skip()
+		if self.has_more_rows_than(self.line, skip+rows) {
+			self.set_skip(skip + rows)
+			return scrolled + rows, nil
+		}
 		n, is_last, err := self.rows_of_line(self.line)
 		if err != nil {
 			return scrolled, err
 		}
-		skip := self.skip()
 		if skip+rows < n || is_last {
 			to := min(skip+rows, max(skip, n))
 			self.set_skip(to)
@@ -475,12 +551,16 @@ func (self *View) ScrollToLineStart() error {
 }
 
 // Called when the input has grown or started again, scrolls to the end if the
-// view was there and follows, or to the start if the input started again
+// view was there and follows, or to the start if the input started again,
+// with other lines, rather than restyled, see Source.Restyle()
 func (self *View) SourceChanged(was_at_end bool) error {
 	if generation, _, _ := self.src.State(); generation != self.generation {
+		same_lines := self.src.SameLines(self.generation)
 		self.generation, self.win = generation, nil
 		clear(self.caches)
-		self.line, self.col, self.x = 0, 0, 0
+		if !same_lines {
+			self.line, self.col, self.x = 0, 0, 0
+		}
 	}
 	if self.follow && was_at_end {
 		return self.ScrollToEnd()
@@ -497,8 +577,16 @@ type Frame struct {
 	Status string
 	// Whether the last row of the input is shown
 	AtEnd bool
+	// The number of lines of the input
+	NumLines int
+	// The first row shown, counting from the first row of the input, and the
+	// number of rows of the input, if they are counted, see rows.go
+	FirstRow, NumRows int
+	RowsCounted       bool
 	// What is in the rows, one for each row that has text
 	Info []RowInfo
+	// The images shown, see images.go
+	Images []shown_image
 }
 
 // The columns from up to but not including limit of the rows shown, counted
@@ -513,6 +601,22 @@ func (self *View) RenderColumns(from, limit uint) ([]string, error) {
 	bottom := top + int(self.height)
 	restyle := self.restyle(w, top, bottom, self.row_info(w, top, bottom))
 	return w.rect_restyled(top, bottom, x+min(from, self.columns), x+min(limit, self.columns), restyle), nil
+}
+
+// The number of lines up to the end of the last line shown, the lines of
+// the input from the start that are written to the terminal on quitting
+// with --dump-on-exit=to-current
+func (self *View) LinesToEndOfShown() (int, error) {
+	w, top, err := self.parse_shown()
+	if err != nil {
+		return 0, err
+	}
+	bottom := min(top+int(self.height), w.num_rows())
+	if bottom <= top {
+		return 0, nil
+	}
+	line, _ := w.line_of_row(bottom - 1)
+	return line + 1, nil
 }
 
 // What to show of the input
@@ -531,12 +635,20 @@ func (self *View) Render() (ans Frame, err error) {
 		ans.Rows = w.rect_restyled(top, bottom, x, x+self.columns, restyle)
 	}
 	ans.AtEnd = w.num_rows() <= bottom
+	ans.Images = self.images_shown(w, top)
 	_, size, num_lines := self.src.State()
+	ans.NumLines = num_lines
+	if ans.FirstRow, ans.NumRows, ans.RowsCounted, err = self.row_position(w, len(ans.Rows)); err != nil {
+		return ans, err
+	}
 	switch {
 	case size == 0:
 		ans.Status = "(empty)"
 	case ans.AtEnd:
 		ans.Status = "(END)"
+	case ans.RowsCounted:
+		// the percentage of the rows down to the last one shown
+		ans.Status = fmt.Sprintf("%d%%", 100*(ans.FirstRow+max(1, len(ans.Rows)))/max(1, ans.NumRows))
 	default:
 		last, _ := w.line_of_row(max(top, bottom-1))
 		ans.Status = fmt.Sprintf("%d%%", 100*(last+1)/max(1, num_lines, last+1))

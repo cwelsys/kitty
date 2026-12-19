@@ -11,7 +11,7 @@ import (
 var _ = fmt.Print
 
 // Writing lines as text with ANSI escape codes. This is a port of
-// line_as_ansi() in kitty/line.c, except for bidi.
+// line_as_ansi() in kitty/line.c.
 
 // The state of writing lines as ANSI, which is kept across lines so that
 // formatting is only written when it changes
@@ -23,7 +23,12 @@ type ANSIState struct {
 	prev_style          CellStyle
 	// Whether the line before the one being written continues on it
 	previous_line_continued bool
-	wrote_text              bool
+	// Whether the line being written continues the previous one, when it is written from its start
+	continues_previous_line bool
+	// Whether the prompt mark and image placements of the line being written
+	// wait for its first text, see ExactCells
+	exact_pending bool
+	wrote_text    bool
 	// Whether anything other than text was written for the line
 	escape_code_written bool
 	// Returns the cells of the row dy rows below, if dy is positive, or above the line being
@@ -40,6 +45,18 @@ type ANSIState struct {
 	// or end of the range of cells written by WriteLine() are written as the
 	// parts of them in the range, rather than not at all or whole
 	ClipMulticellChars bool
+	// When set, the cells are written so that a new screen gets the same
+	// cells: chars of natural width in a single cell that were drawn with the
+	// text sizing protocol are written with it, so that their cells are
+	// multicell, as a terminal does not make cells of plain chars of width
+	// one multicell, tabs are written with the tab stop where they end, which
+	// changes the tab stops, and the cells they cover erased with their
+	// style. The placements, whose cmd is placed at the cursor without moving
+	// it, are written with the cursor moved to their column and back, at the
+	// start of the line, or for a line that continues the previous one, once
+	// its first text is written, as the cursor is on the previous line until
+	// then, which is also when its prompt mark is written.
+	ExactCells bool
 	// When set, tabs are written as spaces, for text that is not written at
 	// the tab stops of the terminal, for example, when it is scrolled sideways
 	ExpandTabs bool
@@ -51,6 +68,14 @@ type ANSIState struct {
 	// The cell after the last one written by WriteLine(), the cells from it
 	// to the end of the range are blank
 	written_limit uint
+	// The bidi record of the paragraph being written, whose controls are set
+	// for its text, and those of its controls not written yet, which are
+	// written before the next text, see bidi_row_start()
+	bidi_open, bidi_prefix LineAttrs
+	// The placements of images that start in the line being written, sorted
+	// by column, for the scrollback pager, see graphics_manager.pager_placements(),
+	// or for ExactCells
+	placements []pager_placement
 }
 
 func (self *ANSIState) write(s string) {
@@ -231,7 +256,7 @@ func (self *ANSIState) close_multicell() {
 }
 
 func (self *ANSIState) start_multicell_if_needed(c *Cell) {
-	if c.W2.Natural_width() == 0 || c.W1.Scale() > 1 || c.W1.Subscale_n() != 0 || c.W1.Subscale_d() != 0 || c.W1.Valign() != 0 || c.W1.Halign() != 0 {
+	if c.W2.Natural_width() == 0 || (self.ExactCells && c.W2.Width() == 1) || c.W1.Scale() > 1 || c.W1.Subscale_n() != 0 || c.W1.Subscale_d() != 0 || c.W1.Valign() != 0 || c.W1.Halign() != 0 {
 		self.write_multicell_prefix(c, nil)
 	}
 }
@@ -368,6 +393,14 @@ func (self *ANSIState) text_in_cell(line Line, x uint, skip_multiline_non_zero_l
 			} else if n := len(self.Output) - pos; n > 1 {
 				num_cells_to_skip_for_tab = uint(self.Output[pos+1])
 				self.Output = self.Output[:pos+1]
+				if self.ExactCells {
+					num_cells_to_skip_for_tab = self.write_exact_tab(line, x, pos, num_cells_to_skip_for_tab)
+				} else if len(self.placements) > 0 && uint(self.placements[0].column) <= x+num_cells_to_skip_for_tab {
+					// An image starts in the cells the tab moves the cursor over, so they are written as spaces, as
+					// images are placed at the cursor, see write_placements_before()
+					self.Output[pos] = ' '
+					num_cells_to_skip_for_tab = 0
+				}
 			}
 		}
 	}
@@ -376,6 +409,76 @@ func (self *ANSIState) text_in_cell(line Line, x uint, skip_multiline_non_zero_l
 		self.close_multicell()
 	}
 	return num_cells_to_skip_for_tab
+}
+
+// Write the tab at Output[pos], in cell x, that covers the num cells after it,
+// so that it covers the same cells in a new screen, see ExactCells. Returns
+// the number of cells to skip.
+func (self *ANSIState) write_exact_tab(line Line, x uint, pos int, num uint) uint {
+	if x+1 >= uint(len(line.Cells)) {
+		// A tab in the last cell, moved there by inserting chars, is a space, a tab does not move from it
+		self.Output[pos] = ' '
+		return 0
+	}
+	n := num + 1
+	// up to the next cell with text, which was drawn over the tab after it
+	for i := uint(1); i < n; i++ {
+		if x+i >= uint(len(line.Cells)) || (line.Cells[x+i].HasText() && !line.Cells[x+i].IsChar(' ')) {
+			n = i
+			break
+		}
+	}
+	prefix := ""
+	if x == 0 && self.continues_previous_line {
+		// A tab does not wrap, the cursor is moved to the line by a space, then back
+		prefix = " \b"
+	}
+	// The tab stop where the tab ends is the only one, the caller sets the
+	// tab stops again after the lines. A tab keeps the style the cells had,
+	// it is set by erasing them, the SGR for the cell was written.
+	prefix += fmt.Sprintf("\x1b[3g\x1b[%dG\x1bH\x1b[%dG\x1b[%dX", x+n+1, x+1, n)
+	self.Output = append(append(self.Output[:pos], []rune(prefix)...), '\t')
+	self.escape_code_written = true
+	return num
+}
+
+// Write the placements of images that start in the cells before column x. The pager places an image at the cursor, so
+// one that starts in a cell after the first of a char that takes up more than one is placed after the char. One at the
+// start of a row that continues the row above is written where the cursor waits to wrap, which the pager places at the
+// start of the text after it.
+func (self *ANSIState) write_placements_before(x uint) {
+	if self.ExactCells {
+		return
+	}
+	for len(self.placements) > 0 && uint(self.placements[0].column) < x {
+		self.close_multicell()
+		self.escape_code_written = true
+		self.write(self.placements[0].cmd)
+		self.placements = self.placements[1:]
+	}
+}
+
+// Write the placements of images that start in the cells after the text of the line, at column x, with the default
+// style and no hyperlink, moving the cursor to them with spaces, as the scrollback pager places images at the cursor
+func (self *ANSIState) write_placements_after_text(x uint) {
+	if len(self.placements) == 0 || self.ExactCells {
+		return
+	}
+	if self.active_hyperlink_id != 0 {
+		self.write_hyperlink(0)
+	}
+	if self.prev_style != (CellStyle{}) {
+		self.write_sgr("")
+		self.prev_style = CellStyle{}
+	}
+	for len(self.placements) > 0 {
+		for ; x < uint(self.placements[0].column); x++ {
+			self.close_multicell()
+			self.Output = append(self.Output, ' ')
+		}
+		self.wrote_text = true
+		self.write_placements_before(x + 1)
+	}
 }
 
 // Whether all the columns of the multicell char are present
@@ -434,15 +537,82 @@ func (self *ANSIState) finish_line(line Line, continues_previous_line, continued
 		// So write a space in its first blank cell, the cells before it are
 		// not written, as they continue multiline chars written with the rows
 		// above, and a terminal moves text written over them past them.
-		for _, c := range line.Cells {
+		for i, c := range line.Cells {
 			if c.Ch == 0 && c.W2.Is_multicell() == 0 {
 				self.close_multicell()
 				self.Output = append(self.Output, ' ')
+				if self.exact_pending {
+					self.write_exact_pending(line, uint(i)+1)
+				}
 				break
 			}
 		}
 	}
+	if self.exact_pending {
+		// no text was written, so the cursor is not on the line
+		self.exact_pending = false
+		self.placements = nil
+	}
 	self.previous_line_continued = continued
+}
+
+// The prompt mark of the line, if any
+func prompt_mark(line Line) string {
+	switch PromptKind(line.Attrs.Prompt_kind()) {
+	case PROMPT_START:
+		return "\x1b]133;A\x1b\\"
+	case SECONDARY_PROMPT:
+		return "\x1b]133;A;k=s\x1b\\"
+	case OUTPUT_START:
+		return "\x1b]133;C\x1b\\"
+	}
+	return ""
+}
+
+// The column the cursor is in before the char in cell x is written, with the
+// chars before it written, see ExactCells
+func exact_cursor_before(cells []Cell, x uint) uint {
+	if x >= uint(len(cells)) {
+		return uint(len(cells))
+	}
+	if c := &cells[x]; c.W2.Is_multicell() != 0 && c.W2.X() != 0 && c.W2.Y() == 0 {
+		// in the char, which was written
+		return x - uint(c.W2.X()) + cells[x-uint(c.W2.X())].multicell_x_limit()
+	}
+	return x
+}
+
+// Write the placements with the cursor moved to their column, then back to
+// column x, see ExactCells
+func (self *ANSIState) write_exact_placements(x uint) {
+	if len(self.placements) == 0 {
+		return
+	}
+	self.close_multicell()
+	self.escape_code_written = true
+	for _, p := range self.placements {
+		self.write(fmt.Sprintf("\x1b[%dG", p.column+1))
+		self.write(p.cmd)
+	}
+	self.write(fmt.Sprintf("\x1b[%dG", x+1))
+	self.placements = nil
+}
+
+// The first text of a line that continues the previous one is written, which
+// put the cursor in column x of the line, see ExactCells
+func (self *ANSIState) write_exact_pending(line Line, x uint) {
+	self.exact_pending = false
+	if mark := prompt_mark(line); mark != "" {
+		self.close_multicell()
+		self.escape_code_written = true
+		self.write(mark)
+	}
+	if x < uint(len(line.Cells)) {
+		self.write_exact_placements(x)
+	} else {
+		// The text fills the line, so the cursor waits to wrap, which moving it would end
+		self.placements = nil
+	}
 }
 
 // Write the line to the output of s, from start_at to stop_before, preceded by
@@ -460,6 +630,7 @@ func (self *ANSIState) WriteLine(line Line, start_at, stop_before uint, prefix_c
 	self.clip_start, self.clip_limit = start_at, stop_before
 	self.written_limit = max(start_at, limit)
 	continues_previous_line := self.previous_line_continued && start_at == 0
+	self.continues_previous_line = continues_previous_line
 	self.previous_line_continued = false
 	self.wrote_text = false
 	self.mc_open = false
@@ -471,31 +642,36 @@ func (self *ANSIState) WriteLine(line Line, start_at, stop_before uint, prefix_c
 		self.close_multicell()
 		self.Output = append(self.Output, prefix_char)
 	}
-	if start_at == 0 {
-		mark := ""
-		switch PromptKind(line.Attrs.Prompt_kind()) {
-		case PROMPT_START:
-			mark = "A"
-		case SECONDARY_PROMPT:
-			mark = "A;k=s"
-		case OUTPUT_START:
-			mark = "C"
+	if self.ExactCells && start_at == 0 {
+		if self.exact_pending = continues_previous_line; !continues_previous_line {
+			// the cursor is at the start of the line
+			self.write_exact_placements(0)
 		}
-		if mark != "" {
+	}
+	if start_at == 0 && !self.exact_pending {
+		if mark := prompt_mark(line); mark != "" {
 			self.close_multicell()
 			self.escape_code_written = true
-			self.write("\x1b]133;" + mark + "\x1b\\")
+			self.write(mark)
 		}
+	}
+	// after the mark, so that output cut at the mark keeps it
+	if self.bidi_prefix != 0 {
+		self.bidi_write_prefix()
 	}
 	if limit <= start_at {
 		if self.Hyperlinks != nil && self.active_hyperlink_id != 0 && start_at == 0 && cells[0].W1.Hyperlink_id() == 0 {
 			self.write_hyperlink(0)
 		}
+		self.write_placements_after_text(start_at)
 		self.finish_line(line, continues_previous_line, continued && stop_before >= xnum)
 		return self.escape_code_written
 	}
 	prev_style_idx := ^uint32(0)
 	for pos := start_at; pos < limit; pos++ {
+		if len(self.placements) > 0 {
+			self.write_placements_before(pos + 1)
+		}
 		if self.Hyperlinks != nil {
 			if hid := cells[pos].W1.Hyperlink_id(); hid != self.active_hyperlink_id {
 				self.write_hyperlink(hid)
@@ -520,7 +696,11 @@ func (self *ANSIState) WriteLine(line Line, start_at, stop_before uint, prefix_c
 		for n := self.text_in_cell(line, pos, skip_multiline_non_zero_lines); n > 0 && pos+1 < limit && cells[pos+1].IsChar(' '); n-- {
 			pos++
 		}
+		if self.exact_pending && self.wrote_text {
+			self.write_exact_pending(line, exact_cursor_before(cells, pos+1))
+		}
 	}
+	self.write_placements_after_text(limit)
 	self.finish_line(line, continues_previous_line, continued && stop_before >= xnum)
 	self.close_multicell()
 	// A terminal writing the text of the next line moves the cursor past the cells not written at the end of this line
@@ -534,6 +714,71 @@ func (self *ANSIState) WriteLine(line Line, start_at, stop_before uint, prefix_c
 // The line with ANSI escape codes for its formatting, but not hyperlinks
 func (self Line) AsANSI() string {
 	var s ANSIState
+	s.bidi_row_start(self)
 	s.WriteLine(self, 0, uint(len(self.Cells)), 0, true)
+	if s.bidi_open != 0 {
+		s.bidi_close()
+	}
 	return string(s.Output)
+}
+
+// Serializing bidi text as ANSI: the controls a paragraph was written under
+// are set where the text of its first line holding a record starts and reset
+// to their defaults where the paragraph ends, so that the state is the default
+// at every hard line break and a paragraph written back is laid out as it was.
+// Call bidi_row_start() before WriteLine() writes a line, which writes the
+// controls opened, and bidi_row_end() after it.
+
+// ansi_bidi_row_start() in kitty/lineops.h
+func (self *ANSIState) bidi_row_start(line Line) {
+	if self.bidi_open == 0 && line.Attrs.Bidi_stamp() != 0 {
+		self.bidi_open = line_bidi_record(line)
+		self.bidi_prefix = self.bidi_open
+	}
+}
+
+// After a line was written, continued when the next line continues its paragraph
+func (self *ANSIState) bidi_row_end(continued bool) {
+	if self.bidi_open != 0 && !continued {
+		self.bidi_close()
+	}
+}
+
+// Starts writing lines whose paragraph holds the record above in the lines
+// before them, see Screen.bidi_record_above(). Unless written is set, the
+// output before them did not open it, so its controls are written before the
+// first line.
+func (self *ANSIState) bidi_continue(above LineAttrs, written bool) {
+	self.bidi_open, self.bidi_prefix = above, above
+	if written {
+		self.bidi_prefix = 0
+	}
+}
+
+// The controls that differ from their defaults: BDSM, CSI ? 2501 and SCP
+func (self *ANSIState) bidi_write_prefix() {
+	a := self.bidi_prefix
+	self.bidi_prefix = 0
+	self.escape_code_written = true
+	self.write("\x1b[8h")
+	if a.Bidi_auto() != 0 {
+		self.write("\x1b[?2501h")
+	}
+	if a.Bidi_rtl() != 0 {
+		self.write("\x1b[2 k")
+	}
+}
+
+// Resets the controls of the open paragraph to their defaults
+func (self *ANSIState) bidi_close() {
+	a := self.bidi_open
+	self.bidi_open, self.bidi_prefix = 0, 0
+	self.escape_code_written = true
+	self.write("\x1b[8l")
+	if a.Bidi_auto() != 0 {
+		self.write("\x1b[?2501l")
+	}
+	if a.Bidi_rtl() != 0 {
+		self.write("\x1b[0 k")
+	}
 }
