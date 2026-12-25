@@ -907,12 +907,15 @@ typedef enum {
     GLFW_IME_WAYLAND_DONE_EVENT,
 } GLFWIMEState;
 
-typedef enum { GLFW_IME_UPDATE_FOCUS = 1, GLFW_IME_UPDATE_CURSOR_POSITION = 2 } GLFWIMEUpdateType;
+typedef enum { GLFW_IME_UPDATE_FOCUS = 1, GLFW_IME_UPDATE_CURSOR_POSITION = 2, GLFW_IME_UPDATE_ENABLED = 3 } GLFWIMEUpdateType;
 
 typedef struct GLFWIMEUpdateEvent {
     GLFWIMEUpdateType type;
     const char *before_text, *at_text, *after_text;
     bool focused;
+    // For GLFW_IME_UPDATE_ENABLED: false while the application asks to bypass
+    // the IME, so that key events go directly to the window
+    bool enabled;
     struct {
         int left, top, width, height;
     } cursor;
@@ -1797,6 +1800,7 @@ typedef bool (* GLFWhandleurlopen)(const char*);
 typedef void (* GLFWapplicationwillfinishlaunchingfun)(bool);
 typedef bool (* GLFWcocoatogglefullscreenfun)(GLFWwindow*);
 typedef void (* GLFWcocoarenderframefun)(GLFWwindow*);
+typedef void (* GLFWcocoafullscreenchangedfun)(GLFWwindow*, bool);
 typedef void (*GLFWwaylandframecallbackfunc)(unsigned long long id);
 typedef void (*GLFWDBusnotificationcreatedfun)(unsigned long long, uint32_t, void*);
 typedef void (*GLFWDBusnotificationactivatedfun)(uint32_t, int, const char*);
@@ -2408,6 +2412,14 @@ GFW_EXTERN glfwSetCocoaURLOpenCallback_func glfwSetCocoaURLOpenCallback_impl;
 typedef GLFWcocoatogglefullscreenfun (*glfwSetCocoaToggleFullscreenIntercept_func)(GLFWwindow*, GLFWcocoatogglefullscreenfun);
 GFW_EXTERN glfwSetCocoaToggleFullscreenIntercept_func glfwSetCocoaToggleFullscreenIntercept_impl;
 #define glfwSetCocoaToggleFullscreenIntercept glfwSetCocoaToggleFullscreenIntercept_impl
+
+typedef GLFWcocoafullscreenchangedfun (*glfwSetCocoaFullscreenChangedCallback_func)(GLFWwindow*, GLFWcocoafullscreenchangedfun);
+GFW_EXTERN glfwSetCocoaFullscreenChangedCallback_func glfwSetCocoaFullscreenChangedCallback_impl;
+#define glfwSetCocoaFullscreenChangedCallback glfwSetCocoaFullscreenChangedCallback_impl
+
+typedef bool (*glfwCocoaIsFullscreenPending_func)(GLFWwindow*);
+GFW_EXTERN glfwCocoaIsFullscreenPending_func glfwCocoaIsFullscreenPending_impl;
+#define glfwCocoaIsFullscreenPending glfwCocoaIsFullscreenPending_impl
 
 typedef GLFWapplicationshouldhandlereopenfun (*glfwSetApplicationShouldHandleReopen_func)(GLFWapplicationshouldhandlereopenfun);
 GFW_EXTERN glfwSetApplicationShouldHandleReopen_func glfwSetApplicationShouldHandleReopen_impl;

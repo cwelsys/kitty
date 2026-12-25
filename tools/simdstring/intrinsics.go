@@ -42,6 +42,11 @@ var NotIndexByte2 func(data []byte, a, b byte) int = not_index_byte2_scalar
 // Return the index of the first byte in text that is neither a nor b. If all bytes are a or b, -1 is returned.
 var NotIndexByte2String func(text string, a, b byte) int = not_index_byte2_string_scalar
 
+// Return the index of the first occurrence of a immediately followed by b in
+// data or -1. Unlike bytes.Index, its speed does not depend on how often a
+// alone occurs.
+var IndexBytePair func(data []byte, a, b byte) int = index_byte_pair_scalar
+
 // A set of implementations of all the functions in this package
 type impl_set struct {
 	name                   string
@@ -55,6 +60,7 @@ type impl_set struct {
 	not_index_byte_string  func(text string, b byte) int
 	not_index_byte2        func(data []byte, a, b byte) int
 	not_index_byte2_string func(text string, a, b byte) int
+	index_byte_pair        func(data []byte, a, b byte) int
 }
 
 func scalar_impl() *impl_set {
@@ -62,7 +68,7 @@ func scalar_impl() *impl_set {
 		"scalar",
 		index_byte_scalar, index_byte_string_scalar, index_byte2_scalar, index_byte2_string_scalar,
 		index_c0_scalar, index_c0_string_scalar, not_index_byte_scalar, not_index_byte_string_scalar,
-		not_index_byte2_scalar, not_index_byte2_string_scalar,
+		not_index_byte2_scalar, not_index_byte2_string_scalar, index_byte_pair_scalar,
 	}
 }
 
@@ -78,5 +84,6 @@ func init() {
 		IndexC0, IndexC0String = i.index_c0, i.index_c0_string
 		NotIndexByte, NotIndexByteString = i.not_index_byte, i.not_index_byte_string
 		NotIndexByte2, NotIndexByte2String = i.not_index_byte2, i.not_index_byte2_string
+		IndexBytePair = i.index_byte_pair
 	}
 }

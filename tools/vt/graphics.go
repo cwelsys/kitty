@@ -16,6 +16,7 @@ import (
 const (
 	max_image_dimension           = 10000
 	default_storage_limit         = 320 * 1024 * 1024
+	max_image_filename_size       = 2048
 	max_graphics_data_size        = 4 * 100000000
 	default_frame_gap             = 40
 	parent_depth_limit            = 8
@@ -60,6 +61,9 @@ type image_ref struct {
 	start_row, start_column                                                                  int32
 	client_id                                                                                uint32
 	src_rect                                                                                 image_rect
+	// The centers of the outermost pixels of the source rectangle the client asked for, see ImageRef in graphics.h
+	sample_rect   image_rect
+	sampling_mode uint8
 	// The internal id of the virtual ref a cell image was created from, which is a cell image if this is not zero
 	virtual_ref_id uint64
 	// Virtual refs are not displayed but are prototypes for the refs placed using Unicode placeholders
@@ -72,6 +76,13 @@ type image_ref struct {
 	// The id of the smooth scroll region the image moves with, zero if none
 	smooth_scroll_region uint32
 }
+
+// The values of the k key, matches SamplingMode
+const (
+	sampling_linear uint32 = iota
+	sampling_linear_clamped
+	sampling_nearest
+)
 
 type image_rect struct {
 	left, top, right, bottom float32
@@ -97,14 +108,20 @@ type graphics_image struct {
 	max_loops, current_loop                                   uint32
 	// The placements of the image, in the order they were made
 	refs []*image_ref
+	// The id with which the scrollback pager refers to an image the client
+	// gave no id, see assign_pager_ids(), zero until it is given one
+	pager_id uint32
 }
 
 // The data being loaded by a command, perhaps in several chunks, matches LoadData in graphics.h
 type graphics_load_data struct {
 	// The data received so far, and the most that is accepted. That is the size of the data of
-	// the image, with a little more for the header of compressed data. Not allocated in advance.
+	// the image, with a little more for the header of compressed data.
 	buf          []byte
 	buf_capacity uint64
+	// The last buffer allocated for directly transmitted data. Only these are used again, see image_buffers, as they are
+	// known to have no other users, unlike the data that comes from ImageFilePolicy.ReadData.
+	own_buf []byte
 	// The data of the image once it has been processed, which is the start of buf
 	data                                                        []byte
 	data_sz                                                     uint64
@@ -121,10 +138,15 @@ type graphics_manager struct {
 	storage_limit     uint64
 	currently_loading graphics_load_data
 	image_id_counter  uint64
-	used_storage      uint64
-	images            []*graphics_image
+	// The last id given to an image for the scrollback pager, see assign_pager_ids()
+	pager_id_counter uint64
+	used_storage     uint64
+	images           []*graphics_image
+	// Index of the images that have a client id, which no two of them share. Only set_client_id() and
+	// delete_image_at() change it, and only new_image() and delete_image_at() change images.
+	images_by_client_id map[uint32]*graphics_image
 	// The data of the frames of the images, in place of the disk cache of kitty
-	cache      map[image_and_frame][]byte
+	cache      map[image_and_frame]cached_image_data
 	cache_size uint64
 	// The code and message of the error of the command being handled, empty if there is none
 	command_response string
@@ -144,7 +166,7 @@ type graphics_manager struct {
 
 // A graphics manager that asks policy which files it may read
 func new_graphics_manager(policy *ImageFilePolicy) *graphics_manager {
-	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame][]byte), policy: policy}
+	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame]cached_image_data), images_by_client_id: make(map[uint32]*graphics_image), policy: policy}
 }
 
 // The images the manager has
@@ -168,18 +190,27 @@ func (self *graphics_manager) tick() uint64 {
 	return self.clock
 }
 
+type cached_image_data struct {
+	data []byte
+	// Whether nothing else has a reference to data, so that its memory can be used for another image when it is removed
+	is_reusable bool
+}
+
 // Take ownership of data and store it for the frame x, replacing what was stored. Matches add_to_cache()
-func (self *graphics_manager) add_to_cache(x image_and_frame, data []byte) {
+func (self *graphics_manager) add_to_cache(x image_and_frame, data cached_image_data) {
 	self.remove_from_cache(x)
 	self.cache[x] = data
-	self.cache_size += uint64(len(data))
+	self.cache_size += uint64(len(data.data))
 }
 
 // Matches remove_from_cache()
 func (self *graphics_manager) remove_from_cache(x image_and_frame) {
 	if d, found := self.cache[x]; found {
-		self.cache_size -= uint64(len(d))
+		self.cache_size -= uint64(len(d.data))
 		delete(self.cache, x)
+		if d.is_reusable {
+			release_image_buffer(d.data)
+		}
 	}
 }
 
@@ -189,7 +220,7 @@ func (self *graphics_manager) read_from_cache(x image_and_frame) ([]byte, bool) 
 	if !found {
 		return nil, false
 	}
-	return slices.Clone(d), true
+	return slices.Clone(d.data), true
 }
 
 // The image with the internal id, or nil. Matches img_by_internal_id()
@@ -204,12 +235,15 @@ func (self *graphics_manager) img_by_internal_id(id uint64) *graphics_image {
 
 // Matches img_by_client_id()
 func (self *graphics_manager) img_by_client_id(id uint32) *graphics_image {
-	for _, img := range self.images {
-		if img.client_id == id {
-			return img
-		}
+	return self.images_by_client_id[id]
+}
+
+// Give an image that has no client id one, which no other image may have. Matches set_client_id()
+func (self *graphics_manager) set_client_id(img *graphics_image, id uint32) {
+	img.client_id = id
+	if id != 0 {
+		self.images_by_client_id[id] = img
 	}
-	return nil
 }
 
 // The newest image with the number. Matches img_by_client_number()
@@ -292,9 +326,16 @@ func (self *graphics_manager) free_image_resources(img *graphics_image) {
 // Matches remove_image()
 func (self *graphics_manager) remove_image(img *graphics_image) {
 	if i := slices.Index(self.images, img); i >= 0 {
-		self.free_image_resources(img)
-		self.images = slices.Delete(self.images, i, i+1)
+		self.delete_image_at(i)
 	}
+}
+
+// Free the image at index i of images and remove it. Matches remove_image_itr()
+func (self *graphics_manager) delete_image_at(i int) {
+	img := self.images[i]
+	delete(self.images_by_client_id, img.client_id) // zero is never a key
+	self.free_image_resources(img)
+	self.images = slices.Delete(self.images, i, i+1)
 }
 
 // Remove the images the predicate is true for, except the one with the internal id skip. Matches remove_images()
@@ -460,6 +501,9 @@ func (b *query_keys) put(g *GraphicsCommand) {
 	b.uint('r', g.Num_lines)
 	b.one('C', g.Cursor_movement)
 	b.one('U', g.Unicode_placement)
+	if g.Sampling_mode <= sampling_nearest {
+		b.uint('k', g.Sampling_mode)
+	}
 	b.int('z', g.Z_index)
 	b.uint('P', g.Parent_id)
 	b.uint('Q', g.Parent_placement_id)

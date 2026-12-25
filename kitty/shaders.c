@@ -295,6 +295,7 @@ send_image_to_gpu(
     switch (repeat) {
         case REPEAT_MIRROR: wrap = GPU_WRAP_MIRRORED_REPEAT; break;
         case REPEAT_CLAMP: wrap = GPU_WRAP_CLAMP_TO_BORDER; break;
+        case REPEAT_CLAMP_TO_EDGE: wrap = GPU_WRAP_CLAMP_TO_EDGE; break;
         default: wrap = GPU_WRAP_REPEAT;
     }
     const GPUTextureDesc desc = {
@@ -357,6 +358,36 @@ draw_rounded_rect(
     save_viewport(rect.left, rect.top, rect.width, rect.height);
     draw_quad(true, 0);
     restore_viewport();
+}
+
+// Replace everything outside the outline of a rounded rectangle, but inside its
+// bounding rect, with the specified color, unlike draw_rounded_rect() which
+// blends with what is already there.
+static void
+replace_corners_of_rounded_rect(Viewport rect, unsigned corner_radius_px, color_type srgb_color, float alpha) {
+    bind_program(ROUNDED_RECT_PROGRAM);
+    color_vec4(program_param(ROUNDED_RECT_PROGRAM, "outer_color"), srgb_color, alpha);
+    param_2f(program_param(ROUNDED_RECT_PROGRAM, "size"), rect.width, rect.height);
+    param_2f(program_param(ROUNDED_RECT_PROGRAM, "params"), 0.f, corner_radius_px);
+    const int32_t only_corners = program_param(ROUNDED_RECT_PROGRAM, "only_corners");
+    param_1f(only_corners, 1.f);
+    save_viewport(rect.left, rect.top, rect.width, rect.height);
+    // Avoid running the shader for the whole rectangle, which can be as large as the OS window
+    const unsigned r = corner_radius_px, right = rect.left + rect.width - r, bottom = rect.top + rect.height - r;
+    const Viewport corners[] = {
+        {.left = rect.left, .top = rect.top, .width = r, .height = r},
+        {.left = right, .top = rect.top, .width = r, .height = r},
+        {.left = rect.left, .top = bottom, .width = r, .height = r},
+        {.left = right, .top = bottom, .width = r, .height = r},
+    };
+    for (unsigned i = 0; i < arraysz(corners); i++) {
+        enable_scissor(corners[i]);
+        draw_quad(false, 0);
+    }
+    disable_scissor();
+    restore_viewport();
+    // The other users of this program do not set this
+    param_1f(only_corners, 0.f);
 }
 // }}}
 
@@ -1424,9 +1455,12 @@ draw_graphics(int program, ImageRenderData *data, uint32_t start, uint32_t count
     if (program != GRAPHICS_ALPHA_MASK_PROGRAM) param_1f(program_param(program, "extra_alpha"), extra_alpha);
     int32_t src_rect_loc = program_param(program, "src_rect");
     int32_t dest_rect_loc = program_param(program, "dest_rect");
+    const int32_t sample_rect_loc = program_param(program, "sample_rect");
     const bool is_indexed = program == GRAPHICS_INDEXED_PROGRAM || program == GRAPHICS_INDEXED_UNSCALED_PROGRAM;
     const int32_t has_alpha_loc = is_indexed ? program_param(program, "has_alpha") : -1;
     const uint32_t image_slot = program_texture_slot(program, "image");
+    // Indexed color images with nearest sampling use the program that reads a single pixel
+    const int32_t nearest_loc = is_indexed ? -1 : program_param(program, "is_nearest");
     for (uint32_t i = 0; i < count;) {
         ImageRenderData *group = data + start + i;
         gpu_bind_texture(image_slot, group->texture_id);
@@ -1439,6 +1473,10 @@ draw_graphics(int program, ImageRenderData *data, uint32_t start, uint32_t count
             ImageRenderData *rd = data + start + i;
             param_4f(src_rect_loc, rd->src_rect.left, rd->src_rect.top, rd->src_rect.right, rd->src_rect.bottom);
             param_4f(dest_rect_loc, rd->dest_rect.left, rd->dest_rect.top, rd->dest_rect.right, rd->dest_rect.bottom);
+            // UI elements that do not set sampling_mode sample their whole texture
+            const ImageRect s = rd->sampling_mode ? rd->sample_rect : (ImageRect){.right = 1.f, .bottom = 1.f};
+            param_4f(sample_rect_loc, s.left, s.top, s.right, s.bottom);
+            if (nearest_loc > -1) param_1ui(nearest_loc, rd->sampling_mode == SAMPLING_NEAREST);
             draw_quad(true, 0);
         }
     }
@@ -1749,7 +1787,9 @@ has_hyperlink_target(OSWindow *os_window, Window *w, Screen *screen) {
 static unsigned
 hyperlink_target_bar_top(const UIRenderData *ui, unsigned bar_height) {
     const double max_top = ui->screen_height - bar_height;
-    const double row_top = (double)ui->screen->current_hyperlink_under_mouse.y * ui->cell_height + ui->screen->pixel_scroll_offset_y;
+    // crop.y is zero unless only a part of the screen is shown
+    const double row_top =
+        (double)ui->screen->current_hyperlink_under_mouse.y * ui->cell_height + ui->screen->pixel_scroll_offset_y - ui->window->render_data.crop.y;
     const double row_bottom = row_top + ui->cell_height;
     double top = 0;
     switch (OPT(hyperlink_target_position)) {
@@ -1772,7 +1812,8 @@ draw_hyperlink_target_tooltip(const UIRenderData *ui, Viewport rect, PyObject *u
     bar_colors(ui, &fg, &bg);
     if (!render_bar_text(ui, bar, url, rect.width - 2 * border_width, rect.height - 2 * border_width, true, fg, bg)) return;
     const unsigned width = bar->width + 2 * border_width;
-    const unsigned left = ui->screen->current_hyperlink_under_mouse.x * ui->cell_width;
+    const unsigned x = ui->screen->current_hyperlink_under_mouse.x * ui->cell_width, crop_x = ui->window->render_data.crop.x;
+    const unsigned left = x > crop_x ? x - crop_x : 0;
     rect.left += MIN(left, rect.width - width);
     rect.width = width;
     draw_bar(ui, bar, rect, fg, bg);
@@ -2156,7 +2197,7 @@ draw_progress_bar(const UIRenderData *ui) {
 
 
 static void
-draw_window_logo(const UIRenderData *ui) {
+draw_window_logo_in_viewport(const UIRenderData *ui) {
     struct {
         unsigned width, height;
         int left, top;
@@ -2201,6 +2242,24 @@ draw_window_logo(const UIRenderData *ui) {
     ImageRenderData d = {.texture_id = wl->instance->texture_id};
     gpu_data_for_image(&d, left, top, left + gl_size(w.width, ui->screen_width), top + gl_size(w.height, ui->screen_height));
     draw_graphics(GRAPHICS_PROGRAM, &d, 0, 1, ui->inactive_text_alpha * OPT(window_logo_alpha));
+}
+
+static void
+draw_window_logo(const UIRenderData *ui) {
+    const WindowRenderData *rd = &ui->window->render_data;
+    if (!rd->crop.enabled) {
+        draw_window_logo_in_viewport(ui);
+        return;
+    }
+    // The logo belongs to the window, not to the screen of which only a part is shown
+    UIRenderData visible = *ui;
+    visible.screen_left = rd->geometry.left;
+    visible.screen_top = rd->geometry.top;
+    visible.screen_width = rd->geometry.right - rd->geometry.left;
+    visible.screen_height = rd->geometry.bottom - rd->geometry.top;
+    save_viewport(visible.screen_left, visible.screen_top, visible.screen_width, visible.screen_height);
+    draw_window_logo_in_viewport(&visible);
+    restore_viewport();
 }
 
 bool
@@ -2535,7 +2594,10 @@ draw_cells_with_layers(const UIRenderData *ui, ssize_t vao_idx) {
     } else call_cell_program(CELL_PROGRAM, ui, vao_idx, false, ui->has_background_image ? DRAW_NON_DEFAULT_BG : DRAW_BOTH_BG);
 
     if (ui->grd.num_of_positive_refs > 0) draw_image_layer(ui, vao_idx, ui->grd.num_of_below_refs + ui->grd.num_of_negative_refs, ui->grd.num_of_positive_refs);
+}
 
+static void
+draw_window_ui(const UIRenderData *ui) {
     draw_visual_bell(ui);
     draw_drag_preview_overlay(ui);
     draw_progress_bar(ui);
@@ -2556,6 +2618,22 @@ blank_canvas(float background_opacity, color_type color_in_srgb, bool for_final_
 #define C(shift) srgb_color((color_in_srgb >> shift) & 0xFF) * background_opacity
         gpu_clear(C(16), C(8), C(0), background_opacity);
 #undef C
+    }
+}
+
+static void
+blank_unused_area(const UIRenderData *ui, const Window *w, bool for_final_output) {
+    // The area to the right of and below a screen that is smaller than its window
+    const unsigned right = w->size_mismatch_padding.right, bottom = w->size_mismatch_padding.bottom;
+    const Viewport areas[] = {
+        {.left = ui->screen_left + ui->screen_width, .top = ui->screen_top, .width = right, .height = ui->screen_height + bottom},
+        {.left = ui->screen_left, .top = ui->screen_top + ui->screen_height, .width = ui->screen_width, .height = bottom},
+    };
+    for (unsigned i = 0; i < arraysz(areas); i++) {
+        if (!areas[i].width || !areas[i].height) continue;
+        enable_scissor(areas[i]);
+        blank_canvas(ui->bg_alpha, ui->background_color, for_final_output);
+        disable_scissor();
     }
 }
 
@@ -2626,21 +2704,44 @@ draw_cells(
         .now = now,
     };
     screen->reload_all_gpu_data = false;
+    const Viewport visible = {.left = ui.screen_left, .top = ui.screen_top, .width = ui.screen_width, .height = ui.screen_height};
+    if (srd->crop.enabled) {
+        // Draw the full screen, positioned so that the part to be shown is in the visible rectangle
+        ui.screen_left -= srd->crop.x;
+        ui.screen_top -= srd->crop.y;
+        ui.screen_width = screen->columns * ui.cell_width;
+        ui.screen_height = screen->lines * ui.cell_height;
+        set_clip_rect(&visible);
+    }
     save_viewport(ui.screen_left, ui.screen_top, ui.screen_width, ui.screen_height);
     if (ui.os_window->needs_layers) draw_cells_with_layers(&ui, srd->vao_idx);
     else draw_cells_without_layers(&ui, srd->vao_idx);
     restore_viewport();
+    if (srd->crop.enabled) set_clip_rect(NULL);
+    ui.screen_left = visible.left;
+    ui.screen_top = visible.top;
+    ui.screen_width = visible.width;
+    ui.screen_height = visible.height;
+    // When the screen does not have the size of the window, the space around it is left
+    // blank. The scrollbar and the like are drawn over it.
+    if (window && srd->crop.enabled && !ui.has_background_image) blank_unused_area(&ui, window, !ui.os_window->needs_layers);
+    if (ui.os_window->needs_layers) {
+        save_viewport(ui.screen_left, ui.screen_top, ui.screen_width, ui.screen_height);
+        draw_window_ui(&ui);
+        restore_viewport();
+    }
     // The compensatory padding lies outside the per-window cell viewport, so it
     // is drawn after restoring the full framebuffer viewport.
     if (window) {
-        draw_window_padding(
-            &ui,
-            window->size_mismatch_padding.left,
-            window->size_mismatch_padding.top,
-            window->size_mismatch_padding.right,
-            window->size_mismatch_padding.bottom,
-            srd->vao_idx,
-            !ui.os_window->needs_layers);
+        if (!srd->crop.enabled)
+            draw_window_padding(
+                &ui,
+                window->size_mismatch_padding.left,
+                window->size_mismatch_padding.top,
+                window->size_mismatch_padding.right,
+                window->size_mismatch_padding.bottom,
+                srd->vao_idx,
+                !ui.os_window->needs_layers);
     } else if (title_bar_of) {
         // The left and right compensatory padding of a window extends alongside
         // its title bar. The layout ensures there is no compensatory padding
@@ -2816,11 +2917,16 @@ draw_rounded_borders(
         return;
     }
     // The corner regions between the rounded outline and its bounding rect
-    // must be painted every frame: when not rendering in layers the
-    // framebuffer is never cleared, kitty relies on full pixel coverage.
-    // Fill them with the default background at the same opacity draw_borders()
-    // uses for non-border rects, so corners match the surrounding gaps.
-    float corner_bg_alpha = has_bgimage(w) ? OPT(background_tint) * OPT(background_tint_gaps) : effective_os_window_alpha(w);
+    // must look like the margin around the window, that is, the default
+    // background at the same opacity draw_borders() uses for non-border rects.
+    // draw_borders() and draw_cells() have already drawn there. When the margin
+    // is opaque simply draw over that along with the border. Otherwise, that
+    // would change the opacity, so replace what is there before drawing the
+    // border. With a background image that is not hidden by its tint, leave the
+    // corners as they are, as replacing them would remove the image.
+    const bool with_bgimage = has_bgimage(w);
+    const float margin_alpha = with_bgimage ? OPT(background_tint) * OPT(background_tint_gaps) : effective_os_window_alpha(w);
+    const bool margin_is_opaque = margin_alpha >= 1.f, replace_corners = !margin_is_opaque && !with_bgimage;
     bind_vertex_array(br->vao_idx);
     if (!w->needs_layers) gpu_set_srgb_output(true);
     for (unsigned i = start; i < start + count; i++) {
@@ -2830,7 +2936,8 @@ draw_rounded_borders(
         unsigned radius = MIN(r->radius, MIN(rect.width, rect.height) / 2);
         unsigned color_index = r->color & 0xff;
         color_type color = color_index == 3 ? r->color >> 8 : colors[MIN(color_index, 8u)];
-        draw_rounded_rect(rect, (float)r->thickness, radius, color, 0, 0.f, colors[0], corner_bg_alpha);
+        if (replace_corners) replace_corners_of_rounded_rect(rect, radius, colors[0], margin_alpha);
+        draw_rounded_rect(rect, (float)r->thickness, radius, color, 0, 0.f, colors[0], margin_is_opaque ? 1.f : 0.f);
     }
     if (!w->needs_layers) gpu_set_srgb_output(false);
     unbind_program();

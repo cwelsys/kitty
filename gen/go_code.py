@@ -43,7 +43,7 @@ from kitty.options.types import Options
 from kitty.rc.base import RemoteCommand, all_command_names, command_for_name
 from kitty.rc.set_spacing import spacing_edge_map
 from kitty.remote_control import global_options_spec
-from kitty.simple_cli_definitions import CompletionSpec, parse_option_spec, serialize_as_go_string
+from kitty.simple_cli_definitions import CompletionSpec, connect_options_spec, parse_option_spec, serialize_as_go_string
 
 if __name__ == '__main__' and not __package__:
     import __main__
@@ -289,6 +289,32 @@ def make_vt_commands() -> None:
         buf.write(go_source(parsers(go_only=True)))
 
 
+def make_vt_kitty_colors() -> None:
+    from kitty.window import kitty_queryable_color_keys
+
+    def const_name(key: str) -> str:
+        return 'KittyColor' + ''.join(x.capitalize() for x in key.split('_'))
+
+    consts = '\n'.join(f'\t{const_name(k)}{" KittyColorKey = iota" if i == 0 else ""}' for i, k in enumerate(kitty_queryable_color_keys))
+    keys = ', '.join(f'"{k}"' for k in kitty_queryable_color_keys)
+    with replace_if_needed('tools/vt/kitty_colors_generated.go') as buf:
+        buf.write(f"""package vt
+
+// The kitty specific colors of OSC 21, which programs can only query, as they
+// are colors of kitty as a whole, see docs/color-stack.rst and
+// kitty_queryable_color_keys in kitty/window.py
+type KittyColorKey uint8
+
+const (
+{consts}
+\tNumKittyColorKeys
+)
+
+// The keys of the colors in OSC 21, indexed by KittyColorKey
+var KittyColorKeys = [NumKittyColorKeys]string{{{keys}}}
+""")
+
+
 def generate_kittens_completion() -> None:
     from kittens.runner import all_kitten_names, get_kitten_wrapper_of
 
@@ -376,6 +402,12 @@ def generate_completions_for_kitty() -> None:
     )
     print('for _, og := range k.OptionGroups { plus_open.OptionGroups = append(plus_open.OptionGroups, og.Clone(plus_open)) }')
     print('k.AddClone("", plus_open).Name = "+open"')
+
+    # kitty +connect
+    print('plus_connect := plus.AddSubCommand(&cli.Command{Name:"connect", Group:"Entry points", ShortDescription: "Connect to a domain"})')
+    for opt in go_options_for_seq(parse_option_spec(connect_options_spec())[0]):
+        print(opt.as_option('plus_connect'))
+    print('k.AddClone("", plus_connect).Name = "+connect"')
 
     # kitty +kitten
     print('plus_kitten := plus.AddSubCommand(&cli.Command{Name:"kitten", Group:"Kittens", SubCommandMustBeFirst: true})')
@@ -715,6 +747,14 @@ def load_ref_map() -> dict[str, dict[str, str]]:
     return data
 
 
+def launch_options_taking_values() -> str:
+    from kitty.launch import options_spec
+
+    # the value is whether the option is followed by a value
+    ans = {flag: o.type not in ('bool-set', 'bool-reset') for o in go_options_for_seq(parse_option_spec(options_spec())[0]) for flag in o.flags}
+    return ', '.join(f'"{k}": {str(v).lower()}' for k, v in ans.items())
+
+
 def generate_constants() -> str:
     from kittens.hints.main import DEFAULT_REGEX
     from kittens.query_terminal.main import all_queries
@@ -779,6 +819,7 @@ Select_by_word_characters: `{Options.select_by_word_characters}`, Wheel_scroll_m
 Shell: "{Options.shell}", Url_excluded_characters: "{Options.url_excluded_characters}",
 }}
 const OptionNames = {option_names}
+var LaunchOptionTakesValue = map[string]bool{{ {launch_options_taking_values()} }}
 const DarkThemeFileName = "{ThemeFile.dark.value}"
 const LightThemeFileName = "{ThemeFile.light.value}"
 const NoPreferenceThemeFileName = "{ThemeFile.no_preference.value}"
@@ -1064,6 +1105,7 @@ def main(args: list[str] = sys.argv) -> None:
     make_bitfields()
     make_simdstring()
     make_vt_commands()
+    make_vt_kitty_colors()
     print(json.dumps(changed, indent=2))
 
 

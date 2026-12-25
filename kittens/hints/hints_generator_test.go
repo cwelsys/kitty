@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/kovidgoyal/kitty"
 )
 
@@ -135,6 +136,11 @@ func TestEncodeDecodeHint(t *testing.T) {
 		{3, "abc", "aa"},
 		{11, "abc", "cc"},
 		{12, "abc", "aaa"},
+		{0, "äöü", "ä"},
+		{2, "äöü", "ü"},
+		{3, "äöü", "ää"},
+		{11, "фыв", "вв"},
+		{12, "фыв", "ффф"},
 	}
 	for _, tc := range tests {
 		actual := encode_hint(tc.num, tc.alphabet)
@@ -144,7 +150,7 @@ func TestEncodeDecodeHint(t *testing.T) {
 	}
 
 	// decode_hint should reverse encode_hint (round-trip test)
-	for _, alph := range []string{"abc", "0123456789", DEFAULT_HINT_ALPHABET} {
+	for _, alph := range []string{"abc", "0123456789", DEFAULT_HINT_ALPHABET, "asdfghjklö", "фывапролдж"} {
 		char_to_index := rune_to_index_map(alph)
 		for num := range 200 {
 			hint := encode_hint(num, alph)
@@ -152,6 +158,32 @@ func TestEncodeDecodeHint(t *testing.T) {
 			if decoded != num {
 				t.Errorf("decode_hint(encode_hint(%d, %q)) = %d, expected %d", num, alph, decoded, num)
 			}
+		}
+	}
+}
+
+func TestNonASCIIAlphabet(t *testing.T) {
+	opts := &Options{
+		Type: "url", UrlPrefixes: "default", Regex: kitty.HintsDefaultRegex, Alphabet: "фыв",
+		PrefixFree: true, Ascending: true,
+	}
+	_, marks, _, err := find_marks("http://a.com http://b.com http://c.com http://d.com", opts)
+	if err != nil {
+		t.Fatalf("find_marks failed: %v", err)
+	}
+	// the same as "b", "c", "aa", "ab" for the alphabet "abc"
+	hints := make([]string, len(marks))
+	for i, m := range marks {
+		hints[i] = encode_hint(m.Index, opts.Alphabet)
+	}
+	if diff := cmp.Diff([]string{"ы", "в", "фф", "фы"}, hints); diff != "" {
+		t.Fatalf("Incorrect hints:\n%s", diff)
+	}
+	// a single character alphabet cannot generate prefix free hints
+	for _, alphabet := range []string{"a", "ф"} {
+		opts.Alphabet = alphabet
+		if _, _, _, err = find_marks("http://a.com http://b.com", opts); err == nil {
+			t.Fatalf("No error for the prefix free alphabet %q", alphabet)
 		}
 	}
 }

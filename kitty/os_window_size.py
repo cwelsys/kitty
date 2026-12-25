@@ -5,7 +5,7 @@ from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from .constants import is_macos, is_wayland
-from .fast_data_types import get_options
+from .fast_data_types import get_options, glfw_get_monitor_geometry, glfw_get_monitor_workarea
 from .options.types import Options
 from .types import FloatEdges
 from .typing_compat import EdgeLiteral
@@ -49,6 +49,43 @@ def edge_spacing(which: EdgeLiteral, opts: WindowSizeData | Options | None = Non
     if padding < 0:
         padding = getattr(opts.window_padding_width, which)
     return float(padding + margin)
+
+
+def is_in_work_area(x: int, y: int, work_areas: tuple[tuple[int, ...], ...]) -> bool:
+    return any(left <= x < left + width and top <= y < top + height for left, top, width, height in work_areas)
+
+
+def remembered_window_position(opts: Options, cached_values: dict[str, Any]) -> tuple[int, int] | tuple[None, None]:
+    "The position of the last closed OS window, if it is to be used and is still usable with the current monitors"
+    if opts.remember_window_position and not is_wayland():
+        try:
+            geometry = tuple(tuple(x) for x in cached_values.get('monitor-geometry', ()))
+            work_areas = tuple(tuple(x) for x in cached_values.get('monitor-workarea', ()))
+            if not geometry and not work_areas:
+                return None, None
+            current_work_areas = glfw_get_monitor_workarea()
+            # older versions of kitty saved only the work areas
+            unchanged = geometry == glfw_get_monitor_geometry() if geometry else work_areas == current_work_areas
+            if unchanged:
+                x, y = map(int, cached_values['window-pos'])
+                # a dock or panel may have since been moved to where the OS window was
+                if not is_in_work_area(x, y, work_areas) or is_in_work_area(x, y, current_work_areas):
+                    return x, y
+        except Exception:
+            log_error('Invalid cached window position, ignoring')
+    return None, None
+
+
+def window_state_from_cli(start_as: str) -> str | None:
+    "The OS window state asked for with --start-as, None if no particular state was asked for"
+    return None if start_as == 'auto' else start_as
+
+
+def remembered_window_state(opts: Options, cached_values: dict[str, Any], session_has_size: bool) -> str | None:
+    "The state, such as maximized or fullscreen, of the last closed OS window, if it is to be used"
+    if opts.remember_window_size and not session_has_size:
+        return cached_values.get('window-state') or None
+    return None
 
 
 def initial_window_size_func(opts: WindowSizeData, cached_values: dict[str, Any]) -> Callable[[int, int, float, float, float, float], tuple[int, int]]:

@@ -82,6 +82,8 @@ func TestTextCacheBoundEntries(t *testing.T) {
 	}
 	defer g.decref()
 	tc := NewTextCache()
+	// release the bound glyph now, not at garbage collection, as other tests check the global glyph memory
+	defer tc.ReleaseGlyphs()
 	text := []rune("\U00100000́")
 	bound := tc.GetOrInsertCharsWithGlyph(text, g)
 	if tc.GetOrInsertCharsWithGlyph(text, g) != bound || tc.GlyphAtIndex(bound) != g {
@@ -101,5 +103,38 @@ func TestTextCacheBoundEntries(t *testing.T) {
 	check("after growing")
 	if count, memory := tc.bound_glyph_usage(); count != 1 || memory != g.memory_size {
 		t.Fatalf("bound usage: %d %d", count, memory)
+	}
+}
+
+// The buffers of the cache are reused by the collection after the next one, which must not mix up the entries
+func TestTextCacheReusesBuffers(t *testing.T) {
+	tc := NewTextCache()
+	live := map[string]uint32{}
+	for round := range 6 {
+		for i := range 700 * (1 + round%3) {
+			key := []rune{'a', rune(0x300 + round), rune(0x1000 + i)}
+			live[string(key)] = tc.GetOrInsertChars(key)
+		}
+		gc := tc.GCBegin()
+		for key, idx := range live {
+			if []rune(key)[2]%3 == 0 {
+				delete(live, key)
+				continue
+			}
+			new_idx, ok := tc.GCMapIndex(gc, idx)
+			if !ok {
+				t.Fatalf("round %d: entry %q is lost", round, key)
+			}
+			live[key] = new_idx
+		}
+		tc.GCEnd(gc)
+		if int(tc.NumEntries()) != len(live) {
+			t.Fatalf("round %d: %d entries instead of %d", round, tc.NumEntries(), len(live))
+		}
+		for key, idx := range live {
+			if got := string(tc.CharsAtIndex(idx)); got != key || tc.GetOrInsertChars([]rune(key)) != idx {
+				t.Fatalf("round %d: entry %d is %q instead of %q", round, idx, got, key)
+			}
+		}
 	}
 }

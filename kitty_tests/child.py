@@ -325,6 +325,36 @@ class LaunchWrapperTest(BaseTest):
         c.child_fd = None
         return c, spawned['exe'], spawned['argv']
 
+    def test_failure_to_launch_does_not_leak_fds(self):
+        from kitty import child as child_module
+
+        opened, r_pipe, r_openpty = [], os.pipe, child_module.openpty
+
+        def record(func):
+            def ans():
+                fds = func()
+                opened.extend(fds)
+                return fds
+
+            return ans
+
+        boss = SimpleNamespace(encryption_public_key='key', listening_on='', window_id_map={})
+        for target, num_fds in ((child_module.fast_data_types, 6), (Child, 0)):
+            name = 'spawn' if num_fds else 'prepare_command'
+            del opened[:]
+            c = Child(['/bin/prog'], '/', stdin=b'data')
+            with (
+                patch.object(target, name, side_effect=ValueError('deliberate')),
+                patch.object(child_module.fast_data_types, 'get_boss', return_value=boss),
+                patch.object(child_module, 'openpty', record(r_openpty)),
+                patch.object(child_module.os, 'pipe', record(r_pipe)),
+                self.assertRaisesRegex(ValueError, 'deliberate'),
+            ):
+                c.fork()
+            self.ae(len(opened), num_fds)
+            for fd in opened:
+                self.assertRaises(OSError, os.fstat, fd)
+
     def _recording(self, ans):
         def func(ctx):
             self.contexts.append(ctx)
@@ -929,7 +959,80 @@ read -r _
         self.assertTrue(self.contexts[-1].is_default_shell)
 
 
+class BackgroundProcessTest(BaseTest):
+    def test_background_process_env(self):
+        from kitty import child as child_module
+        from kitty.boss import Boss
+        from kitty.launch import get_env, parse_launch_args
+        from kitty.options.utils import DELETE_ENV_VAR
+
+        procs = []
+        real_popen = subprocess.Popen
+
+        def popen(*a, **kw):
+            procs.append(real_popen(*a, **kw))
+            return procs[-1]
+
+        def run(env):
+            r, w = os.pipe()
+            boss = SimpleNamespace(background_process_death_notify_map={})
+            try:
+                with patch('kitty.boss.is_wayland', return_value=False), patch('subprocess.Popen', popen):
+                    Boss.run_background_process(boss, ['/bin/sh', '-c', 'echo "${FROM_CONF-unset} ${GONE-unset} ${FOO-unset} ${BAR-unset}"'], env=env, stdout=w)
+            finally:
+                os.close(w)
+            with open(r) as f:
+                ans = f.read().strip()
+            procs.pop().wait()
+            return ans
+
+        with (
+            patch.dict(os.environ, {'GONE': 'inherited', 'FOO': 'inherited'}),
+            patch.object(child_module.default_env, 'env', None, create=True),
+            patch.object(child_module.default_env, 'lc_ctype_set_by_user', False, create=True),
+        ):
+            # env FROM_CONF=yes and env GONE in kitty.conf
+            child_module.set_default_env({'FROM_CONF': 'yes', 'GONE': DELETE_ENV_VAR})
+            for args, expected in (
+                ((), 'yes unset inherited unset'),
+                (('--env=BAR=1',), 'yes unset inherited 1'),
+                (('--env=FOO', '--env=BAR=1'), 'yes unset unset 1'),
+            ):
+                opts = parse_launch_args(['--type=background', *args, 'prog']).opts
+                # as launch() does
+                self.ae(run(get_env(opts) or None), expected, args)
+
+
 class FirstWindowExitCodeTest(BaseTest):
+    def test_first_window_exit_code_monitoring(self):
+        from kitty.boss import Boss, FirstWindowExitCode
+
+        class FakeChild:
+            def __init__(self, pid):
+                self.pid = pid
+                self.callbacks = []
+
+            def add_to_monitor(self, monitor, window_id: int, screen):
+                pass
+
+            def notify_on_exit(self, callback):
+                self.callbacks.append(callback)
+
+        for pid in (None, 100):
+            boss = SimpleNamespace(child_monitor=None, window_id_map={}, first_window_exit_code=FirstWindowExitCode())
+            first, second = FakeChild(pid), FakeChild(200)
+            for i, child in enumerate((first, second)):
+                Boss.add_child(boss, SimpleNamespace(id=i + 1, child=child, screen=None))
+            # only the first window counts, even if its program is not run by this process
+            self.ae((len(first.callbacks), len(second.callbacks)), (1, 0))
+            self.ae(boss.first_window_exit_code.pid, pid or 0)
+            if pid is None:
+                with patch('kitty.boss.log_error') as log:
+                    self.ae(boss.first_window_exit_code.wait_for_exit(), 1)
+                self.assertIn('has not exited', log.call_args.args[0])
+            first.callbacks[0](3 << 8, None)
+            self.ae(boss.first_window_exit_code.wait_for_exit(), 3)
+
     def test_first_window_exit_code(self) -> None:
         from kitty.boss import FirstWindowExitCode
 
@@ -972,3 +1075,16 @@ class FirstWindowExitCodeTest(BaseTest):
         # No program was started
         with patch('kitty.boss.log_error', errors.append):
             self.ae(FirstWindowExitCode().wait_for_exit(), 1)
+
+
+class BackgroundLaunchTest(BaseTest):
+    def test_background_launch_cwd(self):
+        from kitty.launch import launch, parse_launch_args
+
+        boss = SimpleNamespace(active_window_for_cwd=None, active_window=None, run_background_process=Mock())
+        with patch.dict(os.environ, {'HOME': '/home/someone', 'PROJ': 'proj'}):
+            # expanded as for windows, see Child
+            for cwd, expected in (('~/proj', '/home/someone/proj'), ('$HOME/$PROJ', '/home/someone/proj'), ('/abs/dir', '/abs/dir')):
+                spec = parse_launch_args(['--type=background', f'--cwd={cwd}', 'prog'])
+                launch(boss, spec.opts, spec.args)
+                self.ae(boss.run_background_process.call_args.kwargs['cwd'], expected)

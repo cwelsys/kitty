@@ -3,52 +3,45 @@
 package vt
 
 import (
+	"errors"
 	"fmt"
+
+	"github.com/kovidgoyal/kitty/3rdparty/go/base64"
+	"github.com/kovidgoyal/kitty/tools/simdstring"
 )
 
 var _ = fmt.Print
-
-const base64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
-var base64_values = func() (ans [256]uint8) {
-	for i := range ans {
-		ans[i] = 255
-	}
-	for i := 0; i < len(base64_alphabet); i++ {
-		ans[base64_alphabet[i]] = uint8(i)
-	}
-	return
-}()
 
 // Decode base64 as the C parser does, the data is decoded up to the first char
 // that is not in the base64 alphabet, which includes padding, so invalid data
 // is truncated and not an error. The result is valid until the next call.
 func (self *Parser) decode_base64_payload(src []byte) []byte {
-	if n := len(src)/4*3 + 3; cap(self.base64_buf) < n {
-		self.base64_buf = make([]byte, 0, n)
+	if n := base64.RawStdEncoding.DecodedLen(len(src)); cap(self.base64_buf) < n {
+		self.base64_buf = make([]byte, n)
 	}
-	dst := self.base64_buf[:0]
-	var acc uint32
-	var num_chars int
-	for _, ch := range src {
-		v := base64_values[ch]
-		if v > 63 {
-			break
+	dst := self.base64_buf[:cap(self.base64_buf)]
+	for {
+		if len(src)%4 == 1 {
+			src = src[:len(src)-1] // a single char does not make a byte
 		}
-		// bits of earlier groups that are shifted up do not affect the bytes
-		acc = acc<<6 | uint32(v)
-		num_chars++
-		switch num_chars {
-		case 2:
-			dst = append(dst, byte(acc>>4))
-		case 3:
-			dst = append(dst, byte(acc>>2))
-		case 4:
-			dst = append(dst, byte(acc))
-			num_chars = 0
+		n, err := base64.RawStdEncoding.Decode(dst, src)
+		if n < base64.RawStdEncoding.DecodedLen(len(src)) {
+			// The decoder skips newlines, but they end the data here
+			if i := simdstring.IndexByte2(src, '\r', '\n'); i > -1 {
+				src = src[:i]
+				continue
+			}
 		}
+		if err == nil {
+			return dst[:n]
+		}
+		// decode again, only what is before the invalid char
+		var invalid_at base64.CorruptInputError
+		if !errors.As(err, &invalid_at) || int(invalid_at) >= len(src) {
+			return dst[:n]
+		}
+		src = src[:invalid_at]
 	}
-	return dst
 }
 
 func (self *Parser) dispatch_apc(buf []byte) {

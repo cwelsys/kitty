@@ -87,6 +87,21 @@ class TestRemoteControl(BaseTest):
                 for close in closers:
                     close()
 
+    def test_listen_on_random_port_from_config(self):
+        from kitty.main import expand_listen_on
+        from kitty.utils import parse_address_spec
+
+        for spec, host in (
+            ('tcp:localhost:1234', 'localhost'),
+            ('tcp:localhost', 'localhost'),
+            ('tcp:127.0.0.1:0', '127.0.0.1'),
+            ('tcp6:[::1]:0', '::1'),
+            ('tcp6:[::1]', '::1'),
+            ('tcp:[::1]:1234', '::1'),
+            ('tcp6:::1:0', '::1'),
+        ):
+            self.ae(parse_address_spec(expand_listen_on(spec, True, {}))[1], (host, 0), spec)
+
     def test_set_font_size_mapping(self):
         from kitty.boss import Boss as KittyBoss
         from kitty.rc.base import RemoteControlErrorWithoutTraceback
@@ -120,6 +135,28 @@ class TestRemoteControl(BaseTest):
                     command.response_from_kitty(boss, None, PayloadGetter(command, payload))
                 boss.change_font_size.assert_not_called()
 
+    def test_signal_child_names(self):
+        import signal
+
+        from kitty.boss import Boss as KittyBoss
+        from kitty.rc.base import RemoteControlErrorWithoutTraceback
+
+        command = command_for_name('signal-child')
+        # kitten @ sends the signal names as typed
+        window = Mock()
+        command.response_from_kitty(Mock(spec=KittyBoss), window, PayloadGetter(command, {'signals': ['sigterm', 'SIGUSR1', 'SigHup']}))
+        window.signal_child.assert_called_once_with(signal.SIGTERM, signal.SIGUSR1, signal.SIGHUP)
+        for bad in ('SIGNOPE', 'SIG_IGN', 'signal'):
+            with self.subTest(bad=bad):
+                window = Mock()
+                with self.assertRaises(RemoteControlErrorWithoutTraceback):
+                    command.response_from_kitty(Mock(spec=KittyBoss), window, PayloadGetter(command, {'signals': ['SIGTERM', bad]}))
+                window.signal_child.assert_not_called()
+        # the signal_child action in kitty.conf
+        from kitty.options.utils import signal_child_parse
+
+        self.assertEqual(signal_child_parse('signal_child', 'sigterm SIG_IGN SIGNOPE SigUsr1'), ('signal_child', (signal.SIGTERM, signal.SIGUSR1)))
+
     def test_launch_wait_for_child_to_exit(self):
         from types import SimpleNamespace
 
@@ -145,7 +182,7 @@ class TestRemoteControl(BaseTest):
             boss = Mock(spec=KittyBoss)
             w = SimpleNamespace(
                 id=1,
-                child=SimpleNamespace(pid=123),
+                child=SimpleNamespace(notify_on_exit=lambda callback: boss.monitor_pid(123, callback)),
                 actions_on_close=[],
                 reporting_actions_on_close=[],
                 on_held_program_exit=None,
@@ -157,9 +194,9 @@ class TestRemoteControl(BaseTest):
                 # as _launch() does
                 if child_death_callback is not None:
                     if opts.hold:
-                        watch_for_held_program_exit(boss, cast(KittyWindow, w), 'tok3n', child_death_callback)
+                        watch_for_held_program_exit(cast(KittyWindow, w), 'tok3n', child_death_callback)
                     else:
-                        boss.monitor_pid(w.child.pid, child_death_callback)
+                        w.child.notify_on_exit(child_death_callback)
                 return w
 
             with (
@@ -716,6 +753,40 @@ class TestRemoteControl(BaseTest):
                 self.ae(call.args[0], ['cat'])
                 self.ae(call.kwargs['stdin'], b'')
 
+    def test_env_removes_variables(self):
+        from types import SimpleNamespace
+
+        from kitty import child as child_module
+
+        command = command_for_name('env')
+        boss = SimpleNamespace(encryption_public_key='key', listening_on='')
+        self.set_options({'shell_integration': frozenset({'disabled'})})
+
+        def kitten_env(*args: str) -> None:
+            command.response_from_kitty(cast(Any, None), None, PayloadGetter(command, command.message_to_kitty(cast(Any, None), None, list(args))))
+
+        def window_env() -> dict[str, str]:
+            with patch.object(child_module.fast_data_types, 'get_boss', return_value=boss):
+                return child_module.Child(['/bin/sh'], '/').get_final_env()[0]
+
+        names = 'FROM_KITTY_ENV', 'FROM_CONF', 'NEW'
+        with (
+            patch.dict(os.environ, {'FROM_KITTY_ENV': 'inherited'}),
+            patch.object(child_module.default_env, 'env', None, create=True),
+            patch.object(child_module.default_env, 'lc_ctype_set_by_user', False, create=True),
+        ):
+            child_module.set_default_env({'FROM_CONF': 'conf'})  # env FROM_CONF=conf in kitty.conf
+            kitten_env('NEW=1')
+            self.ae(tuple(window_env().get(k) for k in names), ('inherited', 'conf', '1'))
+            for k in names:
+                kitten_env(k)
+                self.assertIsNone(window_env().get(k), k)
+            # a removed variable is not set, so references to it are left as is
+            kitten_env('NEW=$FROM_KITTY_ENV')
+            self.ae(window_env().get('NEW'), '$FROM_KITTY_ENV')
+            kitten_env('FROM_KITTY_ENV=again')
+            self.ae(window_env().get('FROM_KITTY_ENV'), 'again')
+
     def test_set_enabled_layouts_configured(self):
         from kitty.boss import Boss as KittyBoss
 
@@ -730,6 +801,44 @@ class TestRemoteControl(BaseTest):
                 boss.active_tab.set_enabled_layouts.assert_called_once_with(['stack'])
                 self.ae(options.enabled_layouts, ['stack'] if configured else ['tall'])
 
+    def test_set_enabled_layouts_parsing(self):
+        from kitty.boss import Boss as KittyBoss
+        from kitty.layout.interface import all_layouts
+        from kitty.rc.base import UnknownLayout
+
+        cmd = command_for_name('set-enabled-layouts')
+        all_names = sorted(all_layouts)
+
+        def from_kitten(*layouts: str) -> list[str]:
+            # kitten @ sends the layouts as they were typed
+            boss = Mock(active_tab=Mock())
+            cmd.response_from_kitty(boss, None, PayloadGetter(cmd, {'layouts': list(layouts)}))
+            return boss.active_tab.set_enabled_layouts.call_args.args[0]
+
+        def from_mapping(*layouts: str) -> list[str]:
+            boss = Mock(active_tab=Mock())
+            KittyBoss.call_remote_control(boss, None, ('set-enabled-layouts',) + layouts)
+            return boss.active_tab.set_enabled_layouts.call_args.args[0]
+
+        for layouts, expected in {
+            ('tall:bias=70', 'stack'): ['tall:bias=70', 'stack'],
+            ('splits:split_axis=horizontal',): ['splits:split_axis=horizontal'],
+            ('tall,stack', 'grid'): ['tall', 'stack', 'grid'],
+            ('Tall', 'STACK'): ['tall', 'stack'],
+            ('tall', 'tall'): ['tall'],
+            ('*',): all_names,
+            ('all',): all_names,
+        }.items():
+            with self.subTest(layouts=layouts):
+                self.ae(from_kitten(*layouts), expected)
+                self.ae(from_mapping(*layouts), expected)
+
+        boss = Mock(active_tab=Mock())
+        for layouts in (['tall', 'nope'], ['tall,nope'], ['nope:bias=70']):
+            with self.subTest(layouts=layouts), self.assertRaisesRegex(UnknownLayout, 'The window layout nope'):
+                cmd.response_from_kitty(boss, None, PayloadGetter(cmd, {'layouts': layouts}))
+        boss.active_tab.set_enabled_layouts.assert_not_called()
+
     def test_ls_self_and_output_format(self):
         from kitty.boss import Boss as KittyBoss
 
@@ -743,6 +852,37 @@ class TestRemoteControl(BaseTest):
         self.assertIsNotNone(window_filter)
         self.assertTrue(window_filter(self_window))
         self.assertFalse(window_filter(Mock()))
+
+    def test_ls_session_output_format_with_match(self):
+        from kitty.boss import Boss as KittyBoss
+
+        w1, w2, w3 = Mock(id=1), Mock(id=2), Mock(id=3)
+        tab = Mock(__iter__=Mock(return_value=iter([w2, w3])))
+        boss = Mock(
+            list_os_windows=Mock(return_value=[]),
+            serialize_state_as_session=Mock(return_value=['a', 'b']),
+            all_windows=[w1, w2, w3],
+            match_windows=Mock(return_value=[w2]),
+            match_tabs=Mock(return_value=[tab]),
+        )
+
+        def matched(*args: str, window=None):
+            boss.serialize_state_as_session.reset_mock()
+            self.ae(KittyBoss.call_remote_control(boss, window, ('ls', '--output-format', 'session') + args), 'a\nb')
+            boss.list_os_windows.assert_not_called()
+            return boss.serialize_state_as_session.call_args.kwargs.get('matched_windows')
+
+        self.assertIsNone(matched())
+        self.ae(matched('--self', window=w3), frozenset({w3}))
+        self.ae(matched('--match', 'id:2'), frozenset({w2}))
+        self.ae(matched('--match-tab', 'id:1'), frozenset({w2, w3}))
+
+        # An empty session is an error only when the windows are filtered
+        boss.serialize_state_as_session.return_value = []
+        self.ae(KittyBoss.call_remote_control(boss, None, ('ls', '--output-format', 'session')), '')
+        for args in (('--self',), ('--match', 'id:2'), ('--match-tab', 'id:1')):
+            with self.subTest(args=args), self.assertRaisesRegex(Exception, 'None of the matching windows'):
+                KittyBoss.call_remote_control(boss, w2, ('ls', '--output-format', 'session') + args)
 
     def test_set_os_window_title_command_is_registered(self):
         self.assertIn('set_os_window_title', all_command_names())
@@ -767,6 +907,95 @@ class TestRemoteControl(BaseTest):
             cmd.response_from_kitty(boss, windows[0], PayloadGetter(cmd, {'self': True}))
 
         setter.assert_called_once_with(11, '')
+
+    def test_match_tabs_by_window_fields(self):
+        from types import SimpleNamespace
+
+        from kitty.boss import Boss as KittyBoss
+        from kitty.search_query_parser import ParseException
+        from kitty.tabs import Tab
+        from kitty.window import Window as KittyWindow
+
+        # Stand-ins that run the real matching code without a running kitty
+        class W:
+            matches = KittyWindow.matches
+            matches_query = KittyWindow.matches_query
+
+            def __init__(self, tab: 'T', id: int, cwd: str, cmdline: list[str]) -> None:
+                self.id = id
+                self.child = SimpleNamespace(current_cwd=cwd, cwd=cwd, root_pid=100 + id, cmdline=cmdline, environ={})
+                self.child_title, self.override_title = cmdline[0], None
+                self.user_vars: dict[str, str] = {}
+                self.tabref = lambda: tab
+
+        class T:
+            matches_query = Tab.matches_query
+
+            def __init__(self, id: int, title: str) -> None:
+                self.id, self.effective_title = id, title
+                self.windows: list[W] = []
+
+            def __iter__(self):
+                return iter(self.windows)
+
+        class B:
+            match_tabs = KittyBoss.match_tabs
+            match_windows = KittyBoss.match_windows
+            active_session = ''
+
+        tabs: list[T] = []
+        windows: list[W] = []
+        for title, specs in (
+            ('split', (('/tmp', ['bash']), ('/home/u', ['vim', 'notes']))),
+            ('code', (('/src', ['vim', 'a.py']),)),
+            ('logs', (('/var/log', ['htop']),)),
+        ):
+            tab = T(len(tabs) + 1, title)
+            for cwd, cmdline in specs:
+                tab.windows.append(W(tab, len(windows) + 1, cwd, cmdline))
+                windows.append(tab.windows[-1])
+            tabs.append(tab)
+
+        boss = B()
+        boss.all_tabs, boss.all_windows = tabs, windows
+        boss.window_id_map = {w.id: w for w in windows}
+        boss.active_tab = tabs[0]
+        boss.active_tab_manager = SimpleNamespace(tabs=tabs, active_tab=tabs[0], nth_active_tab=lambda n: tabs[n])
+        boss.os_window_map = {1: boss.active_tab_manager}
+
+        def matched(query: str) -> list[str]:
+            return sorted(t.effective_title for t in boss.match_tabs(query))
+
+        with patch('kitty.boss.current_focused_os_window_id', return_value=1), patch('kitty.boss.most_recent_session', return_value=''):
+            for query, expected in (
+                # any window of a tab can match, not only the first one
+                ('cwd:/tmp', ['split']),
+                ('pid:102', ['split']),
+                ('cmdline:notes', ['split']),
+                ('cmdline:vim', ['code', 'split']),
+                # inside boolean expressions
+                ('title:code or cwd:/tmp', ['code', 'split']),
+                ('cwd:/tmp or title:code', ['code', 'split']),
+                ('pid:101 or pid:104', ['logs', 'split']),
+                ('not cwd:/tmp', ['code', 'logs']),
+                ('index:1 and cmdline:vim', ['code']),
+                ('recent:2 or cwd:/tmp', ['logs', 'split']),
+                # each term can be matched by a different window of the tab
+                ('cwd:/tmp and cmdline:vim', ['split']),
+                ('(cwd:/home or cwd:/src) and not cmdline:bash', ['code']),
+                # non-numeric index and recent match nothing
+                ('index:x or title:logs', ['logs']),
+                ('recent:x or title:logs', ['logs']),
+                ('recent:x', []),
+                # when no tab matches, fall back to matching windows
+                ('title:htop', ['logs']),
+                ('cwd:/home and not cmdline:bash', ['split']),
+            ):
+                with self.subTest(query=query):
+                    self.ae(matched(query), expected)
+            # index is not a window field, so the fallback rejects it
+            with self.assertRaises(ParseException):
+                matched('index:x')
 
     def test_send_key_excludes_active_window(self):
         windows = [Window(1, 11), Window(2, 11)]
@@ -796,6 +1025,143 @@ class TestRemoteControl(BaseTest):
                             mock.assert_called_once_with(*keys)
                         else:
                             mock.assert_not_called()
+
+    def test_send_text_bracketed_paste(self):
+        import base64
+
+        cmd = command_for_name('send-text')
+
+        class PasteWindow(Window):
+            def __init__(self, id: int, in_bracketed_paste_mode: bool):
+                super().__init__(id, 11)
+                self.screen = Mock(in_bracketed_paste_mode=in_bracketed_paste_mode)
+                self.encoded_key = Mock(return_value=b'key')
+                self.written: list[bytes] = []
+
+            def write_to_child(self, data: bytes) -> None:
+                self.written.append(data)
+
+        def send(bracketed_paste: str, *modes: bool, data: str = 'text:hi') -> list[list[bytes]]:
+            windows = [PasteWindow(i + 1, mode) for i, mode in enumerate(modes)]
+            payload = {'match': 'all', 'data': data, 'bracketed_paste': bracketed_paste}
+            cmd.response_from_kitty(Boss(cast(list[Window], windows)), None, PayloadGetter(cmd, payload))
+            return [w.written for w in windows]
+
+        pasted = b'\x1b[200~hi\x1b[201~'
+        # every window gets the text wrapped exactly once
+        self.ae(send('enable', True, True, True), [[pasted]] * 3)
+        self.ae(send('enable', False, False), [[pasted]] * 2)
+        # auto only wraps for windows that have turned on bracketed paste mode
+        self.ae(send('auto', True, False, True), [[pasted], [b'hi'], [pasted]])
+        self.ae(send('auto', False, True, False), [[b'hi'], [pasted], [b'hi']])
+        self.ae(send('disable', True, False), [[b'hi'], [b'hi']])
+        # empty data is not turned into an empty paste
+        self.ae(send('enable', True, False, data='base64:'), [[b'']] * 2)
+        # the bracketed paste end sequence is removed from the pasted text
+        self.ae(send('enable', True, True, data='text:a\x1b[201~b'), [[b'\x1b[200~ab\x1b[201~']] * 2)
+        # key events are never wrapped
+        key = 'kitty-key:' + base64.standard_b64encode(b'\x1b[97u').decode()
+        self.ae(send('enable', True, True, data=key), [[b'key']] * 2)
+
+    def test_send_text_single_paste(self):
+        from base64 import standard_b64decode, standard_b64encode
+
+        from kitty.boss import Boss as KittyBoss
+        from kitty.rc.base import StreamError, parse_subcommand_cli
+        from kitty.remote_control import abort_active_streams_from, active_streams, handle_cmd, parse_rc_args
+
+        self.set_options()
+        cmd = command_for_name('send-text')
+        buffers = cmd.stream_in_flight.buffers
+        written: list[bytes] = []
+        window = Mock(id=1, screen=Mock(in_bracketed_paste_mode=True), write_to_child=written.append)
+        boss = cast(KittyBoss, Boss([window]))
+
+        def cleanup() -> None:
+            for peer_id in (7, 8):
+                abort_active_streams_from(peer_id=peer_id)
+            cmd.failed_pastes.clear()
+
+        self.addCleanup(cleanup)
+
+        def send(data: bytes, stream_id: str = '', peer_id: int = 7) -> None:
+            payload = {'match': 'all', 'data': 'base64:' + standard_b64encode(data).decode(), 'bracketed_paste': 'auto'}
+            if stream_id:
+                payload['stream_id'] = stream_id
+            handle_cmd(boss, None, {'cmd': 'send-text', 'version': [0, 26, 0], 'payload': payload, 'no_response': True}, peer_id, None)
+
+        # interleaved pastes are each written once, sanitized as a whole, with
+        # neither characters nor end sequences split between chunks mattering
+        send(b'a\x1b[20', 'a')
+        send(b'b\xc3', 'b', 8)
+        send(b'1~c', 'a')
+        send(b'\xa9', 'b', 8)
+        self.ae(written, [])
+        send(b'', 'a')
+        send(b'', 'b', 8)
+        self.ae(written, [b'\x1b[200~ac\x1b[201~', b'\x1b[200~b\xc3\xa9\x1b[201~'])
+        self.ae(buffers, {})
+        self.assertNotIn('a', active_streams)
+
+        # data from a sender that goes away is discarded
+        written.clear()
+        send(b'x', 'gone')
+        abort_active_streams_from(peer_id=7)
+        self.ae(buffers, {})
+
+        # a paste that is too large is not partially delivered
+        with patch.object(type(cmd.stream_in_flight), 'max_stream_data', 4):
+            send(b'1234', 'big')
+            with self.assertRaises(StreamError):
+                handle_cmd(boss, None, {'cmd': 'send-text', 'version': [0, 26, 0], 'payload': {'data': 'text:5', 'stream_id': 'big'}}, 7, None)
+            send(b'tail', 'big')
+            send(b'', 'big')
+        self.ae(written, [])
+        self.ae(buffers, {})
+        self.assertNotIn('big', active_streams)
+
+        # the client only uses a stream when the data needs more than one command
+        def payloads(*args: str) -> list[tuple[str, bytes]]:
+            opts, items = parse_subcommand_cli(cmd, ['send-text', *args])
+            return [(x.get('stream_id', ''), standard_b64decode(x['data'].partition(':')[2])) for x in cmd.message_to_kitty(global_opts, opts, items)]
+
+        global_opts = parse_rc_args(['@'])[0]
+        self.ae(payloads('--bracketed-paste=enable', 'hi'), [('', b'hi')])
+        chunked = payloads('--bracketed-paste=enable', 'x' * 1500)
+        sid = chunked[0][0]
+        self.assertTrue(sid)
+        self.ae(chunked, [(sid, b'x' * 1024), (sid, b'x' * 476), (sid, b'')])
+        self.ae(payloads('x' * 1500), [('', b'x' * 1024), ('', b'x' * 476)])
+
+    def test_new_window_options(self):
+        from kitty.rc.base import parse_subcommand_cli
+        from kitty.remote_control import parse_rc_args
+
+        cmd = command_for_name('new-window')
+
+        def launched(payload: dict[str, Any]) -> tuple[Any, ...]:
+            calls = []
+            with patch('kitty.rc.launch.do_launch', lambda boss, opts, args, **kw: calls.append((opts, args))):
+                cmd.response_from_kitty(Mock(active_tab=None), None, PayloadGetter(cmd, payload))
+            opts, args = calls[0]
+            return opts.type, opts.window_title, opts.tab_title, opts.cwd, args
+
+        def from_mapping(*args: str) -> dict[str, Any]:
+            opts, items = parse_subcommand_cli(cmd, ['new-window'] + list(args))
+            return cast(dict[str, Any], cmd.message_to_kitty(parse_rc_args([])[0], opts, items))
+
+        # what kitten @ new-window sends
+        self.ae(launched({'args': ['mutt'], 'title': 'Email', 'window_type': 'kitty'}), ('window', 'Email', None, None, ['mutt']))
+        self.ae(
+            launched({'args': [], 'title': 'W', 'cwd': '/tmp', 'window_type': 'kitty', 'new_tab': True, 'tab_title': 'T'}),
+            ('tab', 'W', 'T', '/tmp', []),
+        )
+        self.ae(launched({'window_type': 'os'}), ('os-window', None, None, None, []))
+        self.ae(launched({'window_type': 'os', 'new_tab': True}), ('tab', None, None, None, []))
+        # remote_control mappings
+        self.ae(launched(from_mapping('--title', 'Email', 'mutt')), ('window', 'Email', None, None, ['mutt']))
+        self.ae(launched(from_mapping('--new-tab', '--tab-title', 'T', '--title', 'W')), ('tab', 'W', 'T', None, []))
+        self.ae(launched(from_mapping('--window-type', 'os')), ('os-window', None, None, None, []))
 
     def test_set_colors_transparent_background_colors(self):
         from kitty.fast_data_types import Color
@@ -884,15 +1250,284 @@ os._exit(0)
 """
 
 
+# Common to the tests below, which run in their own process as they need a ChildMonitor
+DOMAIN_CONNECTION_PRELUDE = """
+import array, os, signal, socket, sys, time
+from kitty.fast_data_types import ChildMonitor, Screen, close_connection_to_domain, send_message_to_domain, set_boss
+
+events = []
+class Boss:
+    def domain_message_received(self, peer_id, data): events.append((peer_id, data))
+    def domain_connection_closed(self, peer_id): events.append((peer_id, None))
+    def peer_message_received(self, *a): raise AssertionError('domain message sent to the wrong handler')
+set_boss(Boss())
+deaths = []
+cm = ChildMonitor(lambda *a: deaths.append(a), None)
+r, w = os.pipe()
+cm.set_wakeup_fd(w)
+
+def frame(data):
+    return len(data).to_bytes(4, 'big') + data
+
+def wait_for(cond, what):
+    deadline = time.monotonic() + 10
+    while not cond():
+        cm.parse_input_once()
+        assert time.monotonic() < deadline, f'timed out waiting for {what}: {len(events)=} {deaths=}'
+        time.sleep(0.001)
+
+def recv_exactly(s, n):
+    data, fds = b'', []
+    while len(data) < n:
+        chunk, anc, _, _ = s.recvmsg(min(n - len(data), 1024 * 1024), socket.CMSG_SPACE(64))
+        assert chunk, 'unexpected end of stream'
+        for level, kind, cdata in anc:
+            assert (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+            fds.extend(array.array('i', cdata))
+        data += chunk
+    return data, fds
+
+def recv_frame(s):
+    header, fds = recv_exactly(s, 4)
+    data, more = recv_exactly(s, int.from_bytes(header, 'big'))
+    assert not more, 'fds must arrive with the first byte of a message'
+    return data, fds
+
+def domain():
+    a, b = socket.socketpair()
+    b.settimeout(10)
+    return cm.inject_peer(a.detach(), True), b
+"""
+
+DOMAIN_CONNECTION_MESSAGES = """
+pid, s = domain()
+# several messages at once, one in pieces and one larger than allowed for remote control
+s.sendall(frame(b'one') + frame(b'two') + frame(b'three')[:5])
+wait_for(lambda: len(events) == 2, 'first messages')
+big = os.urandom(512 * 1024)
+s.sendall(frame(b'three')[5:] + frame(big))
+wait_for(lambda: len(events) == 4, 'remaining messages')
+assert events == [(pid, b'one'), (pid, b'two'), (pid, b'three'), (pid, big)]
+
+# fds are sent along with the right message, even when a lot of data is queued
+del events[:]
+pipes = [os.pipe() for i in range(3)]
+assert send_message_to_domain(pid, big)
+assert send_message_to_domain(pid, b'with-0', pipes[0][1])
+assert send_message_to_domain(pid, b'with-1', pipes[1][1])
+assert send_message_to_domain(pid, b'none')
+assert send_message_to_domain(pid, b'with-2', pipes[2][1])
+assert recv_frame(s) == (big, [])
+for i, msg in enumerate((b'with-0', b'with-1', b'none', b'with-2')):
+    data, received = recv_frame(s)
+    assert data == msg, data
+    assert len(received) == (0 if msg == b'none' else 1), (msg, received)
+    if received:
+        os.write(received[0], msg)
+        os.close(received[0])
+        pr = pipes[int(msg[-1:])][0]
+        assert os.read(pr, 100) == msg
+        # there is an end of file only if the fd that was sent has been closed on our side
+        signal.alarm(10)
+        assert os.read(pr, 100) == b''
+        signal.alarm(0)
+
+# everything sent before the connection is closed must be received
+assert send_message_to_domain(pid, big)
+assert close_connection_to_domain(pid)
+assert not send_message_to_domain(pid, b'too late', os.dup(r))
+assert recv_frame(s) == (big, [])
+assert s.recv(1) == b''
+wait_for(lambda: events, 'close notification')
+assert events == [(pid, None)]
+assert not close_connection_to_domain(pid)
+
+# failing to send a message closes the connection, as the daemon will never get it
+del events[:]
+pid, s = domain()
+assert send_message_to_domain(pid, b'bad', 9999)
+wait_for(lambda: events, 'close notification after a write failure')
+assert events == [(pid, None)]
+assert s.recv(1) == b''
+
+# the daemon is gone while messages are being sent to it, which is not logged as an error
+del events[:]
+pid, s = domain()
+assert send_message_to_domain(pid, big)
+s.close()
+wait_for(lambda: events, 'close notification after losing the connection')
+assert events == [(pid, None)]
+
+# messages from a daemon that goes away are received, before the notification
+del events[:]
+pid, s = domain()
+s.sendall(frame(b'bye'))
+s.close()
+wait_for(lambda: len(events) == 2, 'closed connection')
+assert events == [(pid, b'bye'), (pid, None)]
+
+# nonsense closes the connection
+del events[:]
+pid, s = domain()
+s.sendall(b'\\xff' * 16)
+wait_for(lambda: events, 'invalid message')
+assert events == [(pid, None)]
+print('ok', flush=True)
+os._exit(0)
+"""
+
+DOMAIN_WINDOWS = """
+# our process group must not be sent a signal when a window without a process is closed
+signal.signal(signal.SIGHUP, lambda *a: os._exit(11))
+
+def window(wid, screen=None):
+    a, b = socket.socketpair()
+    a.setblocking(False)
+    b.settimeout(10)
+    screen = screen or Screen(None, 5, 20)
+    cm.add_child(wid, 0, a.detach(), screen)
+    return screen, b
+
+screen, s = window(1)
+# the I/O thread does not know about the window yet
+assert cm.needs_write(1, b'early')
+cm.start()
+assert recv_exactly(s, 5)[0] == b'early'
+s.sendall(b'hello')
+wait_for(lambda: str(screen.line(0)) == 'hello', 'output')
+assert cm.needs_write(1, b'typed')
+assert recv_exactly(s, 5)[0] == b'typed'
+cm.resize_pty(1, 10, 10, 100, 100)
+# output sent before the daemon goes away is not lost
+s.sendall(b' world')
+s.close()
+wait_for(lambda: deaths, 'disconnect')
+assert deaths == [(1, False, 0, False)], deaths
+assert str(screen.line(0)) == 'hello world'
+
+# input that could not be sent before disconnecting is not sent after reconnecting
+del deaths[:]
+s = window(1, screen)[1]
+assert cm.needs_write(1, b'x' * (4 * 1024 * 1024))
+assert recv_exactly(s, 1)[0] == b'x'
+s.close()
+wait_for(lambda: deaths, 'second disconnect')
+s = window(1, screen)[1]
+assert cm.needs_write(1, b'new')
+assert recv_exactly(s, 3)[0] == b'new'
+del deaths[:]
+s.close()
+wait_for(lambda: deaths, 'third disconnect')
+
+# the same window can be connected again, closing it must wake the main loop
+del deaths[:]
+screen, s = window(1)
+s.sendall(b'again')
+wait_for(lambda: str(screen.line(0)) == 'again', 'output after reconnecting')
+time.sleep(0.05)
+cm.parse_input_once()
+os.set_blocking(r, False)
+try:
+    while os.read(r, 4096): pass
+except BlockingIOError:
+    pass
+os.set_blocking(r, True)
+assert cm.mark_for_close(1)
+signal.alarm(10)
+os.read(r, 1)
+signal.alarm(0)
+wait_for(lambda: deaths, 'close')
+assert deaths == [(1, False, 0, True)], deaths
+assert s.recv(1) == b''
+s.close()
+
+# windows closed immediately, which can be before the I/O thread knows about them
+for i in range(200):
+    del deaths[:]
+    s = window(2)[1]
+    assert cm.mark_for_close(2)
+    wait_for(lambda: deaths, 'window to be closed immediately')
+    assert deaths == [(2, False, 0, True)], deaths
+    s.close()
+
+# requests made just before quitting are sent
+pid, s = domain()
+big = os.urandom(1024 * 1024)
+assert send_message_to_domain(pid, big)
+# read in another process as shutdown_monitor() does not release the GIL. The
+# child only reads, so it is safe to fork, even though the I/O thread is running.
+# It reports over a pipe as the I/O thread can reap it.
+result_r, result_w = os.pipe()
+import warnings
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore', DeprecationWarning)
+    child = os.fork()
+if child == 0:
+    os.write(result_w, b'y' if recv_frame(s) == (big, []) else b'n')
+    os._exit(0)
+os.close(result_w)
+cm.shutdown_monitor()
+assert os.read(result_r, 1) == b'y'
+print('ok', flush=True)
+os._exit(0)
+"""
+
+
+MONITOR_EXITED_PROCESS = """
+import os, subprocess, time
+from kitty.fast_data_types import ChildMonitor, monitor_pid, report_reaped_pids, set_boss
+
+deaths = []
+class Boss:
+    def on_monitored_pid_death(self, pid, status): deaths.append((pid, os.waitstatus_to_exitcode(status)))
+set_boss(Boss())
+cm = ChildMonitor(lambda *a: None, None)
+r, w = os.pipe()
+cm.set_wakeup_fd(w)
+cm.start()
+p = subprocess.Popen(['/bin/sh', '-c', 'exit 3'])
+deadline = time.monotonic() + 10
+while True:
+    try:
+        os.kill(p.pid, 0)
+    except ProcessLookupError:
+        break  # reaped by the I/O thread
+    assert time.monotonic() < deadline, 'not reaped'
+    time.sleep(0.001)
+monitor_pid(p.pid)
+while not deaths:
+    report_reaped_pids()
+    assert time.monotonic() < deadline, 'death not reported'
+    time.sleep(0.001)
+assert deaths == [(p.pid, 3)], deaths
+print('ok', flush=True)
+os._exit(0)
+"""
+
+
 class TestTalkThread(BaseTest):
-    def test_talk_thread_not_blocked_by_stalled_peer(self):
-        p = subprocess.run([kitty_exe(), '+runpy', TALK_THREAD_STALLED_PEER], capture_output=True, text=True, timeout=30)
+    def run_script(self, script, *args):
+        # runpy executes code inside a function, so functions in it cannot see its
+        # globals, and kitty disables assert statements by default
+        code = f'exec(compile({script!r}, "talk-thread-test", "exec", optimize=0), {{}})'
+        p = subprocess.run([kitty_exe(), '+runpy', code, *args], capture_output=True, text=True, timeout=30, start_new_session=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('ok', p.stdout, p.stderr)
+        return p.stderr
+
+    def test_domain_connection(self):
+        self.assertIn('Invalid message size', self.run_script(DOMAIN_CONNECTION_PRELUDE + DOMAIN_CONNECTION_MESSAGES))
+
+    def test_monitor_pid_of_exited_process(self):
+        self.run_script(MONITOR_EXITED_PROCESS)
+
+    def test_domain_windows(self):
+        self.assertEqual('', self.run_script(DOMAIN_CONNECTION_PRELUDE + DOMAIN_WINDOWS))
+
+    def test_talk_thread_not_blocked_by_stalled_peer(self):
+        self.run_script(TALK_THREAD_STALLED_PEER)
 
     def test_talk_thread_survives_accept_errors(self):
         with tempfile.TemporaryDirectory() as tdir:
-            p = subprocess.run([kitty_exe(), '+runpy', TALK_THREAD_SURVIVES_ACCEPT_ERROR, os.path.join(tdir, 's')], capture_output=True, text=True, timeout=30)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn('ok', p.stdout, p.stderr)
-        self.assertEqual(p.stderr.count('accept() on talk socket failed'), 1, p.stderr)
+            stderr = self.run_script(TALK_THREAD_SURVIVES_ACCEPT_ERROR, os.path.join(tdir, 's'))
+        self.assertEqual(stderr.count('accept() on talk socket failed'), 1, stderr)

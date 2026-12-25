@@ -19,6 +19,7 @@ from .utils import cmdline_for_hold, is_same_executable, log_error, resolved_she
 
 if TYPE_CHECKING:
     from .launch_wrapper import LaunchRequest
+    from .scrollback_pager import StdinStream
     from .window import CwdRequest
 
 
@@ -460,20 +461,40 @@ class KittyWrapper(NamedTuple):
 child_counter = count()
 
 
-class Child:
-    child_fd: int | None = None
+class PreparedCommand(NamedTuple):
+    """What to actually run for the command of a window"""
+
+    exe: str
+    argv: tuple[str, ...]
+    env: tuple[str, ...]
+    cwd: str
+    pass_fds: tuple[int, ...]
+    # An environment variable to which the pid of the process must be appended
+    env_with_pid: str | None
+
+
+class BaseChild:
+    """The program running in a window. This class works out what to run,
+    sub-classes run it and provide information about the running program."""
+
+    # Only ever the pid of a child process of this kitty process, as it is
+    # waited for. The other pids below are for information, they can be from
+    # another computer, so do not send signals to them or read their data.
     pid: int | None = None
-    initial_termios_state: list[Any] | None = None
-    forked = False
+    # The group in the domain the program is in, if any
+    domain_group: str = ''
+    # Set if the program is known to have ended before its window is closed
+    wait_status: int | None = None
     # Wrapper processes kitty itself inserted around the command, outermost first
     kitty_wrappers: tuple[KittyWrapper, ...] = ()
-    resolved_root_pid: int | None = None
+    # Whether the window is of no use once kitty quits, so that it is not saved in session files
+    is_temporary: bool = False
 
     def __init__(
         self,
         argv: Sequence[str],
         cwd: str,
-        stdin: bytes | None = None,
+        stdin: 'bytes | StdinStream | None' = None,
         env: dict[str, str] | None = None,
         cwd_from: Optional['CwdRequest'] = None,
         is_clone_launch: str = '',
@@ -490,7 +511,7 @@ class Child:
         self.is_clone_launch = is_clone_launch
         self.launch_request = launch_request
         self.id = next(child_counter)
-        # Used to cache the root pid, see root_pid
+        # Used to cache the root pid, see Child.root_pid
         self.wrapper_children: dict[int, int] = {}
         self.wrappers_seen: set[int] = set()
         self.add_listen_on_env_var = add_listen_on_env_var
@@ -499,6 +520,7 @@ class Child:
         self.remote_control_fd = remote_control_fd
         # The pipe with the token for launch --hold --wait-for-child-to-exit, see launch()
         self.process_exit_token_fd = process_exit_token_fd
+        self.cwd_from = cwd_from
         if cwd_from:
             try:
                 cwd = cwd_from.modify_argv_for_launch_with_cwd(self.argv, env, hold_after_ssh=hold_after_ssh) or cwd
@@ -578,6 +600,9 @@ class Child:
         else:
             env.pop('KITTY_LISTEN_ON', None)
         env.pop('KITTY_STDIO_FORWARDED', None)
+        # Set when kitty itself is run in a window belonging to a domain
+        for k in ('KITTY_DOMAIN', 'KITTY_DOMAIN_WINDOW', 'KITTY_DOMAIN_PID'):
+            env.pop(k, None)
         if self.cwd:
             # needed in case cwd is a symlink, in which case shells
             # can use it to display the current directory name rather
@@ -624,24 +649,10 @@ class Child:
                     must_run_startup_command_via_kitten = True  # unknown shell
         return env, must_run_startup_command_via_kitten
 
-    def fork(self) -> int | None:
-        if self.forked:
-            return None
+    def prepare_command(self) -> PreparedCommand:
+        """Must be called only once, as it modifies this object and runs the launch wrapper of the user"""
         opts = fast_data_types.get_options()
-        self.forked = True
-        master, slave = openpty()
-        stdin, self.stdin = self.stdin, None
-        ready_read_fd, ready_write_fd = os.pipe()
-        os.set_inheritable(ready_write_fd, False)
-        os.set_inheritable(ready_read_fd, True)
-        if stdin is not None:
-            stdin_read_fd, stdin_write_fd = os.pipe()
-            os.set_inheritable(stdin_write_fd, False)
-            os.set_inheritable(stdin_read_fd, True)
-        else:
-            stdin_read_fd = stdin_write_fd = -1
         self.final_env, must_run_startup_command_via_kitten = self.get_final_env()
-        self.initial_termios_state = termios.tcgetattr(master)
         argv = list(self.argv)
         kitty_wrappers: list[KittyWrapper] = []
         login_argv: list[str] = []
@@ -746,30 +757,206 @@ class Child:
                 pass_fds += (self.process_exit_token_fd,)
                 env_with_pid = f'{PROCESS_EXIT_TOKEN_FD_ENV_VAR}={self.process_exit_token_fd}:{st.st_dev}:{st.st_ino}:'
         self.kitty_wrappers = tuple(kitty_wrappers)
-        env = tuple(env_items)
-        pid = fast_data_types.spawn(
-            final_exe,
-            cwd,
-            tuple(argv),
-            env,
-            master,
-            slave,
-            stdin_read_fd,
-            stdin_write_fd,
-            ready_read_fd,
-            ready_write_fd,
-            tuple(handled_signals),
-            kitten_exe(),
-            opts.forward_stdio,
-            pass_fds,
-            env_with_pid,
-        )
+        return PreparedCommand(final_exe, tuple(argv), tuple(env_items), cwd, pass_fds, env_with_pid)
+
+    @property
+    def domain_address(self) -> str:
+        """The domain whose daemon runs the program, so that it keeps running when the OS window is closed or kitty quits"""
+        return ''
+
+    @property
+    def remote_domain(self) -> str:
+        """The domain, if it is on another computer. Paths, pids, etc. are then those of that computer."""
+        return ''
+
+    @property
+    def uid_in_domain(self) -> str:
+        """The uid of the window in the domain, if the domain has it"""
+        return ''
+
+    @property
+    def ssh_request_id(self) -> str:
+        """Identifies this window to the ssh kitten running in it, if it cannot be identified by its window id"""
+        return ''
+
+    @property
+    def has_ended(self) -> bool:
+        """Whether the window is only showing the output of a program that has ended"""
+        return False
+
+    # The methods below are implemented by sub-classes
+
+    def fork(self) -> int | None:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    def add_to_monitor(self, monitor: fast_data_types.ChildMonitor, window_id: int, screen: fast_data_types.Screen) -> None:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    def resize(self, monitor: fast_data_types.ChildMonitor, window_id: int, size: tuple[int, int, int, int]) -> None:
+        """size is: lines, columns, width in pixels, height in pixels"""
+        raise NotImplementedError('Sub-classes must implement this')
+
+    def mark_terminal_ready(self) -> None:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    def notify_on_exit(self, callback: Callable[[int, Exception | None], None]) -> None:
+        """Call callback with the wait status when the program exits. Must be called after fork()."""
+        raise NotImplementedError('Sub-classes must implement this')
+
+    @property
+    def is_read_only(self) -> bool:
+        """Whether the window only shows what a program does in another kitty"""
+        return False
+
+    def on_key_while_read_only(self, ev: fast_data_types.KeyEvent) -> None:
+        """Keys are not sent to the program when is_read_only is set"""
+
+    @property
+    def is_disconnected(self) -> bool:
+        """Whether the window currently has no connection to a program that is not run by this process"""
+        return False
+
+    def on_io_ended(self) -> bool:
+        """Called when nothing more can be read from the program. Return True to keep the window."""
+        return False
+
+    def on_key_while_disconnected(self, ev: fast_data_types.KeyEvent) -> None:
+        pass
+
+    def on_close_requested(self) -> None:
+        """Called when the window was closed, but not when its OS window was closed or kitty is quitting"""
+
+    def on_window_destroyed(self) -> None:
+        pass
+
+    def signal_foreground_process(self, *signals: int) -> None:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    def cmdline_of_pid(self, pid: int) -> list[str]:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    @property
+    def root_pid(self) -> int | None:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    def get_pid_for_cwd(self, oldest: bool = False) -> int | None:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    @property
+    def pid_for_cwd(self) -> int | None:
+        return self.get_pid_for_cwd()
+
+    @property
+    def cmdline(self) -> list[str]:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    @property
+    def current_cwd(self) -> str | None:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    @property
+    def environ(self) -> dict[str, str]:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    @property
+    def foreground_processes(self) -> list[ProcessDesc]:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    @property
+    def background_processes(self) -> list[ProcessDesc]:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    @property
+    def foreground_cmdline(self) -> list[str]:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    @property
+    def foreground_environ(self) -> dict[str, str]:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    def get_foreground_cwd(self, oldest: bool = False) -> str | None:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    def get_foreground_exe(self, oldest: bool = False) -> str | None:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    @property
+    def foreground_cwd(self) -> str | None:
+        return self.get_foreground_cwd()
+
+    def send_signal_for_key(self, key_num: bytes) -> bool:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    def reset_termios_state(self) -> None:
+        raise NotImplementedError('Sub-classes must implement this')
+
+    def get_memory_used_by_child(self) -> int:
+        """In bytes, negative if unknown"""
+        raise NotImplementedError('Sub-classes must implement this')
+
+
+class Child(BaseChild):
+    """A program run by this kitty process in a pty"""
+
+    child_fd: int | None = None
+    initial_termios_state: list[Any] | None = None
+    forked = False
+    resolved_root_pid: int | None = None
+    terminal_ready_fd: int = -1
+
+    def fork(self) -> int | None:
+        if self.forked:
+            return None
+        opts = fast_data_types.get_options()
+        self.forked = True
+        cmd = self.prepare_command()
+        stdin, self.stdin = self.stdin, None
+        fds: list[int] = []
+        try:
+            fds.extend(openpty())
+            fds.extend(os.pipe())
+            if stdin is not None:
+                fds.extend(os.pipe())
+            master, slave, ready_read_fd, ready_write_fd = fds[:4]
+            os.set_inheritable(ready_write_fd, False)
+            os.set_inheritable(ready_read_fd, True)
+            if stdin is not None:
+                stdin_read_fd, stdin_write_fd = fds[4:]
+                os.set_inheritable(stdin_write_fd, False)
+                os.set_inheritable(stdin_read_fd, True)
+            else:
+                stdin_read_fd = stdin_write_fd = -1
+            self.initial_termios_state = termios.tcgetattr(master)
+            pid = fast_data_types.spawn(
+                cmd.exe,
+                cmd.cwd,
+                cmd.argv,
+                cmd.env,
+                master,
+                slave,
+                stdin_read_fd,
+                stdin_write_fd,
+                ready_read_fd,
+                ready_write_fd,
+                tuple(handled_signals),
+                kitten_exe(),
+                opts.forward_stdio,
+                cmd.pass_fds,
+                cmd.env_with_pid,
+            )
+        except BaseException:
+            for fd in fds:
+                os.close(fd)
+            raise
         os.close(slave)
         self.pid = pid
         self.child_fd = master
         if stdin is not None:
             os.close(stdin_read_fd)
-            fast_data_types.thread_write(stdin_write_fd, stdin)
+            if isinstance(stdin, bytes):
+                fast_data_types.thread_write(stdin_write_fd, stdin)
+            else:
+                stdin.start(stdin_write_fd)
         os.close(ready_read_fd)
         self.terminal_ready_fd = ready_write_fd
         if self.child_fd is not None:
@@ -785,10 +972,27 @@ class Child:
         return pid
 
     def __del__(self) -> None:
-        fd = getattr(self, 'terminal_ready_fd', -1)
-        if fd > -1:
-            os.close(fd)
+        if self.terminal_ready_fd > -1:
+            os.close(self.terminal_ready_fd)
         self.terminal_ready_fd = -1
+
+    def notify_on_exit(self, callback: Callable[[int, Exception | None], None]) -> None:
+        if self.pid is None:
+            raise RuntimeError('Cannot wait for a program that has not been started')
+        fast_data_types.get_boss().monitor_pid(self.pid, callback)
+
+    def signal_foreground_process(self, *signals: int) -> None:
+        pid = self.pid_for_cwd
+        if pid is not None:
+            for sig in signals:
+                os.kill(pid, sig)
+
+    def add_to_monitor(self, monitor: fast_data_types.ChildMonitor, window_id: int, screen: fast_data_types.Screen) -> None:
+        assert self.pid is not None and self.child_fd is not None
+        monitor.add_child(window_id, self.pid, self.child_fd, screen)
+
+    def resize(self, monitor: fast_data_types.ChildMonitor, window_id: int, size: tuple[int, int, int, int]) -> None:
+        monitor.resize_pty(window_id, *size)
 
     def mark_terminal_ready(self) -> None:
         os.close(self.terminal_ready_fd)
@@ -978,10 +1182,6 @@ class Child:
                 return min(foreground_processes) if oldest else max(foreground_processes)
         return self.root_pid
 
-    @property
-    def pid_for_cwd(self) -> int | None:
-        return self.get_pid_for_cwd()
-
     def get_foreground_cwd(self, oldest: bool = False) -> str | None:
         with suppress(Exception):
             pid = self.get_pid_for_cwd(oldest)
@@ -997,10 +1197,6 @@ class Child:
                 if c:
                     return c[0]
         return None
-
-    @property
-    def foreground_cwd(self) -> str | None:
-        return self.get_foreground_cwd()
 
     @property
     def foreground_environ(self) -> dict[str, str]:

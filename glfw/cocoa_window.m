@@ -625,6 +625,13 @@ static void _glfwUpdateNotchCover(_GLFWwindow *);
 
 static void flush_focus_loss_text(_GLFWwindow *window);
 
+static void make_window_fullscreen_after_show(unsigned long long timer_id, void *data);
+
+static void
+report_fullscreen_change(_GLFWwindow *w, bool is_fullscreen) {
+    if (w->ns.fullscreenChangedCallback) w->ns.fullscreenChangedCallback((GLFWwindow *)w, is_fullscreen);
+}
+
 @implementation GLFWWindowDelegate
 
 - (instancetype)initWithGlfwWindow:(_GLFWwindow *)initWindow {
@@ -797,8 +804,27 @@ static void flush_focus_loss_text(_GLFWwindow *window);
 
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
     (void)notification;
-    if (window) window->ns.in_fullscreen_transition = false;
+    if (window) {
+        window->ns.in_fullscreen_transition = false;
+        window->ns.fullscreen_after_show_retries = 0;
+        window->ns.fullscreen_after_show_pending = false;
+        report_fullscreen_change(window, true);
+    }
     [self performSelector:@selector(request_delayed_cursor_update:) withObject:nil afterDelay:0.3];
+}
+
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)nswindow {
+    (void)nswindow;
+    if (!window) return;
+    window->ns.in_fullscreen_transition = false;
+    update_titlebar_button_visibility_after_fullscreen_transition(window, false, false);
+    report_fullscreen_change(window, false);
+    // macOS refuses to make a window fullscreen while it is switching spaces,
+    // for example, when kitty is activated by clicking its dock icon, so try again.
+    if (window->ns.fullscreen_after_show_retries) {
+        window->ns.fullscreen_after_show_retries--;
+        _glfwPlatformAddTimer(ms_to_monotonic_t(250ll), false, make_window_fullscreen_after_show, (void *)(uintptr_t)(window->id), NULL);
+    } else window->ns.fullscreen_after_show_pending = false;
 }
 
 - (void)windowWillExitFullScreen:(NSNotification *)notification {
@@ -806,10 +832,20 @@ static void flush_focus_loss_text(_GLFWwindow *window);
     if (window) window->ns.in_fullscreen_transition = true;
 }
 
+- (void)windowDidFailToExitFullScreen:(NSWindow *)nswindow {
+    (void)nswindow;
+    if (!window) return;
+    window->ns.in_fullscreen_transition = false;
+    update_titlebar_button_visibility_after_fullscreen_transition(window, false, true);
+    report_fullscreen_change(window, true);
+}
+
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     (void)notification;
     if (window) {
         window->ns.in_fullscreen_transition = false;
+        window->ns.fullscreen_after_show_pending = false;
+        report_fullscreen_change(window, false);
         if (window->ns.in_traditional_fullscreen) {
             // macOS finished its Cocoa exit (cleared NSWindowStyleMaskFullScreen).
             // Defer restoration to the next run loop iteration because calling
@@ -3902,8 +3938,12 @@ make_window_fullscreen_after_show(unsigned long long timer_id, void *data) {
     unsigned long long window_id = (uintptr_t)data;
     for (_GLFWwindow *w = _glfw.windowListHead; w; w = w->next) {
         if (w->id == window_id) {
+            // the window was made fullscreen and then not fullscreen while waiting
+            if (!w->ns.fullscreen_after_show_pending) break;
             NSWindow *window = w->ns.object;
-            [window toggleFullScreen:nil];
+            // When another window is already fullscreen macOS can make the new
+            // window fullscreen by itself, dont toggle it back out of fullscreen.
+            if (!([window styleMask] & NSWindowStyleMaskFullScreen)) [window toggleFullScreen:nil];
             update_titlebar_button_visibility_after_fullscreen_transition(w, false, true);
             break;
         }
@@ -4003,6 +4043,8 @@ _glfwPlatformToggleFullscreen(_GLFWwindow *w, unsigned int flags) {
             // Bug in Apple's fullscreen implementation causes fullscreen to
             // not work before window is shown (at creation) if another window
             // is already fullscreen. Le sigh. https://github.com/kovidgoyal/kitty/issues/7448
+            w->ns.fullscreen_after_show_retries = 8;
+            w->ns.fullscreen_after_show_pending = true;
             _glfwPlatformAddTimer(0, false, make_window_fullscreen_after_show, (void *)(uintptr_t)(w->id), NULL);
             return made_fullscreen;
         }
@@ -4269,6 +4311,22 @@ glfwSetCocoaTextInputFilter(GLFWwindow *handle, GLFWcocoatextinputfilterfun call
     _GLFW_REQUIRE_INIT_OR_RETURN(nil);
     GLFWcocoatextinputfilterfun previous = window->ns.textInputFilterCallback;
     window->ns.textInputFilterCallback = callback;
+    return previous;
+}
+
+GLFWAPI bool
+glfwCocoaIsFullscreenPending(GLFWwindow *handle) {
+    _GLFWwindow *window = (_GLFWwindow *)handle;
+    _GLFW_REQUIRE_INIT_OR_RETURN(false);
+    return window->ns.fullscreen_after_show_pending;
+}
+
+GLFWAPI GLFWcocoafullscreenchangedfun
+glfwSetCocoaFullscreenChangedCallback(GLFWwindow *handle, GLFWcocoafullscreenchangedfun callback) {
+    _GLFWwindow *window = (_GLFWwindow *)handle;
+    _GLFW_REQUIRE_INIT_OR_RETURN(nil);
+    GLFWcocoafullscreenchangedfun previous = window->ns.fullscreenChangedCallback;
+    window->ns.fullscreenChangedCallback = callback;
     return previous;
 }
 

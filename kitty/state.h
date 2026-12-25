@@ -26,7 +26,7 @@
     if (global_state.debug_font_fallback) { timed_debug_print(__VA_ARGS__); }
 
 typedef enum { LEFT_EDGE = 1, TOP_EDGE = 2, RIGHT_EDGE = 4, BOTTOM_EDGE = 8 } Edge;
-typedef enum { REPEAT_MIRROR, REPEAT_CLAMP, REPEAT_DEFAULT } RepeatStrategy;
+typedef enum { REPEAT_MIRROR, REPEAT_CLAMP, REPEAT_CLAMP_TO_EDGE, REPEAT_DEFAULT } RepeatStrategy;
 typedef enum { WINDOW_NORMAL, WINDOW_FULLSCREEN, WINDOW_MAXIMIZED, WINDOW_MINIMIZED, WINDOW_HIDDEN } WindowState;
 
 typedef struct UrlPrefix {
@@ -242,7 +242,18 @@ typedef struct WindowRenderData {
     ssize_t vao_idx;
     WindowGeometry geometry;
     Screen *screen;
+    // When enabled, the screen can be larger than the geometry, in which case
+    // only a part of it, that has the cursor, is shown. x and y are the pixels
+    // of the screen to the left of and above that part, see update_crop().
+    struct {
+        bool enabled;
+        unsigned x, y;
+        // The first shown cell, when not scrolled back
+        unsigned column, line;
+    } crop;
 } WindowRenderData;
+
+bool update_crop(WindowRenderData *d, unsigned cell_width, unsigned cell_height);
 
 typedef struct Click {
     monotonic_t at;
@@ -645,6 +656,17 @@ typedef struct OSWindow {
         int x, y, w, h;
         bool is_set, was_maximized;
     } before_fullscreen;
+    // The last size the OS Window had while not fullscreen. Unlike before_fullscreen
+    // this is also up to date when something other than kitty made it fullscreen.
+    struct {
+        int w, h;
+    } windowed_size;
+    // The same for the position, only tracked on X11
+    struct {
+        int x, y;
+        bool is_set, check_scheduled;
+        monotonic_t moved_at;
+    } windowed_position;
     // The message shown when software rendering is used, see draw_software_rendering_banner()
     struct {
         monotonic_t shown_at;
@@ -1013,7 +1035,11 @@ void get_platform_dependent_config_values(void *glfw_window);
 bool draw_window_title(double, double, const char *text, color_type fg, color_type bg, uint8_t *output_buf, size_t width, size_t height, size_t *actual_width);
 uint8_t *draw_single_ascii_char(const char ch, size_t *result_width, size_t *result_height);
 bool is_os_window_fullscreen(OSWindow *);
+bool is_os_window_fullscreen_pending(OSWindow *);
+void get_geometry_before_fullscreen(OSWindow *, int *x, int *y, int *width, int *height);
 void update_ime_focus(OSWindow *osw, bool focused);
+void update_ime_input(OSWindow *osw, bool enabled);
+void update_ime_input_for_window(id_type window_id, bool enabled);
 void update_ime_position(Window *w, Screen *screen);
 bool update_ime_position_for_window(id_type window_id, bool force, int update_focus);
 void update_ime_state_in_os_window(OSWindow *osw, Window *window, int update_focus);

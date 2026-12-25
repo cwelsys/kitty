@@ -52,7 +52,7 @@
 
 static void init_reported_input_events(ReportedInputEvents *r);
 
-static const ScreenModes empty_modes = {0, .mDECAWM = true, .mDECTCEM = true, .mDECARM = true};
+static const ScreenModes empty_modes = {0, .mDECAWM = true, .mDECTCEM = true, .mDECARM = true, .mIME_INPUT = true};
 
 #define CSI_REP_MAX_REPETITIONS 65535u
 // Images at their natural size are at most 10000 pixels tall, so this is
@@ -284,9 +284,11 @@ do_screen_reset(Screen *self, bool is_hard_reset) {
         grman_clear(self->main_grman, false, self->cell_size); // dont delete images in scrollback
         grman_clear(self->alt_grman, true, self->cell_size);
     }
+    const bool ime_input_changed = self->modes.mIME_INPUT != empty_modes.mIME_INPUT;
     self->modes = empty_modes;
     self->saved_modes = empty_modes;
     detailed_mouse_events_changed(self);
+    if (ime_input_changed) update_ime_input_for_window(self->window_id, self->modes.mIME_INPUT);
     zero_at_ptr(&self->bidi);
     screen_bidi_records_writes_changed(self);
     self->active_hyperlink_id = 0;
@@ -445,9 +447,33 @@ rewrap(
         cursor->pending_wrap = cursors[1].pending_wrap;
     }
 
-    cursors[0] = (TrackCursor){.x = main_saved_cursor->before.x, .y = main_saved_cursor->before.y};
-    if (main_is_active) cursors[1] = (TrackCursor){.x = cursor->before.x, .y = cursor->before.y};
-    else cursors[1].is_sentinel = true;
+    // The live readers of the history get its lines before they are rewrapped, and then continue after them, see
+    // historybuf_live_renumber(). The rows of the screen that a reader skips, which can become more or fewer, end
+    // where the start of the row after them is moved to, so it is tracked as a cursor.
+    historybuf_live_flush(screen->historybuf, &screen->as_ansi_buf);
+    const uint64_t num_pushed_before = screen->historybuf->num_pushed;
+    HistoryLive *live = screen->historybuf->live;
+    const size_t num_readers = live ? live->count : 0;
+    TrackCursor main_cursors_stack[3];
+    RAII_ALLOC(TrackCursor, main_cursors_heap, num_readers ? calloc(num_readers + 3, sizeof(TrackCursor)) : NULL);
+    if (num_readers && !main_cursors_heap) {
+        Py_DecRef((PyObject *)ar.lb);
+        PyErr_NoMemory();
+        return false;
+    }
+    TrackCursor *main_cursors = num_readers ? main_cursors_heap : main_cursors_stack;
+    main_cursors[0] = (TrackCursor){.x = main_saved_cursor->before.x, .y = main_saved_cursor->before.y};
+    size_t num_main_cursors = 1;
+    if (main_is_active) main_cursors[num_main_cursors++] = (TrackCursor){.x = cursor->before.x, .y = cursor->before.y};
+    const size_t first_reader_cursor = num_main_cursors;
+    for (size_t i = 0; i < num_readers; i++) {
+        const HistoryLiveReader *r = live->items + i;
+        // only the readers that skip rows of the screen, but not all of them
+        const uint64_t skip = r->next > num_pushed_before ? r->next - num_pushed_before : 0;
+        // a row that does not exist for the others, so that they are not placed
+        main_cursors[num_main_cursors++] = (TrackCursor){.y = skip && skip < screen->lines ? (index_type)skip : (index_type)-1};
+    }
+    main_cursors[num_main_cursors] = (TrackCursor){.is_sentinel = true};
     ResizeResult mr = resize_screen_buffers(
         screen->main_linebuf,
         screen->historybuf,
@@ -455,25 +481,36 @@ rewrap(
         lines,
         columns,
         &screen->as_ansi_buf,
-        cursors);
+        main_cursors);
     if (!mr.ok) {
         Py_DecRef((PyObject *)ar.lb);
         PyErr_NoMemory();
         return false;
     }
-    main_saved_cursor->temp.x = cursors[0].dest_x;
-    main_saved_cursor->temp.y = cursors[0].dest_y;
-    main_saved_cursor->pending_wrap = cursors[0].pending_wrap;
+    main_saved_cursor->temp.x = main_cursors[0].dest_x;
+    main_saved_cursor->temp.y = main_cursors[0].dest_y;
+    main_saved_cursor->pending_wrap = main_cursors[0].pending_wrap;
     if (main_is_active) {
-        cursor->temp.x = cursors[1].dest_x;
-        cursor->temp.y = cursors[1].dest_y;
-        cursor->pending_wrap = cursors[1].pending_wrap;
+        cursor->temp.x = main_cursors[1].dest_x;
+        cursor->temp.y = main_cursors[1].dest_y;
+        cursor->pending_wrap = main_cursors[1].pending_wrap;
     }
     Py_CLEAR(screen->main_linebuf);
     Py_CLEAR(screen->alt_linebuf);
     Py_CLEAR(screen->historybuf);
     screen->main_linebuf = mr.lb;
     screen->historybuf = mr.hb;
+    historybuf_live_renumber(screen->historybuf, num_pushed_before, mr.hb_num_pushed_from_history, mr.hb_history_x);
+    for (size_t i = 0; i < num_readers; i++) {
+        const TrackCursor *t = main_cursors + first_reader_cursor + i;
+        if (!t->placed) continue;
+        HistoryLiveReader *r = screen->historybuf->live->items + i;
+        const uint64_t num_pushed = screen->historybuf->num_pushed;
+        // the start of the first row not skipped, its cells before it are those of the last row skipped
+        if (num_pushed + t->dest_y < t->scrolled_off) continue;
+        r->next = num_pushed + t->dest_y - t->scrolled_off;
+        r->next_x = t->dest_x;
+    }
     screen->alt_linebuf = ar.lb;
     screen->linebuf = main_is_active ? screen->main_linebuf : screen->alt_linebuf;
     screen_bidi_records_writes_changed(screen);
@@ -4760,6 +4797,13 @@ set_mode_from_const(Screen *self, unsigned int mode, bool val) {
             self->modes.mVISIBILITY_REPORTS = val;
             if (val) send_visibility_report(self);
             break;
+        case IME_INPUT:
+        case IME_OPEN_CLOSE:
+            if (self->modes.mIME_INPUT != val) {
+                self->modes.mIME_INPUT = val;
+                update_ime_input_for_window(self->window_id, self->modes.mIME_INPUT);
+            }
+            break;
         default:
             private = mode >= 1 << 5;
             if (private) mode >>= 5;
@@ -5262,12 +5306,19 @@ screen_cursor_forward(Screen *self, unsigned int count /*=1*/) {
 
 void
 screen_cursor_up(Screen *self, unsigned int count /*=1*/, bool do_carriage_return /*=false*/, int move_direction /*=-1*/) {
-    bool in_margins = cursor_within_margins(self);
+    // The cursor stops at the margin it moves towards, or at the edge of the
+    // screen if it is already beyond that margin
+    unsigned int y = self->cursor->y;
     if (count == 0) count = 1;
-    if (move_direction < 0 && count > self->cursor->y) self->cursor->y = 0;
-    else self->cursor->y += move_direction * count;
+    if (move_direction < 0) {
+        unsigned int top = y >= self->margin_top ? self->margin_top : 0;
+        self->cursor->y = count < y - top ? y - count : top;
+    } else {
+        unsigned int bottom = y <= self->margin_bottom ? self->margin_bottom : self->lines - 1;
+        self->cursor->y = count < bottom - y ? y + count : bottom;
+    }
     if (do_carriage_return) self->cursor->x = 0;
-    screen_ensure_bounds(self, true, in_margins);
+    screen_ensure_bounds(self, false, false);
 }
 
 void
@@ -5278,6 +5329,14 @@ screen_cursor_up1(Screen *self, unsigned int count /*=1*/) {
 void
 screen_cursor_down(Screen *self, unsigned int count /*=1*/) {
     screen_cursor_up(self, count, false, 1);
+}
+
+void
+screen_vertical_position_relative(Screen *self, unsigned int count /*=1*/) {
+    // VPR, unlike CUD, is only limited by the bottom margin in origin mode
+    if (count == 0) count = 1;
+    self->cursor->y += MIN(count, self->lines);
+    screen_ensure_bounds(self, false, true);
 }
 
 void
@@ -5481,6 +5540,7 @@ copy_specific_mode(Screen *self, unsigned int mode, const ScreenModes *src, Scre
         break;
 
     const bool do_side_effects = dest == &self->modes;
+    if (mode == IME_OPEN_CLOSE) mode = IME_INPUT; // both are the same mode
 
     switch (mode) {
         SIMPLE_MODE(LNM) // kitty extension
@@ -5517,6 +5577,7 @@ copy_specific_mode(Screen *self, unsigned int mode, const ScreenModes *src, Scre
             SIDE_EFFECTS(DECCOLM)
             SIDE_EFFECTS(BDSM) // kitty extension
             SIDE_EFFECTS(BIDI_AUTODETECT)
+            SIDE_EFFECTS(IME_INPUT)
     }
 #undef SIMPLE_MODE
 #undef SIDE_EFFECTS
@@ -5552,6 +5613,7 @@ copy_specific_modes(Screen *self, const ScreenModes *src, ScreenModes *dest) {
     copy_specific_mode(self, DECSCNM, src, dest);
     copy_specific_mode(self, BDSM, src, dest);
     copy_specific_mode(self, BIDI_AUTODETECT, src, dest);
+    copy_specific_mode(self, IME_INPUT, src, dest);
 }
 
 void
@@ -6221,7 +6283,9 @@ report_mode_status(Screen *self, unsigned int which, bool private) {
         KNOWN_MODE(INBAND_RESIZE_NOTIFICATION);
         KNOWN_MODE(PASTE_EVENTS);
         KNOWN_MODE(DETAILED_MOUSE_EVENTS);
+        KNOWN_MODE(IME_INPUT);
 #undef KNOWN_MODE
+        case IME_OPEN_CLOSE: ans = self->modes.mIME_INPUT ? 1 : 2; break;
         case ALTERNATE_SCREEN: ans = self->linebuf == self->alt_linebuf ? 1 : 2; break;
         case MOUSE_BUTTON_TRACKING: ans = self->modes.mouse_tracking_mode == BUTTON_MODE ? 1 : 2; break;
         case MOUSE_MOTION_TRACKING: ans = self->modes.mouse_tracking_mode == MOTION_MODE ? 1 : 2; break;
@@ -6732,7 +6796,7 @@ screen_request_capabilities(Screen *self, char c, const char *query) {
                     case NO_CURSOR_SHAPE:
                     case CURSOR_HOLLOW:
                     case NUM_OF_CURSOR_SHAPES: shape = 1; break;
-                    case CURSOR_BLOCK: shape = self->cursor->non_blinking ? 2 : 0; break;
+                    case CURSOR_BLOCK: shape = self->cursor->non_blinking ? 2 : 1; break;
                     case CURSOR_UNDERLINE: shape = self->cursor->non_blinking ? 4 : 3; break;
                     case CURSOR_BEAM: shape = self->cursor->non_blinking ? 6 : 5; break;
                 }
@@ -6745,7 +6809,7 @@ screen_request_capabilities(Screen *self, char c, const char *query) {
             } else if (strcmp("r", query) == 0) { // DECSTBM
                 shape = snprintf(buf, sizeof(buf), "1$r%u;%ur", self->margin_top + 1, self->margin_bottom + 1);
             } else if (strcmp("*x", query) == 0) { // DECSACE
-                shape = snprintf(buf, sizeof(buf), "1$r%d*x", self->modes.mDECSACE ? 1 : 0);
+                shape = snprintf(buf, sizeof(buf), "1$r%d*x", self->modes.mDECSACE ? 2 : 0);
             } else {
                 shape = snprintf(buf, sizeof(buf), "0$r");
             }
@@ -8434,10 +8498,19 @@ get_last_hostname_char_pos(Line *line, index_type url_start) {
 
 static void
 extend_url(
-    Screen *screen, Line *line, index_type *x, index_type *y, char_type sentinel, bool newlines_allowed, index_type last_hostname_char_pos, index_type scale) {
+    Screen *screen,
+    Line *line,
+    index_type *x,
+    index_type *y,
+    char_type sentinel,
+    unsigned *bracket_depth,
+    bool newlines_allowed,
+    index_type last_hostname_char_pos,
+    index_type scale) {
     unsigned int count = 0;
     bool has_newline = false;
     index_type orig_y = *y;
+    unsigned depth_at_line_start = *bracket_depth;
     while (count++ < 20) {
         bool in_hostname = last_hostname_char_pos >= line->xnum;
         has_newline = !line->cpu_cells[line->xnum - 1].next_char_was_wrapped;
@@ -8448,7 +8521,8 @@ extend_url(
             next_line_starts_with_url_chars = line_startswith_url_chars(line, in_hostname, screen->lc);
             has_newline = !visual_line_is_continued(screen, *y + 2 * scale);
             if (next_line_starts_with_url_chars && has_newline && !newlines_allowed) next_line_starts_with_url_chars = false;
-            if (sentinel && next_line_starts_with_url_chars && cell_is_char(line->cpu_cells, sentinel)) next_line_starts_with_url_chars = false;
+            if (sentinel && !*bracket_depth && next_line_starts_with_url_chars && cell_is_char(line->cpu_cells, sentinel))
+                next_line_starts_with_url_chars = false;
         }
         line = screen_visual_line(screen, *y + scale);
         if (!line) break;
@@ -8459,12 +8533,18 @@ extend_url(
                 if (last_hostname_char_pos >= line->xnum) in_hostname = false;
             }
         }
-        index_type new_x = line_url_end_at(line, 0, false, sentinel, next_line_starts_with_url_chars, in_hostname, last_hostname_char_pos, screen->lc);
-        if (!new_x && !line_startswith_url_chars(line, in_hostname, screen->lc)) break;
+        const unsigned depth_before = *bracket_depth;
+        index_type new_x =
+            line_url_end_at(line, 0, false, sentinel, bracket_depth, next_line_starts_with_url_chars, in_hostname, last_hostname_char_pos, screen->lc);
+        if (!new_x && !line_startswith_url_chars(line, in_hostname, screen->lc)) {
+            *bracket_depth = depth_before;
+            break;
+        }
+        depth_at_line_start = depth_before;
         *y += scale;
         *x = new_x;
     }
-    if (sentinel && *x == 0 && *y > orig_y) {
+    if (sentinel && !depth_at_line_start && *x == 0 && *y > orig_y) {
         line = screen_visual_line(screen, *y);
         if (line && cell_is_char(line->cpu_cells, sentinel)) {
             *y -= scale;
@@ -8614,6 +8694,7 @@ screen_detect_url(Screen *screen, unsigned int x, unsigned int y, bool mark) {
         return hid;
     }
     char_type sentinel = 0;
+    unsigned bracket_depth = 0;
     const bool newlines_allowed = !is_excluded_from_url('\n');
     index_type last_hostname_char_pos = screen->columns;
     url_start = line_url_start_at(line, x, screen->lc);
@@ -8629,12 +8710,15 @@ screen_detect_url(Screen *screen, unsigned int x, unsigned int y, bool mark) {
         }
         sentinel = get_url_sentinel(line, url_start);
         last_hostname_char_pos = get_last_hostname_char_pos(line, url_start);
-        url_end = line_url_end_at(line, x, true, sentinel, next_line_starts_with_url_chars, x <= last_hostname_char_pos, last_hostname_char_pos, screen->lc);
+        // The mouse is after the end of the URL if a sentinel that is not part of it is before x
+        if (url_bracket_depth(line, url_start, x, sentinel, &bracket_depth))
+            url_end = line_url_end_at(
+                line, x, true, sentinel, &bracket_depth, next_line_starts_with_url_chars, x <= last_hostname_char_pos, last_hostname_char_pos, screen->lc);
     }
     has_url = url_end > url_start;
     if (has_url) {
         index_type y_extended = y;
-        extend_url(screen, line, &url_end, &y_extended, sentinel, newlines_allowed, last_hostname_char_pos, scale);
+        extend_url(screen, line, &url_end, &y_extended, sentinel, &bracket_depth, newlines_allowed, last_hostname_char_pos, scale);
         screen_mark_url(screen, url_start, y, url_end, y_extended);
     } else if (OPT(detect_url_regex).count && detect_url_with_regex(screen, x, y, line->text_cache)) {
         has_url = true;
@@ -9584,6 +9668,20 @@ cmd_output_is_latest(Screen *self, PyObject *args) {
         }
     }
     Py_RETURN_TRUE;
+}
+
+// The rows of the output of the command of the type, the first, as a range
+// line, negative in the history, and their number, None if it is not found
+static PyObject *
+cmd_output_range(Screen *self, PyObject *args) {
+    unsigned int which = 0;
+    if (!PyArg_ParseTuple(args, "I", &which)) return NULL;
+    if (self->linebuf != self->main_linebuf) Py_RETURN_NONE;
+    OutputOffset oo = {.screen = self};
+    int found = find_output_of_type(self, which, &oo);
+    if (found < 0) return NULL;
+    if (!found) Py_RETURN_NONE;
+    return Py_BuildValue("iI", oo.start, oo.num_lines);
 }
 
 bool
@@ -10907,19 +11005,82 @@ smooth_scroll_overflow(Screen *self, PyObject *args) {
     return Py_NewRef(ans);
 }
 
+// Live readers of the lines added to the history, such as a live scrollback pager, see HistoryLiveReader {{{
+static PyObject *
+live_history_subscribe(Screen *self, PyObject *args) {
+    unsigned long long skip = 0;
+    if (!PyArg_ParseTuple(args, "|K", &skip)) return NULL;
+    const id_type id = historybuf_live_subscribe(self->historybuf, skip);
+    if (!id) return PyErr_NoMemory();
+    return PyLong_FromUnsignedLongLong(id);
+}
+
+static PyObject *
+live_history_read(Screen *self, PyObject *args) {
+    unsigned long long rid;
+    int with_placements = 0;
+    if (!PyArg_ParseTuple(args, "K|p", &rid, &with_placements)) return NULL;
+    const uint8_t *data;
+    size_t sz;
+    index_type screen_rows_given;
+    // the lines read place the images that start in them, see copy_images_for_pager()
+    PagerPlacement *placements = NULL;
+    size_t num_placements = 0;
+    if (with_placements && self->historybuf->count) num_placements = history_placements(self, self->historybuf->count, &placements, &(int32_t){0});
+    const bool found = historybuf_live_read(self->historybuf, rid, &self->as_ansi_buf, placements, num_placements, &data, &sz, &screen_rows_given);
+    free(placements);
+    if (!found) Py_RETURN_NONE;
+    // y# makes None of NULL, which the buffer of a reader given nothing yet is
+    return Py_BuildValue("y#I", data ? (const char *)data : "", (Py_ssize_t)sz, screen_rows_given);
+}
+
+// Tells the live readers of the history of the input the screen got, which
+// can have added lines to it or changed the screen, once per read, see
+// LiveHistoryFeed. Only called when there are readers.
+void
+screen_wake_live_readers(Screen *self) {
+    if (historybuf_live_wake(self->historybuf)) CALLBACK("on_live_history_input", NULL);
+}
+
+static PyObject *
+wake_live_readers(Screen *self, PyObject *args UNUSED) {
+    screen_wake_live_readers(self);
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+live_history_unsubscribe(Screen *self, PyObject *id) {
+    if (!PyLong_Check(id)) {
+        PyErr_SetString(PyExc_TypeError, "The id of the reader must be an int");
+        return NULL;
+    }
+    const id_type rid = PyLong_AsUnsignedLongLong(id);
+    if (PyErr_Occurred()) return NULL;
+    historybuf_live_unsubscribe(self->historybuf, rid);
+    Py_RETURN_NONE;
+}
+// }}}
+
 // Copies the images placed on the main screen of src, whose scrollback the scrollback pager in the window of self
 // shows, as they are when the text of the scrollback is written, until the pager is ready for them, see
 // receive_images_for_pager() and grman_copy_images_for_pager()
 static PyObject *
-copy_images_for_pager(Screen *self, PyObject *src) {
-    if (Py_TYPE(src) != Py_TYPE(self)) {
-        PyErr_SetString(PyExc_TypeError, "Not a Screen");
-        return NULL;
+copy_images_for_pager(Screen *self, PyObject *args) {
+    PyObject *src;
+    int only_new = 0;
+    if (!PyArg_ParseTuple(args, "O!|p", Py_TYPE(self), &src, &only_new)) return NULL;
+    GraphicsManager *src_images = ((Screen *)src)->main_grman;
+    if (only_new) {
+        // the images placed since, which the text of a live pager places as
+        // well, are added to the copies, see LiveHistoryFeed, those the pager
+        // uses, once it is ready
+        grman_copy_images_for_pager(src_images, self->pager_images ? self->pager_images : self->grman, true, true);
+        Py_RETURN_NONE;
     }
     // the copies have their frames in the disk cache of src, so they need none
     GraphicsManager *images = grman_alloc(true);
     if (!images) return NULL;
-    grman_copy_images_for_pager(((Screen *)src)->main_grman, images, true);
+    grman_copy_images_for_pager(src_images, images, true, false);
     Py_XSETREF(self->pager_images, images);
     Py_RETURN_NONE;
 }
@@ -10929,7 +11090,7 @@ copy_images_for_pager(Screen *self, PyObject *src) {
 static PyObject *
 receive_images_for_pager(Screen *self, PyObject *args UNUSED) {
     if (!self->pager_images) Py_RETURN_FALSE;
-    grman_copy_images_for_pager(self->pager_images, self->grman, false);
+    grman_copy_images_for_pager(self->pager_images, self->grman, false, false);
     Py_CLEAR(self->pager_images);
     Py_RETURN_TRUE;
 }
@@ -11919,19 +12080,21 @@ static PyMethodDef methods[] = {
             MND(cursor_forward, METH_VARARGS){"index", (PyCFunction)xxx_index, METH_VARARGS, ""},
     {"has_selection", (PyCFunction)has_selection, METH_VARARGS, ""},
     MND(as_text, METH_VARARGS) MND(as_text_non_visual, METH_VARARGS) MND(as_text_for_history_buf, METH_VARARGS) MND(as_text_alternate, METH_VARARGS)
-        MND(cmd_output, METH_VARARGS) MND(cmd_output_is_latest, METH_VARARGS) MND(tab, METH_NOARGS) MND(backspace, METH_NOARGS) MND(linefeed, METH_NOARGS)
-            MND(carriage_return, METH_NOARGS) MND(set_tab_stop, METH_NOARGS) MND(clear_tab_stop, METH_VARARGS) MND(reset_tab_stops, METH_NOARGS)
-                MND(start_selection, METH_VARARGS) MND(update_selection, METH_VARARGS){"clear_selection", (PyCFunction)clear_selection_, METH_NOARGS, ""},
-    MND(reverse_index,
-        METH_NOARGS) MND(mark_as_dirty, METH_NOARGS) MND(reload_all_gpu_data, METH_NOARGS) MND(resize, METH_VARARGS) MND(ignore_bells_for, METH_VARARGS)
-        MND(set_margins, METH_VARARGS) MND(detect_url, METH_VARARGS) MND(rescale_images, METH_NOARGS) MND(current_key_encoding_flags, METH_NOARGS)
-            MND(text_for_selection, METH_VARARGS) MND(text_for_marked_url, METH_VARARGS) MND(is_rectangle_select, METH_NOARGS) MND(scroll, METH_VARARGS)
-                MND(scroll_to_absolute, METH_O) MND(fractional_scroll, METH_O) MND(scroll_to_prompt, METH_VARARGS) MND(set_last_visited_prompt, METH_VARARGS)
-                    MND(send_escape_code_to_child, METH_VARARGS) MND(consume_activation_serial, METH_VARARGS) MND(pause_rendering, METH_VARARGS)
-                        MND(copy_images_for_pager, METH_O) MND(receive_images_for_pager, METH_NOARGS) MND(grant_image_read_token, METH_VARARGS)
-                            MND(pager_virtual_placements, METH_NOARGS) MND(smooth_scroll_define, METH_VARARGS) MND(smooth_scroll, METH_VARARGS)
-                                MND(smooth_scroll_to, METH_VARARGS) MND(smooth_scroll_remove, METH_VARARGS) MND(smooth_scroll_regions, METH_NOARGS)
-                                    MND(smooth_scroll_overflow, METH_VARARGS) MND(test_text_of_line_for_cursor, METH_VARARGS) MND(hyperlink_at, METH_VARARGS)
+        MND(cmd_output, METH_VARARGS) MND(cmd_output_is_latest, METH_VARARGS) MND(cmd_output_range, METH_VARARGS) MND(tab, METH_NOARGS)
+            MND(backspace, METH_NOARGS) MND(linefeed, METH_NOARGS) MND(carriage_return, METH_NOARGS) MND(set_tab_stop, METH_NOARGS)
+                MND(clear_tab_stop, METH_VARARGS) MND(reset_tab_stops, METH_NOARGS) MND(start_selection, METH_VARARGS)
+                    MND(update_selection, METH_VARARGS){"clear_selection", (PyCFunction)clear_selection_, METH_NOARGS, ""},
+    MND(reverse_index, METH_NOARGS) MND(mark_as_dirty, METH_NOARGS) MND(reload_all_gpu_data, METH_NOARGS) MND(resize, METH_VARARGS)
+        MND(ignore_bells_for, METH_VARARGS) MND(set_margins, METH_VARARGS) MND(detect_url, METH_VARARGS) MND(rescale_images, METH_NOARGS)
+            MND(current_key_encoding_flags, METH_NOARGS) MND(text_for_selection, METH_VARARGS) MND(text_for_marked_url, METH_VARARGS)
+                MND(is_rectangle_select, METH_NOARGS) MND(scroll, METH_VARARGS) MND(scroll_to_absolute, METH_O) MND(fractional_scroll, METH_O)
+                    MND(scroll_to_prompt, METH_VARARGS) MND(set_last_visited_prompt, METH_VARARGS) MND(send_escape_code_to_child, METH_VARARGS)
+                        MND(consume_activation_serial, METH_VARARGS) MND(pause_rendering, METH_VARARGS) MND(copy_images_for_pager, METH_VARARGS)
+                            MND(live_history_subscribe, METH_VARARGS) MND(live_history_read, METH_VARARGS) MND(wake_live_readers, METH_NOARGS)
+                                MND(live_history_unsubscribe, METH_O) MND(receive_images_for_pager, METH_NOARGS) MND(grant_image_read_token, METH_VARARGS) MND(
+                                    pager_virtual_placements, METH_NOARGS) MND(smooth_scroll_define, METH_VARARGS) MND(smooth_scroll, METH_VARARGS)
+                                    MND(smooth_scroll_to, METH_VARARGS) MND(smooth_scroll_remove, METH_VARARGS) MND(smooth_scroll_regions, METH_NOARGS) MND(
+                                        smooth_scroll_overflow, METH_VARARGS) MND(test_text_of_line_for_cursor, METH_VARARGS) MND(hyperlink_at, METH_VARARGS)
                                         MND(registered_glyph_at, METH_VARARGS) MND(glyph_usage, METH_NOARGS) MND(toggle_alt_screen, METH_NOARGS)
                                             MND(reset_callbacks, METH_NOARGS) MND(paste, METH_O) MND(paste_bytes, METH_O) MND(focus_changed, METH_O)
                                                 MND(has_focus, METH_NOARGS) MND(has_activity_since_last_focus, METH_NOARGS) MND(copy_colors_from, METH_O)

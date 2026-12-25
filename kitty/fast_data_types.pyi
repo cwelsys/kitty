@@ -674,6 +674,9 @@ def get_options() -> Options:
 def glfw_primary_monitor_size() -> tuple[int, int]:
     pass
 
+def glfw_get_monitor_geometry() -> tuple[tuple[int, int, int, int], ...]:
+    pass
+
 def glfw_get_monitor_workarea() -> tuple[tuple[int, int, int, int], ...]:
     pass
 
@@ -711,6 +714,19 @@ def toggle_maximized(os_window_id: int = 0) -> bool:
 def toggle_fullscreen(os_window_id: int = 0) -> bool:
     pass
 
+class StdinStreamHandle:
+    # A pipe to the STDIN of a child written to by a thread, see stdin_stream_start()
+    ...
+
+# Write data to fd, and the data given to stdin_stream_write(), from a thread,
+# until stdin_stream_close() is called. Writing stops, closing fd, when the
+# reader is gone or more than max_pending bytes are waiting to be written,
+# stdin_stream_write() then returns why, None while writing goes on: closed
+# when the stream was closed or the reader is gone, too much pending or out of
+# memory.
+def stdin_stream_start(fd: int, data: bytes, max_pending: int) -> StdinStreamHandle: ...
+def stdin_stream_write(handle: StdinStreamHandle, data: bytes) -> Literal['closed', 'too much pending', 'out of memory'] | None: ...
+def stdin_stream_close(handle: StdinStreamHandle) -> None: ...
 def thread_write(fd: int, data: bytes) -> None:
     pass
 
@@ -1307,6 +1323,9 @@ class Screen:
     def visual_line(self, num: int) -> Line:
         pass
 
+    def cursor_position(self, line: int, column: int) -> None: ...
+    def linefeed(self) -> None: ...
+    def carriage_return(self) -> None: ...
     def draw(self, text: str) -> None:
         pass
 
@@ -1440,6 +1459,11 @@ class Screen:
         # The args after which are those of as_text()
         pass
 
+    def cmd_output_range(self, which: int) -> tuple[int, int] | None:
+        # The first row of the output of the type, negative in the history, and
+        # the number of its rows
+        pass
+
     def cmd_output_is_latest(self, which: int) -> bool:
         # Whether the output of the type is that of the last command run, with
         # no output of another command after it
@@ -1480,7 +1504,17 @@ class Screen:
     def change_pointer_shape(self, op: str, name: str) -> None: ...
     def bell(self) -> None: ...
     def pause_rendering(self, pause: bool = True, for_how_long_in_ms: int = 100) -> bool: ...
-    def copy_images_for_pager(self, src: 'Screen') -> None: ...
+    def copy_images_for_pager(self, src: 'Screen', only_new: bool = False) -> None: ...
+    # Live readers of the lines added to the history, for a live scrollback
+    # pager. The lines added after skip more are given to the reader as ANSI
+    # text with wrap markers, read returns None when there is no such reader,
+    # otherwise the text, which ends with no hyperlink open, and the number of
+    # rows at the top of the screen that the reader is not to be given, as it
+    # was given them, they were taken back from the history, or it skips them.
+    def live_history_subscribe(self, skip: int = 0) -> int: ...
+    def live_history_read(self, reader_id: int, with_placements: bool = False) -> tuple[bytes, int] | None: ...
+    def wake_live_readers(self) -> None: ...
+    def live_history_unsubscribe(self, reader_id: int) -> None: ...
     def receive_images_for_pager(self) -> bool: ...
     def grant_image_read_token(self, token: str | bytes) -> None: ...
     def pager_virtual_placements(self) -> str: ...
@@ -1533,7 +1567,11 @@ def set_window_render_data(
     cp_top: int,
     cp_right: int,
     cp_bottom: int,
+    allow_crop: bool = False,
 ) -> None:
+    pass
+
+def test_update_crop(screen: Screen, columns: int, lines: int, steps: tuple[tuple[int, int, bool, int], ...]) -> tuple[tuple[int, int], ...]:
     pass
 
 def truncate_point_for_length(text: str, num_cells: int, start_pos: int = 0) -> int:
@@ -1579,7 +1617,7 @@ class ChildMonitor:
     def shutdown_monitor(self) -> None:
         pass
 
-    def inject_peer(self, fd: int) -> int: ...
+    def inject_peer(self, fd: int, is_domain: bool = False) -> int: ...
     def fail_next_accepts(self, n: int) -> int: ...
     def set_wakeup_fd(self, fd: int) -> None: ...
     def parse_input_once(self) -> bool: ...
@@ -1715,6 +1753,11 @@ def get_click_interval() -> float:
 def glfw_get_keyboard_repeat_interval() -> float:
     pass
 
+# Both return False if the connection is already closed. When fd is specified it
+# is sent with the message, and closed, even on failure.
+def send_message_to_domain(peer_id: int, data: bytes | memoryview, fd: int = -1) -> bool: ...
+def close_connection_to_domain(peer_id: int) -> bool: ...
+def peer_uid(fd: int) -> int: ...
 def send_data_to_peer(peer_id: int, data: Union[str, bytes], is_async_response: bool = False) -> None:
     pass
 
@@ -1823,7 +1866,7 @@ def get_clipboard_mime(ct: int, mime: Optional[str], callback: Callable[[bytes],
 def run_with_activation_token(func: Callable[[str], None], os_window_id: int = 0) -> bool: ...
 def toggle_os_window_visibility(os_window_id: int, visible: bool | Literal[-1] = -1, move_to_active_screen: bool = False) -> bool: ...
 def parse_cli_from_spec(
-    args: list[str], names_map: dict[str, OptionDefinition], defval_map: dict[str, Any]
+    args: list[str], names_map: dict[str, OptionDefinition], defval_map: dict[str, Any], interspersed_args: bool = False
 ) -> tuple[dict[str, tuple[Any, bool]], list[str]]: ...
 def layer_shell_config_for_os_window(os_window_id: int) -> dict[str, Any] | None: ...
 def set_layer_shell_config(os_window_id: int, cfg: LayerShellConfig) -> bool: ...

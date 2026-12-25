@@ -462,7 +462,7 @@ func (w *state_writer) modes(m *ScreenModes, all bool) {
 		{25, true, m.DECTCEM, true}, {1004, true, m.FOCUS_TRACKING, false}, {2004, true, m.BRACKETED_PASTE, false},
 		{2031, true, m.COLOR_PREFERENCE_NOTIFICATION, false}, {2048, true, m.INBAND_RESIZE_NOTIFICATION, false},
 		{2501, true, m.BIDI_AUTODETECT, false}, {5522, true, m.PASTE_EVENTS, false}, {5523, true, m.DETAILED_MOUSE_EVENTS, false},
-		{19997, true, m.HANDLE_TERMIOS_SIGNALS, false},
+		{19997, true, m.HANDLE_TERMIOS_SIGNALS, false}, {737769, true, m.IME_INPUT, true},
 	} {
 		if all || x.on != x.def {
 			if x.private {
@@ -644,9 +644,17 @@ func (w *state_writer) images(gm *graphics_manager) {
 	}
 }
 
+// The k key of a put command that creates a placement like ref
+func (ref *image_ref) sampling_key() string {
+	if ref.sampling_mode != uint8(sampling_linear) {
+		return fmt.Sprintf(",k=%d", ref.sampling_mode)
+	}
+	return ""
+}
+
 func ref_keys(ref *image_ref) string {
 	k := fmt.Sprintf("x=%d,y=%d,w=%d,h=%d,X=%d,Y=%d,c=%d,r=%d,z=%d,C=1", int(ref.src_x), int(ref.src_y), int(ref.src_width), int(ref.src_height),
-		ref.cell_x_offset, ref.cell_y_offset, ref.num_cols, ref.num_rows, ref.z_index)
+		ref.cell_x_offset, ref.cell_y_offset, ref.num_cols, ref.num_rows, ref.z_index) + ref.sampling_key()
 	if ref.client_id != 0 {
 		k += fmt.Sprintf(",p=%d", ref.client_id)
 	}
@@ -802,12 +810,13 @@ func (w *state_writer) prompt_settings() {
 func (self *Screen) WriteState() string {
 	w := state_writer{s: self}
 	w.color_profile()
-	if self.saved_modes != (ScreenModes{DECAWM: true, DECTCEM: true, DECARM: true}) || self.saved_bidi_rtl {
+	if self.saved_modes != default_screen_modes() || self.saved_bidi_rtl {
 		// XTSAVE with no modes saves them all, then they are those of a new screen again
 		w.modes(&self.saved_modes, true)
 		w.bidi_direction(self.saved_bidi_rtl)
 		w.csi("?s")
-		w.modes(&ScreenModes{DECAWM: true, DECTCEM: true, DECARM: true}, true)
+		dm := default_screen_modes()
+		w.modes(&dm, true)
 		w.bidi_direction(false)
 		w.csi("H")
 	}
@@ -845,7 +854,9 @@ func (self *Screen) WriteState() string {
 	if alt {
 		// the bidi modes of the main screen are kept while the alternate one is in use
 		st := &self.main_bidi_stash
-		w.modes(&ScreenModes{BDSM: st.bdsm, BIDI_AUTODETECT: st.autodetect, DECAWM: true, DECTCEM: true, DECARM: true}, false)
+		m := default_screen_modes()
+		m.BDSM, m.BIDI_AUTODETECT = st.bdsm, st.autodetect
+		w.modes(&m, false)
 		w.bidi_direction(st.rtl)
 		w.private_mode(47, true)
 		w.alt_screen()
@@ -967,7 +978,7 @@ func graphics_command_keys(g *GraphicsCommand) string {
 		{'f', g.Format}, {'m', g.More}, {'i', g.Id}, {'I', g.Image_number}, {'p', g.Placement_id}, {'q', g.Quiet},
 		{'w', g.Width}, {'h', g.Height}, {'x', g.X_offset}, {'y', g.Y_offset}, {'v', g.Data_height}, {'s', g.Data_width},
 		{'S', g.Data_sz}, {'O', g.Data_offset}, {'c', g.Num_cells}, {'r', g.Num_lines}, {'X', g.Cell_x_offset},
-		{'Y', g.Cell_y_offset}, {'C', g.Cursor_movement}, {'U', g.Unicode_placement}, {'P', g.Parent_id},
+		{'Y', g.Cell_y_offset}, {'C', g.Cursor_movement}, {'U', g.Unicode_placement}, {'k', g.Sampling_mode}, {'P', g.Parent_id},
 		{'Q', g.Parent_placement_id}, {'N', g.Usage_hints},
 	} {
 		add(kv.k, int64(kv.v))

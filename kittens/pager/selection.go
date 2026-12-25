@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/kovidgoyal/kitty/tools/config"
 	"github.com/kovidgoyal/kitty/tools/tui"
@@ -45,32 +44,6 @@ func (self *app) selection_bounds(line, row, max_x int) (start, end int) {
 	}
 	return self.selection.LineBounds(sel_line{line, row, max_x})
 }
-
-// Whether copy_on_select in kitty.conf is set to copy text that is selected to the clipboard
-func is_copy_on_select_to_clipboard(val string) bool {
-	switch strings.ToLower(strings.TrimSpace(val)) {
-	// the boolean values are for backwards compatibility, as in kitty
-	case "clipboard", "y", "yes", "true":
-		return true
-	}
-	return false
-}
-
-// Whether text that is selected is also copied to the clipboard, as kitty
-// does, see is_copy_on_select_to_clipboard(). The private buffers of kitty,
-// that copy_on_select can be set to, cannot be copied to by a kitten.
-var copy_on_select_to_clipboard = sync.OnceValue(func() (ans bool) {
-	// a config that cannot be read has the defaults
-	if err := config.ReadKittyConfig(func(key, val string) error {
-		if key == "copy_on_select" {
-			ans = is_copy_on_select_to_clipboard(val)
-		}
-		return nil
-	}); err != nil {
-		return false
-	}
-	return
-})
 
 // The row shown at y as a line of a selection, y is kept within the rows shown
 func (self *app) sel_line_at(y int) (sel_line, RowInfo) {
@@ -191,11 +164,11 @@ func (self *app) selection_text() string {
 
 // Copy the text that was just selected with the mouse, as kitty does: to
 // the primary selection, and also to the clipboard if copy_on_select in
-// kitty.conf is set to, see copy_on_select_to_clipboard
+// kitty.conf is set to, see kitty_options
 func (self *app) copy_on_select() error {
 	if text := self.selection_text(); text != "" {
 		self.lp.CopyTextToPrimarySelection(text)
-		if copy_on_select_to_clipboard() {
+		if self.copy_on_select_to_clipboard {
 			self.lp.CopyTextToClipboard(text)
 		}
 	}
@@ -252,9 +225,13 @@ func (self *app) link_at(x, y int) row_link {
 // program and its arguments, or else ask the terminal to open it as if the
 // user clicked on a hyperlink in it, in response to the key or mouse event
 // with the serial. Returns a message to show the user, if any, as the
-// terminal replies later, see on_open_url_response().
+// terminal replies later, see on_open_url_response(). The terminal opens it
+// when secure mode disables running programs to open links with, see secure.go.
 func (self *app) open_url(raw, text string, serial uint32) (string, error) {
-	if self.open_link_with == "" {
+	if opened, msg, err := self.open_man_url(raw); opened {
+		return msg, err
+	}
+	if self.open_link_with == "" || self.disabled&feature_osc8 != 0 {
 		return "", self.request_open_url(raw, text, serial)
 	}
 	argv, err := shlex.Split(self.open_link_with)
@@ -284,6 +261,15 @@ const (
 
 const open_url_unsupported_message = "The terminal cannot open links, use --open-link-with to open them"
 
+// The message for a terminal that cannot open links, which does not suggest
+// --open-link-with when secure mode disables it, see secure.go
+func (self *app) open_url_unsupported() string {
+	if self.disabled&feature_osc8 != 0 {
+		return "The terminal cannot open links"
+	}
+	return open_url_unsupported_message
+}
+
 // Ask the terminal whether it can open URLs, followed by a query all terminals
 // reply to, see on_capabilities()
 func (self *app) query_open_url_support() error {
@@ -304,7 +290,7 @@ func (self *app) on_capabilities() error {
 	self.open_url_support = open_url_unsupported
 	if len(self.pending_urls) > 0 {
 		clear(self.pending_urls)
-		self.message = open_url_unsupported_message
+		self.message = self.open_url_unsupported()
 		return self.draw()
 	}
 	return nil
@@ -324,7 +310,7 @@ func (self *app) request_open_url(raw, text string, serial uint32) error {
 		return fmt.Errorf("Not opening a link with the scheme: %s", u.Scheme)
 	}
 	if self.open_url_support == open_url_unsupported {
-		return fmt.Errorf("%s", open_url_unsupported_message)
+		return fmt.Errorf("%s", self.open_url_unsupported())
 	}
 	if serial == 0 {
 		return fmt.Errorf("The terminal did not identify the click or key press, which it needs to open links")

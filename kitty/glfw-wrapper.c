@@ -473,6 +473,12 @@ load_glfw(const char* path) {
     *(void **) (&glfwSetCocoaToggleFullscreenIntercept_impl) = dlsym(handle, "glfwSetCocoaToggleFullscreenIntercept");
     if (glfwSetCocoaToggleFullscreenIntercept_impl == NULL) dlerror(); // clear error indicator
 
+    *(void **) (&glfwSetCocoaFullscreenChangedCallback_impl) = dlsym(handle, "glfwSetCocoaFullscreenChangedCallback");
+    if (glfwSetCocoaFullscreenChangedCallback_impl == NULL) dlerror(); // clear error indicator
+
+    *(void **) (&glfwCocoaIsFullscreenPending_impl) = dlsym(handle, "glfwCocoaIsFullscreenPending");
+    if (glfwCocoaIsFullscreenPending_impl == NULL) dlerror(); // clear error indicator
+
     *(void **) (&glfwSetApplicationShouldHandleReopen_impl) = dlsym(handle, "glfwSetApplicationShouldHandleReopen");
     if (glfwSetApplicationShouldHandleReopen_impl == NULL) dlerror(); // clear error indicator
 

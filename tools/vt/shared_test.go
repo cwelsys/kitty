@@ -27,7 +27,7 @@ var test_keys = []string{"name", "screen", "line", "historybuf", "steps", "combi
 
 var step_keys = []string{
 	"comment", "screen", "line", "historybuf", "ops", "raises", "result", "input", "events", "lines", "chars",
-	"url_start_at", "ansi", "visual_lines", "cmd_output", "cmd_output_ansi", "cmd_output_ansi_placements", "as_text", "continued", "hyperlink_ids",
+	"url_start_at", "ansi", "visual_lines", "cmd_output", "cmd_output_ansi", "cmd_output_ansi_placements", "cmd_output_range", "as_text", "continued", "hyperlink_ids",
 	"selections", "widths", "state", "linebuf", "history", "cursor", "cells", "style_table", "cpu_cells", "wcswidth", "written",
 	"written_params", "current_colors", "callbacks", "clear_callbacks", "multiline_chars", "graphics", "payload", "response_code",
 	"images", "numbered_images", "layer_count", "layers", "layers_scrolled_by", "drawn_layers", "smooth_scroll_regions",
@@ -266,19 +266,20 @@ func (r *recorder) DesignateCharset(which uint8, charset byte) {
 	r.add("screen_designate_charset", which, charset)
 }
 
-func (r *recorder) InsertCharacters(n uint)       { r.add("screen_insert_characters", n) }
-func (r *recorder) RepeatCharacter(n uint)        { r.add("screen_repeat_character", n) }
-func (r *recorder) CursorUp(n uint)               { r.add("screen_cursor_up2", n) }
-func (r *recorder) CursorDown(n uint)             { r.add("screen_cursor_down", n) }
-func (r *recorder) CursorForward(n uint)          { r.add("screen_cursor_forward", n) }
-func (r *recorder) CursorBack(n uint)             { r.add("screen_cursor_back1", n) }
-func (r *recorder) CursorNextLine(n uint)         { r.add("screen_cursor_down1", n) }
-func (r *recorder) CursorPrevLine(n uint)         { r.add("screen_cursor_up1", n) }
-func (r *recorder) CursorToColumn(n uint)         { r.add("screen_cursor_to_column", n) }
-func (r *recorder) CursorToLine(n uint)           { r.add("screen_cursor_to_line", n) }
-func (r *recorder) BackTab(n uint)                { r.add("screen_backtab", n) }
-func (r *recorder) TabN(n uint)                   { r.add("screen_tabn", n) }
-func (r *recorder) CursorPosition(y uint, x uint) { r.add("screen_cursor_position", y, x) }
+func (r *recorder) InsertCharacters(n uint)         { r.add("screen_insert_characters", n) }
+func (r *recorder) RepeatCharacter(n uint)          { r.add("screen_repeat_character", n) }
+func (r *recorder) CursorUp(n uint)                 { r.add("screen_cursor_up2", n) }
+func (r *recorder) CursorDown(n uint)               { r.add("screen_cursor_down", n) }
+func (r *recorder) VerticalPositionRelative(n uint) { r.add("screen_vertical_position_relative", n) }
+func (r *recorder) CursorForward(n uint)            { r.add("screen_cursor_forward", n) }
+func (r *recorder) CursorBack(n uint)               { r.add("screen_cursor_back1", n) }
+func (r *recorder) CursorNextLine(n uint)           { r.add("screen_cursor_down1", n) }
+func (r *recorder) CursorPrevLine(n uint)           { r.add("screen_cursor_up1", n) }
+func (r *recorder) CursorToColumn(n uint)           { r.add("screen_cursor_to_column", n) }
+func (r *recorder) CursorToLine(n uint)             { r.add("screen_cursor_to_line", n) }
+func (r *recorder) BackTab(n uint)                  { r.add("screen_backtab", n) }
+func (r *recorder) TabN(n uint)                     { r.add("screen_tabn", n) }
+func (r *recorder) CursorPosition(y uint, x uint)   { r.add("screen_cursor_position", y, x) }
 func (r *recorder) EraseInDisplay(how uint, private bool) {
 	r.add("screen_erase_in_display", how, b2i(private))
 }

@@ -73,6 +73,33 @@ type input_options struct {
 	stopped func(offset int64)
 	// Whether to go on following f, at its end, nil to follow it forever, if follow is set
 	keep_following func() bool
+	// The input has the markers of --live-input, see live_input
+	live bool
+	// Make the references to man pages in the text links to them, see man_linker
+	man_links bool
+	// The decoders of the input as it is read, which keep what they need
+	// of one piece of it for the next, nil until it is read, see input_decoders
+	decoders *input_decoders
+}
+
+// The decoders of the input of one document, see prepare_input()
+type input_decoders struct {
+	// nil for the rows of the screen of a window of kitty, which have none
+	overstrike *overstrike_decoder
+	// nil unless input_options.man_links
+	man_links *man_linker
+}
+
+// The decoders for input read with the options
+func new_input_decoders(opts input_options) *input_decoders {
+	ans := &input_decoders{}
+	if !opts.wrap_markers && !opts.live {
+		ans.overstrike = new_overstrike_decoder()
+	}
+	if opts.man_links {
+		ans.man_links = new_man_linker()
+	}
+	return ans
 }
 
 // Read the data of f into the source, calling grew after the source changed.
@@ -105,10 +132,35 @@ func read_input(f *os.File, src *Source, opts input_options, grew func()) (err e
 		follow = st.Mode().IsRegular()
 	}
 	buf := make([]byte, read_size)
+	var live *live_input
+	if opts.live {
+		live = new_live_input()
+	}
 	for {
-		data, eof, rerr := read_some(f, buf, opts)
+		var data []byte
+		var eof bool
+		var rerr error
+		if live == nil {
+			data, eof, rerr = read_some(f, buf, opts)
+			if len(data) > 0 {
+				src.Feed(data)
+			}
+		} else {
+			data, eof, rerr = read_raw(f, buf)
+			live.feed(data, src, func(data []byte) {
+				if live.dropped {
+					// the rows of the input as it was first given are found
+					if opts.rows != nil {
+						opts.rows.finish()
+					}
+					opts.rows = nil
+				}
+				if data = prepare_input(data, eof, opts); len(data) > 0 {
+					src.Feed(data)
+				}
+			})
+		}
 		if len(data) > 0 {
-			src.Feed(data)
 			grew()
 		}
 		switch {
@@ -136,17 +188,41 @@ func read_input(f *os.File, src *Source, opts input_options, grew func()) (err e
 }
 
 // Read some of f into buf, returning the data read, with the \r of wrap
-// markers removed, see input_options, and whether f is at its end. Waits for
-// f to be ready to read, if it was not, see wait_for_data().
+// markers removed and overstruck chars decoded, see input_options, and
+// whether f is at its end. Waits for f to be ready to read, if it was not,
+// see wait_for_data().
 func read_some(f *os.File, buf []byte, opts input_options) (data []byte, eof bool, err error) {
-	n, err := f.Read(buf)
-	data = buf[:max(0, n)]
+	data, eof, err = read_raw(f, buf)
+	return prepare_input(data, eof || err != nil, opts), eof, err
+}
+
+// The data read with the rows looked for, the \r of wrap markers removed,
+// overstruck chars decoded and references to man pages made links, see
+// input_options. eof is set for the last data of
+// the input, or the last before more is waited for, when following it.
+func prepare_input(data []byte, eof bool, opts input_options) []byte {
 	if opts.rows != nil {
 		opts.rows.scan(data)
 	}
 	if opts.wrap_markers {
 		data = bytes.ReplaceAll(data, []byte{'\r'}, nil)
 	}
+	if d := opts.decoders; d != nil {
+		if d.overstrike != nil {
+			data = d.overstrike.decode(data, eof)
+		}
+		if d.man_links != nil {
+			data = d.man_links.decode(data, eof)
+		}
+	}
+	return data
+}
+
+// Read some of f into buf, returning the data read and whether f is at its
+// end. Waits for f to be ready to read, if it was not, see wait_for_data().
+func read_raw(f *os.File, buf []byte) (data []byte, eof bool, err error) {
+	n, err := f.Read(buf)
+	data = buf[:max(0, n)]
 	switch {
 	case err == nil, errors.Is(err, unix.EINTR):
 		return data, false, nil

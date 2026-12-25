@@ -56,6 +56,10 @@ class TestKeys(BaseTest):
                     m |= 16
                 if mods & meta:
                     m |= 32
+                if mods & caps_lock:
+                    m |= 64
+                if mods & num_lock:
+                    m |= 128
                 if action > 1 or m:
                     ans += f';{m + 1}'
                     if action > 1:
@@ -422,6 +426,22 @@ class TestKeys(BaseTest):
         ae(q(text='a'), 'a')
         ae(q(action=repeat), 'a')
         ae(q(action=release), '')
+
+        # in legacy mode keypad keys are encoded as their non-keypad equivalents,
+        # whatever the modifiers, unless they are disambiguated
+        kp_keys = {f'KP_{i}': str(i) for i in range(10)}
+        kp_keys.update(KP_DECIMAL='.', KP_DIVIDE='/', KP_MULTIPLY='*', KP_SUBTRACT='-', KP_ADD='+', KP_EQUAL='=')
+        for name, ch in kp_keys.items():
+            k = getattr(defines, f'GLFW_FKEY_{name}')
+            for mods in (0, shift, ctrl, alt, ctrl | alt, ctrl | shift, alt | shift, num_lock, ctrl | num_lock, alt | num_lock):
+                ae(enc(k, mods=mods), enc(ord(ch), mods=mods), f'{name} {mods=}')
+            for mods in (0, shift, ctrl, alt, ctrl | alt, num_lock, ctrl | num_lock):
+                for flags in (0b1, 0b1000, 0b11000):
+                    ae(enc(k, mods=mods, key_encoding_flags=flags), csi(mods, num=k), f'{name} {mods=} {flags=}')
+        # keypad digits with modifiers behave exactly like the main row digits
+        ae(enc(defines.GLFW_FKEY_KP_5, mods=alt), '\x1b5')
+        ae(enc(defines.GLFW_FKEY_KP_3, mods=ctrl), '\x1b')
+        ae(enc(defines.GLFW_FKEY_KP_8, mods=ctrl), '\x7f')
 
         # test disambiguate
         dq = partial(enc, key_encoding_flags=0b1)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kovidgoyal/kitty/kittens/ssh"
 	"github.com/kovidgoyal/kitty/tools/utils"
 
 	"github.com/google/go-cmp/cmp"
@@ -29,13 +30,29 @@ func TestDiffCollectWalk(t *testing.T) {
 	_ = os.MkdirAll(j("f"), 0o700)
 	_ = os.WriteFile(j("f/g"), nil, 0o600)
 	_ = os.WriteFile(j("h space"), nil, 0o600)
+	// A symlink inside the tree is a single entry. Do not also visit linked/g.
+	if err := os.Symlink("f", j("linked")); err != nil {
+		t.Fatal(err)
+	}
 
-	expected_names := utils.NewSetWithItems("d", "e", "f/g", "h space")
+	checkDiffWalk(t, tdir)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(tdir, link); err != nil {
+		t.Fatal(err)
+	}
+	checkDiffWalk(t, link)
+}
+
+func checkDiffWalk(t *testing.T, tdir string) {
+	t.Helper()
+	j := func(name string) string { return filepath.Join(tdir, name) }
+	expected_names := utils.NewSetWithItems("d", "e", "f/g", "h space", "linked")
 	expected_pmap := map[string]string{
 		"d":       j("d"),
 		"e":       j("e"),
 		"f/g":     j("f/g"),
 		"h space": j("h space"),
+		"linked":  j("linked"),
 	}
 	names := utils.NewSet[string](16)
 	pmap := make(map[string]string, 16)
@@ -50,5 +67,162 @@ func TestDiffCollectWalk(t *testing.T) {
 	}
 	if diff := cmp.Diff(expected_pmap, pmap); diff != "" {
 		t.Fatal(diff)
+	}
+}
+
+func TestDiffCollectRenames(t *testing.T) {
+	init_caches()
+	conf = NewConfig()
+	defer func() { conf = nil }()
+	tdir := t.TempDir()
+	left, right := filepath.Join(tdir, "left"), filepath.Join(tdir, "right")
+	w := func(path, data string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// two removed files with the same contents and only one added file
+	w(filepath.Join(left, "a"), "same\n")
+	w(filepath.Join(left, "b"), "same\n")
+	w(filepath.Join(right, "c"), "same\n")
+	w(filepath.Join(left, "d"), "other\n")
+	w(filepath.Join(right, "e"), "other\n")
+	// a file with the same name is preferred over one that sorts earlier
+	w(filepath.Join(left, "f", "LICENSE"), "license\n")
+	w(filepath.Join(left, "g", "COPYING"), "license\n")
+	w(filepath.Join(right, "h", "COPYING"), "license\n")
+	c, err := create_collection(left, right)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual := []string{}
+	if err = c.Apply(func(path, typ, changed_path string) error {
+		ans := typ + " " + path_name_map[path]
+		if changed_path != "" {
+			ans += " " + path_name_map[changed_path]
+		}
+		actual = append(actual, ans)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expected := []string{"rename a c", "removal b", "rename d e", "removal f/LICENSE", "rename g/COPYING h/COPYING"}
+	if diff := cmp.Diff(expected, actual); diff != "" {
+		t.Fatal(diff)
+	}
+}
+
+// Symlinks that cannot be read as files are compared by their targets
+func TestDiffCollectSymlinks(t *testing.T) {
+	init_caches()
+	conf = NewConfig()
+	diff_cmd = []string{"false"} // must not be used for such symlinks
+	defer func() { conf, diff_cmd = nil, nil }()
+	tdir := t.TempDir()
+	left, right := filepath.Join(tdir, "left"), filepath.Join(tdir, "right")
+	for _, x := range []string{left, right} {
+		if err := os.MkdirAll(filepath.Join(x, "d"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln := func(target, side, name string) {
+		t.Helper()
+		if err := os.Symlink(target, filepath.Join(side, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// unchanged
+	ln("d", left, "same-dir")
+	ln("d", right, "same-dir")
+	ln("missing", left, "same-broken")
+	ln("missing", right, "same-broken")
+	// changed target, with a name that looks like an image
+	ln("d", left, "changed.png")
+	ln("missing", right, "changed.png")
+	// a symlink replaced by a file whose contents are the old target
+	ln("missing", left, "replaced")
+	if err := os.WriteFile(filepath.Join(right, "replaced"), []byte("missing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln("loop", right, "loop")
+	ln("d", right, "added")
+
+	c, err := create_collection(left, right)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual := []string{}
+	if err = c.Apply(func(path, typ, changed_path string) error {
+		actual = append(actual, typ+" "+path_name_map[path])
+		if !is_path_text(path) || is_image(path) {
+			t.Fatalf("%s is not treated as text", path)
+		}
+		if typ == "diff" {
+			patch, err := do_diff(path, changed_path, 3)
+			if err != nil {
+				return err
+			}
+			// identical text is reported as a mode change
+			expected := 1
+			if path_name_map[path] == "replaced" {
+				expected = 0
+			}
+			if patch.Len() != expected {
+				t.Fatalf("unexpected number of hunks for %s: %d", path, patch.Len())
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]string{"add added", "diff changed.png", "add loop", "diff replaced"}, actual); diff != "" {
+		t.Fatal(diff)
+	}
+}
+
+func TestDiffRemoteNames(t *testing.T) {
+	init_caches()
+	conf = NewConfig()
+	defer func() { conf = nil }()
+	tdir := t.TempDir()
+	t.Setenv("TMPDIR", tdir)
+	// SSHExe() caches its result, so changing PATH is not enough
+	orig_ssh_exe := ssh.SSHExe
+	ssh.SSHExe = func() string { return filepath.Join(tdir, "ssh") }
+	defer func() { ssh.SSHExe = orig_ssh_exe }()
+	// a fake ssh that runs the command locally
+	if err := os.WriteFile(filepath.Join(tdir, "ssh"), []byte("#!/bin/sh\nshift\nexec \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tdir, "f"), []byte("data\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name := strings.TrimPrefix(filepath.Join(tdir, "f"), "/")
+	for _, hosts := range [][2]string{{"one", "two"}, {"web-prod", "db-prod"}, {"user@my-host.example.com", "my-host-2"}} {
+		var paths [2]string
+		for i, host := range hosts {
+			path, err := get_remote_file("ssh:" + host + ":/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			paths[i] = path
+		}
+		c, err := create_collection(paths[0], paths[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = c.Apply(func(path, typ, changed_path string) error {
+			actual := [2]string{path_name_map[path], path_name_map[changed_path]}
+			if diff := cmp.Diff([2]string{hosts[0] + ":" + name, hosts[1] + ":" + name}, actual); diff != "" {
+				t.Fatal(diff)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

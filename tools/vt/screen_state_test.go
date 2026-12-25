@@ -82,8 +82,8 @@ func state_dump(s *Screen) string {
 			}
 			for _, r := range img.refs {
 				if r.virtual_ref_id == 0 {
-					fmt.Fprintf(&b, "  ref %d at %d,%d virtual: %v %dx%d z: %d src: %v,%v,%v,%v offset: %d,%d\n", r.client_id, r.start_row, r.start_column,
-						r.is_virtual_ref, r.num_cols, r.num_rows, r.z_index, r.src_x, r.src_y, r.src_width, r.src_height, r.cell_x_offset, r.cell_y_offset)
+					fmt.Fprintf(&b, "  ref %d at %d,%d virtual: %v %dx%d z: %d src: %v,%v,%v,%v sampling: %v offset: %d,%d\n", r.client_id, r.start_row, r.start_column,
+						r.is_virtual_ref, r.num_cols, r.num_rows, r.z_index, r.src_x, r.src_y, r.src_width, r.src_height, r.sampling_mode, r.cell_x_offset, r.cell_y_offset)
 					if parent := gm.img_by_internal_id(r.parent.img); parent != nil {
 						var pid uint32
 						if pr := parent.ref_by_internal_id(r.parent.ref); pr != nil {
@@ -111,6 +111,9 @@ func check_state_round_trip(t *testing.T, name string, cols, lines, scrollback u
 		}
 		s.CellWidth, s.CellHeight = 10, 20
 		s.Output = &strings.Builder{}
+		// release the glyphs of the screen now, rather than when it is garbage collected at some unspecified time,
+		// which changes the global glyph memory under tests that check it, such as TestScreenCloseReleasesGlyphs
+		t.Cleanup(s.Close)
 		return s
 	}
 	a := screen()
@@ -159,8 +162,9 @@ func TestWriteState(t *testing.T) {
 		{"blank cells with style", 10, 3, 5, "a\x1b[44m\x1b[3X\x1b[5Cb\x1b[m\r\n\x1b[42m\x1b[K"},
 		{"blank last cell of a wrapped row", 5, 3, 5, "abcd\x1b[41m\x1b[X\x1b[5Gxyz"},
 		{"alternate screen", 10, 4, 10, "main\r\n\x1b[?1049h\x1b[2Jalt\x1b[2;3H\x1b[?25l"},
-		{"modes", 10, 4, 10, "\x1b[4h\x1b[20h\x1b[?1h\x1b[?5h\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[?2031h\x1b[?2048h\x1b[?2033h\x1b[>5u"},
+		{"modes", 10, 4, 10, "\x1b[4h\x1b[20h\x1b[?1h\x1b[?5h\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[?2031h\x1b[?2048h\x1b[?2033h\x1b[>5u\x1b[?737769l"},
 		{"saved modes", 10, 4, 10, "\x1b[?1h\x1b[?7l\x1b[?s\x1b[?1l\x1b[?7h"},
+		{"saved IME mode", 10, 4, 10, "\x1b[?8441l\x1b[?s\x1b[?8441h"},
 		{"margins and origin mode", 10, 6, 10, "abc\x1b[2;5r\x1b[?6h\x1b[2;3Hx"},
 		{"saved cursor in origin mode", 10, 6, 10, "abc\x1b[2;5r\x1b[?6h\x1b[3;3H\x1b7\x1b[?6l\x1b[r\x1b[H"},
 		{"saved cursor waiting to wrap after a blank cell", 5, 3, 5, "abcde\x1b7\x1b[1;5H\x1b[X\x1b[H"},
@@ -192,6 +196,8 @@ func TestWriteState(t *testing.T) {
 		// the rows of the line that scroll into the history before it ends have an image and a mark
 		{"wrapped line taller than the screen", 5, 3, 10, "x\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1,q=2;" + px(3, 1) + "\x1b\\abcdefghij\x1b]133;C\x1b\\klmnopqrstuvwxy" +
 			"\x1b_Ga=T,f=24,s=1,v=1,i=2,C=1,q=2;" + px(3, 2) + "\x1b\\z"},
+		{"images that are not sampled outside their source rectangle", 20, 6, 50, "\x1b_Ga=T,f=24,s=2,v=2,i=1,x=1,w=1,c=4,k=1,q=2;" + px(12, 1) +
+			"\x1b\\\x1b_Ga=T,f=24,s=2,v=2,i=2,U=1,c=2,r=1,k=2,q=2;" + px(12, 2) + "\x1b\\\x1b_Ga=p,i=1,p=5,k=2,q=2\x1b\\"},
 		{"images on the alternate screen", 20, 6, 50, "\x1b[?1049h\x1b_Ga=T,f=24,s=1,v=1,i=4,q=2;" + px(3, 7) + "\x1b\\"},
 	} {
 		if !check_state_round_trip(t, c.name, c.cols, c.lines, c.scrollback, c.input) {

@@ -112,6 +112,40 @@ def run_build(args: Any) -> None:
     call('python ../bypy macos shutdown', echo=True)
     call('make debug')
     call('./setup.py', 'build-static-binaries', *setup_options)
+    compress_static_kittens()
+
+
+def static_kittens() -> List[str]:
+    return sorted(p for p in glob.glob('build/static/kitten-*') if not p.endswith(('.sig', '.xz')))
+
+
+def compress_static_kittens() -> None:
+    # Create xz compressed copies of the static kittens for faster
+    # downloads. Each file is compressed by its own single threaded xz process
+    # with all files compressed in parallel, as multi-threaded xz splits the
+    # input into blocks, which hurts compression ratio. A 16MiB dictionary
+    # compresses as well as larger ones for a file of this size while keeping
+    # the memory needed to decompress low. CRC32 is used for compatibility
+    # with minimal xz decoders such as the one in busybox.
+    from concurrent.futures import ThreadPoolExecutor
+
+    kittens = static_kittens()
+    if not kittens:
+        raise SystemExit('No static binaries found to compress')
+    print(f'Compressing {len(kittens)} static kittens with xz...', flush=True)
+    st = time.monotonic()
+
+    def compress(path: str) -> None:
+        cmd = ['xz', '--keep', '--force', '--threads=1', '--check=crc32', '--lzma2=preset=9e,dict=16MiB', path]
+        cp = subprocess.run(cmd)
+        if cp.returncode != 0:
+            raise SystemExit(f'Compressing {path} failed with exit code: {cp.returncode}')
+
+    with ThreadPoolExecutor(max_workers=min(len(kittens), os.cpu_count() or 1)) as executor:
+        # Consume the iterator so that the first failure is raised
+        for _ in executor.map(compress, kittens):
+            pass
+    print(f'Compressed static kittens in {time.monotonic() - st:.1f} seconds', flush=True)
 
 
 def run_tag(args: Any) -> None:
@@ -443,9 +477,21 @@ class GitHub:  # {{{
         if 'assets' in release:
             d: List[Dict[str, Any]] = release['assets']
         else:
-            d = self.make_request_with_retries(
-                release['assets_url'], params={'per_page': '64'}, failure_msg='Failed to get assets for release', return_data=True
-            )
+            # Paginate as a release has more assets than fit in a single page
+            d = []
+            per_page = 100  # the maximum allowed by GitHub
+            page = 1
+            while True:
+                q: List[Dict[str, Any]] = self.make_request_with_retries(
+                    release['assets_url'],
+                    params={'per_page': str(per_page), 'page': str(page)},
+                    failure_msg='Failed to get assets for release',
+                    return_data=True,
+                )
+                d.extend(q)
+                if len(q) < per_page:
+                    break
+                page += 1
         return d
 
     def create_release(self) -> Dict[str, Any]:
@@ -499,13 +545,18 @@ def files_for_upload() -> Dict[str, str]:
         files[path] = desc
         signatures[path] = f'GPG signature for {desc}'
     b = len(files)
-    for path in glob.glob('build/static/kitten-*'):
-        if path.endswith('.sig'):
-            continue
+    for path in static_kittens():
         path = os.path.abspath(path)
         exe_name = os.path.basename(path)
         files[path] = f'Static {exe_name} executable'
         signatures[path] = f'GPG signature for static {exe_name} executable'
+        xz_path = f'{path}.xz'
+        # xz copies the mtime of the input file to the output file, so a
+        # fresh .xz has the same mtime as its binary, hence the use of < here
+        if not os.path.exists(xz_path) or os.path.getmtime(xz_path) < os.path.getmtime(path):
+            raise SystemExit(f'The xz compressed static binary {xz_path} is missing or out of date')
+        files[xz_path] = f'xz compressed static {exe_name} executable'
+        signatures[xz_path] = f'GPG signature for xz compressed static {exe_name} executable'
     if len(files) == b:
         raise SystemExit('No static binaries found')
 
@@ -595,6 +646,24 @@ def check_release_branch(will_tag: bool) -> str:
     return branch
 
 
+def check_domain_changes_for_1_0_0() -> None:
+    "Ensure the manual changes needed for releasing domain support have been made"
+    current = parse_version(version)
+    if current is None:
+        raise SystemExit(f'Invalid version: {version}')
+    if current < (1, 0, 0):
+        return
+    errors = []
+    with open('kittens/ssh/domain.go') as f:
+        if re.search(r'^const domain_kitten_version = "latest"$', f.read(), flags=re.MULTILINE) is None:
+            errors.append('Change domain_kitten_version in kittens/ssh/domain.go to "latest"')
+    with open('docs/kittens/daemon.rst') as f:
+        if re.search(r'Until\s+version\s+1\.0\.0\s+is\s+released', f.read()) is not None:
+            errors.append('Remove the note about installing the nightly build of kitten from docs/kittens/daemon.rst')
+    if errors:
+        raise SystemExit('\n'.join([f'Cannot release {version} until the following changes are made:'] + errors))
+
+
 def safe_read(path: str) -> str:
     with suppress(FileNotFoundError):
         with open(path) as f:
@@ -677,6 +746,7 @@ def main() -> None:
         require_git_master()
     else:
         release_branch = check_release_branch('tag' in actions)
+        check_domain_changes_for_1_0_0()
     if not args.only:
         from_branch = '' if release_branch == 'master' else f' from branch \033[91m{release_branch}\033[m'
         try:

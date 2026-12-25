@@ -390,6 +390,18 @@ func TestImageFilePolicy(t *testing.T) {
 	if r := st.load('s', name, nil); r != ok_response {
 		t.Fatalf("got the response %q", r)
 	}
+	// it is unlinked by the policy if that wants to
+	var unlinked []string
+	st.s.ImageFilePolicy.UnlinkSharedMemory = func(name string) { unlinked = append(unlinked, name) }
+	name = create_shm(t, data)
+	for range 2 {
+		if r := st.load('s', name, nil); r != ok_response {
+			t.Fatalf("got the response %q", r)
+		}
+	}
+	if len(unlinked) != 2 || unlinked[0] != name || unlinked[1] != name {
+		t.Fatalf("The shared memory objects that were unlinked by the policy: %v", unlinked)
+	}
 }
 
 func TestPathInTempDir(t *testing.T) {
@@ -403,4 +415,63 @@ func TestPathInTempDir(t *testing.T) {
 	if home, err := os.UserHomeDir(); err == nil && !strings.HasPrefix(home, os.TempDir()) && is_path_in_temp_dir(filepath.Join(home, "x")) {
 		t.Fatal("a path in the home directory is in a temporary directory")
 	}
+}
+
+func TestReadImageData(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "image")
+	if err := os.WriteFile(path, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var policy ImageFilePolicy
+	for _, x := range []struct {
+		path         string
+		offset, size uint32
+		max          uint64
+		want         string
+		ok           bool
+	}{
+		{path, 0, 0, 100, "0123456789", true},
+		{path, 0, 0, 4, "0123", true},
+		{path, 3, 2, 100, "34", true},
+		{path + "x", 0, 0, 100, "", false},
+		{filepath.Dir(path), 0, 0, 100, "", false},
+		{strings.Repeat("x", max_image_filename_size+1), 0, 0, 100, "", false},
+	} {
+		data, _, ok := policy.ReadImageData('f', x.path, x.offset, x.size, x.max)
+		if string(data) != x.want || ok != x.ok {
+			t.Fatalf("Unexpected result for %+v: %#v %v", x, string(data), ok)
+		}
+	}
+	policy.OkToReadPath = func(string) bool { return false }
+	if _, _, ok := policy.ReadImageData('f', path, 0, 0, 100); ok {
+		t.Fatal("Read a file that is not allowed")
+	}
+}
+
+func TestImageFilePolicyReadData(t *testing.T) {
+	st := new_file_test_state(t)
+	data := test_image_data()
+	var deleted []string
+	var opened, ok bool
+	st.s.ImageFilePolicy = ImageFilePolicy{
+		ReadData: func(transmission_type byte, name string, offset, size uint32, max_to_read uint64) ([]byte, bool, bool) {
+			if transmission_type != 't' || name != "/tty-graphics-protocol" || offset != 0 || size != 0 || max_to_read != uint64(len(data)) {
+				t.Errorf("Unexpected arguments: %c %s %d %d %d", transmission_type, name, offset, size, max_to_read)
+			}
+			return bytes.Clone(data), opened, ok
+		},
+		DeleteTempFile: func(p string) { deleted = append(deleted, p) },
+	}
+	load := func(want string, num_deleted int) {
+		t.Helper()
+		if r := st.load('t', "/tty-graphics-protocol", nil); r != want || len(deleted) != num_deleted {
+			t.Fatalf("got the response %q, deleted: %v", r, deleted)
+		}
+	}
+	load(generic_file_error, 0)
+	opened = true
+	load(generic_file_error, 1)
+	ok = true
+	load(ok_response, 2)
+	st.expect_image(data)
 }

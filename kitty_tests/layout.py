@@ -677,6 +677,90 @@ class TestLayout(BaseTest):
         q(all_windows)
         self.ae(sorted(q.pairs_root.all_window_ids()), [2, 3, 4])
 
+    def test_set_enabled_layouts_current_layout(self):
+        from kitty.layout.interface import create_layout_object_for
+        from kitty.tabs import Tab as RealTab
+
+        tab = SimpleNamespace(
+            _current_layout_name=None,
+            _used_layouts={},
+            create_layout_object=lambda name: create_layout_object_for(name, 1, 1),
+            mark_tab_bar_dirty=lambda: None,
+            relayout=lambda: None,
+        )
+        tab._set_current_layout = lambda name: RealTab._set_current_layout(tab, name)
+
+        for current, enabled, expected in (
+            # the current layout is enabled with options, it must not switch away from it
+            ('tall', ['stack', 'tall:bias=70'], 'tall:bias=70'),
+            ('tall:bias=30', ['stack', 'tall:bias=70'], 'tall:bias=70'),
+            # enabled exactly, or by its bare name, so it is left alone
+            ('tall:bias=70', ['tall:bias=30', 'tall:bias=70'], 'tall:bias=70'),
+            ('tall:bias=30', ['stack', 'tall'], 'tall:bias=30'),
+            # not enabled at all
+            ('tall', ['stack', 'grid'], 'stack'),
+        ):
+            with self.subTest(current=current, enabled=enabled):
+                tab.current_layout, tab._current_layout_name = create_layout_object_for(current, 1, 1), current
+                tab._last_used_layout = 'grid'
+                before = tab.current_layout
+                RealTab.set_enabled_layouts(tab, enabled)
+                self.ae(tab._current_layout_name, expected)
+                self.ae(tab.current_layout.full_name, expected)
+                self.assertIs(tab.current_layout is before, current == expected)
+                # changing only the options is not a switch to another layout
+                self.ae(tab._last_used_layout, current if expected == 'stack' else 'grid')
+
+    def test_toggle_layout(self):
+        from kitty.tabs import Tab as RealTab
+
+        for enabled, current, name in (
+            (['tall', 'stack'], 'stack', 'stack'),
+            (['tall', 'stack'], 'stack', 'Stack'),
+            # enabled with options
+            (['tall', 'splits:split_axis=horizontal'], 'splits:split_axis=horizontal', 'splits'),
+            (['tall', 'tall:bias=30', 'tall:bias=70'], 'tall:bias=70', 'tall:bias=7'),
+            # the current layout is not itself one of the enabled layouts
+            (['tall', 'stack'], 'tall:bias=30', 'tall:bias=30'),
+            (['tall', 'grid'], 'stack', 'stack'),
+            (['tall:bias=30', 'tall:bias=70'], 'tall', 'tall'),
+        ):
+            with self.subTest(enabled=enabled, current=current, name=name):
+                tab = SimpleNamespace(enabled_layouts=enabled, _current_layout_name=current, _last_used_layout='fat', relayout=lambda: None)
+
+                def set_current_layout(x, tab=tab):
+                    tab._last_used_layout, tab._current_layout_name = tab._current_layout_name, x
+
+                tab._set_current_layout = set_current_layout
+                for method in ('match_layout_name', 'goto_layout', 'last_used_layout', 'toggle_layout'):
+                    setattr(tab, method, getattr(RealTab, method).__get__(tab))
+                tab.toggle_layout(name)
+                self.ae(tab._current_layout_name, 'fat')
+                # and it toggles back again
+                if current in enabled:
+                    tab.toggle_layout(name)
+                    self.ae(tab._current_layout_name, current)
+
+    def test_reselecting_current_layout(self):
+        from kitty.tabs import Tab as RealTab
+
+        tab = SimpleNamespace(
+            enabled_layouts=['tall', 'stack'],
+            _current_layout_name='tall',
+            _last_used_layout=None,
+            _used_layouts={},
+            relayout=lambda: None,
+            create_layout_object=lambda name: name,
+            mark_tab_bar_dirty=lambda: None,
+        )
+        for method in ('_set_current_layout', 'match_layout_name', 'goto_layout', 'last_used_layout', 'toggle_layout'):
+            setattr(tab, method, getattr(RealTab, method).__get__(tab))
+        tab.goto_layout('stack')
+        tab.goto_layout('stack')
+        self.ae(tab._last_used_layout, 'tall')
+        tab.toggle_layout('stack')
+        self.ae(tab._current_layout_name, 'tall')
+
     def test_layout_opts_serialization(self):
         opts = SplitsLayoutOpts({})
         s = opts.serialized()
@@ -1806,7 +1890,7 @@ class TestWindowHelpers(BaseTest):
             is_quitting = Boss.is_quitting
 
             def __init__(self):
-                self.os_window_map = {1: [['w1', 'w2']]}
+                self.os_window_map = {1: [[SimpleNamespace(child=SimpleNamespace(domain_address=x)) for x in window_domains]]}
                 self.active_window = None
                 self.quit_confirmation_window_id = 0
                 self.quit_confirmed = False
@@ -1837,6 +1921,8 @@ class TestWindowHelpers(BaseTest):
             elif cause >= 0:
                 state['cause'] = cause
 
+        window_domains = ['', '']
+
         # quit() is called while the request is CONFIRMABLE_CLOSE_REQUESTED, which, like
         # NO_CLOSE_REQUESTED, is not a confirmation being shown
         def run(cause, confirm_quit_on_logout):
@@ -1865,6 +1951,10 @@ class TestWindowHelpers(BaseTest):
         boss, request = run(f.QUIT_CAUSE_OS_REQUEST, False)
         self.ae((boss.confirmations, request), (1, f.IMPERATIVE_CLOSE_REQUESTED))
         self.ae(state['cause'], f.QUIT_CAUSE_LOGOUT)
+        # programs in domains keep running
+        window_domains = ['local:', 'local:']
+        boss, request = run(f.QUIT_CAUSE_OS_REQUEST, False)
+        self.ae((boss.confirmations, request), (0, f.IMPERATIVE_CLOSE_REQUESTED))
 
     def test_deferred_watcher_calls(self):
         timers = []

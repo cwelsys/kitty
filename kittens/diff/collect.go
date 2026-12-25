@@ -4,11 +4,13 @@ package diff
 
 import (
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/kovidgoyal/kitty/tools/utils"
@@ -23,6 +25,7 @@ var lines_cache *utils.LRUCache[string, []string]
 var light_highlighted_lines_cache *utils.LRUCache[string, []string]
 var dark_highlighted_lines_cache *utils.LRUCache[string, []string]
 var is_text_cache *utils.LRUCache[string, bool]
+var link_cache *utils.LRUCache[string, link_info]
 
 func init_caches() {
 	path_name_map = make(map[string]string, 32)
@@ -36,17 +39,44 @@ func init_caches() {
 	light_highlighted_lines_cache = utils.NewLRUCache[string, []string](sz)
 	dark_highlighted_lines_cache = utils.NewLRUCache[string, []string](sz)
 	hash_cache = utils.NewLRUCache[string, string](sz)
+	link_cache = utils.NewLRUCache[string, link_info](sz)
 }
 
-func add_remote_dir(val string) {
-	x := filepath.Base(val)
-	idx := strings.LastIndex(x, "-")
-	if idx > -1 {
-		x = x[idx+1:]
-	} else {
-		x = ""
+func add_remote_dir(path, hostname string) {
+	remote_dirs[path] = hostname
+}
+
+type link_info struct {
+	target          string
+	compare_as_link bool
+}
+
+// link_target returns the target of path if it is a symlink that cannot be read
+// as a file, that is, a broken one or one pointing to a directory. Such symlinks
+// are compared by their targets, like git does. All other symlinks are followed.
+func link_target(path string) (string, bool) {
+	ans := link_cache.MustGetOrCreate(path, func(path string) (ans link_info) {
+		if s, err := os.Lstat(path); err != nil || s.Mode()&fs.ModeSymlink == 0 {
+			return
+		}
+		s, err := os.Stat(path)
+		broken := errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP)
+		if broken || (err == nil && s.IsDir()) {
+			// on failure the path is read as a file, which reports the error
+			if target, err := os.Readlink(path); err == nil {
+				ans = link_info{target, true}
+			}
+		}
+		return
+	})
+	return ans.target, ans.compare_as_link
+}
+
+func stat_for_path(path string) (fs.FileInfo, error) {
+	if _, is_link := link_target(path); is_link {
+		return os.Lstat(path)
 	}
-	remote_dirs[val] = x
+	return os.Stat(path)
 }
 
 func mimetype_for_path(path string) string {
@@ -66,6 +96,9 @@ func mimetype_for_path(path string) string {
 
 func data_for_path(path string) (string, error) {
 	return data_cache.GetOrCreate(path, func(path string) (string, error) {
+		if target, is_link := link_target(path); is_link {
+			return target, nil
+		}
 		ans, err := os.ReadFile(path)
 		return utils.UnsafeBytesToString(ans), err
 	})
@@ -73,6 +106,9 @@ func data_for_path(path string) (string, error) {
 
 func size_for_path(path string) (int64, error) {
 	return size_cache.GetOrCreate(path, func(path string) (int64, error) {
+		if target, is_link := link_target(path); is_link {
+			return int64(len(target)), nil
+		}
 		s, err := os.Stat(path)
 		if err != nil {
 			return 0, err
@@ -82,6 +118,9 @@ func size_for_path(path string) (int64, error) {
 }
 
 func is_image(path string) bool {
+	if _, is_link := link_target(path); is_link {
+		return false
+	}
 	return strings.HasPrefix(mimetype_for_path(path), "image/")
 }
 
@@ -259,7 +298,9 @@ func walk(base string, patterns []string, names *utils.Set[string], pmap, path_n
 	if err != nil {
 		return err
 	}
-	return filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+	// A trailing separator makes WalkDir's Lstat follow a symlink at the
+	// root without following symlinks to directories inside the tree.
+	return filepath.WalkDir(base+utils.Sep, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -315,8 +356,8 @@ func (self *Collection) collect_files(left, right string) error {
 			changed_names.Add(n)
 			self.add_change(left_path_map[n], right_path_map[n])
 		} else {
-			if lstat, err := os.Stat(left_path_map[n]); err == nil {
-				if rstat, err := os.Stat(right_path_map[n]); err == nil {
+			if lstat, err := stat_for_path(left_path_map[n]); err == nil {
+				if rstat, err := stat_for_path(right_path_map[n]); err == nil {
 					if lstat.Mode() != rstat.Mode() {
 						// identical files with only a mode change
 						changed_names.Add(n)
@@ -341,21 +382,35 @@ func (self *Collection) collect_files(left, right string) error {
 			return err
 		}
 	}
-	for name, rh := range rhash {
-		found := false
-		for n, ah := range ahash {
-			if ah == rh {
+	added_names := utils.Sort(added.AsSlice(), strings.Compare)
+	removed_names := utils.Sort(removed.AsSlice(), strings.Compare)
+	renamed := utils.NewSet[string](removed.Len())
+	// Pair files that also have the same name first, so that they are not
+	// claimed by some other file with the same contents
+	for _, same_name_only := range []bool{true, false} {
+		for _, name := range removed_names {
+			if renamed.Has(name) {
+				continue
+			}
+			for _, n := range added_names {
+				if !added.Has(n) || ahash[n] != rhash[name] || (same_name_only && filepath.Base(n) != filepath.Base(name)) {
+					continue
+				}
 				ld, _ := data_for_path(left_path_map[name])
 				rd, _ := data_for_path(right_path_map[n])
-				if ld == rd {
+				_, left_is_link := link_target(left_path_map[name])
+				_, right_is_link := link_target(right_path_map[n])
+				if ld == rd && left_is_link == right_is_link {
 					self.add_rename(left_path_map[name], right_path_map[n])
 					added.Discard(n)
-					found = true
+					renamed.Add(name)
 					break
 				}
 			}
 		}
-		if !found {
+	}
+	for _, name := range removed_names {
+		if !renamed.Has(name) {
 			self.add_removal(left_path_map[name])
 		}
 	}

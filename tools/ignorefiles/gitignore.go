@@ -24,9 +24,8 @@ type GitPattern struct {
 }
 
 type Gitignore struct {
-	patterns                   []GitPattern
-	index_of_last_negated_rule int
-	line_number_offset         int
+	patterns           []GitPattern
+	line_number_offset int
 }
 
 func (g Gitignore) Len() int { return len(g.patterns) }
@@ -35,35 +34,19 @@ func (g Gitignore) IsIgnored(relpath string, ftype os.FileMode) (is_ignored bool
 	if os.PathSeparator != '/' {
 		relpath = strings.ReplaceAll(relpath, string(os.PathSeparator), "/")
 	}
-	linenum_of_matching_rule = -1
-	for i, pat := range g.patterns {
-		if is_ignored {
-			if i > g.index_of_last_negated_rule {
-				break
-			}
-			if pat.negated && pat.Match(relpath, ftype) {
-				is_ignored = false
-				linenum_of_matching_rule = pat.line_number
-				pattern = pat.pattern
-			}
-		} else {
-			if !pat.negated && pat.Match(relpath, ftype) {
-				is_ignored = true
-				linenum_of_matching_rule = pat.line_number
-				pattern = pat.pattern
-			}
+	// the last matching rule wins
+	for _, pat := range slices.Backward(g.patterns) {
+		if pat.Match(relpath, ftype) {
+			return !pat.negated, pat.line_number, pat.pattern
 		}
 	}
-	return
+	return false, -1, ""
 }
 
 func (g *Gitignore) load_line(line string, line_number int) {
 	if p, skipped_line := CompileGitIgnoreLine(line); !skipped_line {
 		p.line_number = g.line_number_offset + line_number
 		g.patterns = append(g.patterns, p)
-		if p.negated {
-			g.index_of_last_negated_rule = len(g.patterns) - 1
-		}
 	}
 }
 
@@ -113,25 +96,15 @@ func (p GitPattern) Match(path string, ftype fs.FileMode) bool {
 	return p.matcher(path)
 }
 
+// Patterns match only the path itself, not the contents of a directory that
+// they name, callers check the parent directories themselves
 func anchored_single_match(path string, pattern string) bool {
-	name, _, _ := strings.Cut(path, "/")
-	matches, err := filepath.Match(pattern, name)
+	matches, err := filepath.Match(pattern, path)
 	return err == nil && matches
 }
 
-func unanchored_single_match(path string, pattern string) bool {
-	for path != "" {
-		var name string
-		name, path, _ = strings.Cut(path, "/")
-		matches, err := filepath.Match(pattern, name)
-		if err != nil {
-			return false
-		}
-		if matches {
-			return true
-		}
-	}
-	return false
+func basename_match(path string, pattern string) bool {
+	return anchored_single_match(path[strings.LastIndexByte(path, '/')+1:], pattern)
 }
 
 func anchored_simple_match(path string, parts []string) bool {
@@ -146,40 +119,66 @@ func anchored_simple_match(path string, parts []string) bool {
 }
 
 func anchored_full_match(path string, parts []string) bool {
-	pos, last := 0, len(parts)-1
-	for pos <= last && path != "" {
+	for ; len(parts) > 0 && parts[0] != "**"; parts = parts[1:] {
+		if path == "" {
+			return false
+		}
 		var name string
 		name, path, _ = strings.Cut(path, "/")
-		switch parts[pos] {
-		case "**":
-			for pos+1 < len(parts) && parts[pos+1] == "**" {
-				pos++
-			}
-			if pos == last {
-				return true
-			}
-			pos++
-			for {
-				matches, err := filepath.Match(parts[pos], name)
-				if err != nil {
-					return false
-				}
-				if matches {
-					return anchored_full_match(path, parts[pos+1:])
-				}
-				if path == "" {
-					return false
-				}
-				name, path, _ = strings.Cut(path, "/")
-			}
-		default:
-			if matches, err := filepath.Match(parts[pos], name); err != nil || !matches {
-				return false
-			}
-			pos++
+		if matches, err := filepath.Match(parts[0], name); err != nil || !matches {
+			return false
 		}
 	}
-	return path == "" && pos > last
+	if len(parts) == 0 {
+		return path == ""
+	}
+	for len(parts) > 0 && parts[0] == "**" {
+		parts = parts[1:]
+	}
+	if len(parts) == 0 {
+		return path != ""
+	}
+	// ** can match any number of directories, so try what follows it at every level
+	for path != "" {
+		if anchored_full_match(path, parts) {
+			return true
+		}
+		_, path, _ = strings.Cut(path, "/")
+	}
+	return false
+}
+
+// Convert the character classes in a gitignore glob to the syntax used by
+// filepath.Match(), which negates them only with ^, not ! and needs a leading ]
+// to be escaped.
+func convert_character_classes(glob string) string {
+	if !strings.Contains(glob, "[") {
+		return glob
+	}
+	ans := strings.Builder{}
+	in_class := false
+	for i := 0; i < len(glob); i++ {
+		ch := glob[i]
+		ans.WriteByte(ch)
+		switch {
+		case ch == '\\' && i+1 < len(glob):
+			i++
+			ans.WriteByte(glob[i])
+		case ch == '[' && !in_class:
+			in_class = true
+			if i+1 < len(glob) && (glob[i+1] == '!' || glob[i+1] == '^') {
+				i++
+				ans.WriteByte('^')
+			}
+			if i+1 < len(glob) && glob[i+1] == ']' {
+				i++
+				ans.WriteString(`\]`)
+			}
+		case ch == ']':
+			in_class = false
+		}
+	}
+	return ans.String()
 }
 
 // Parse a line from a .gitignore file, see man gitignore for the syntax
@@ -239,6 +238,9 @@ func CompileGitIgnoreLine(line string) (ans GitPattern, skipped_line bool) {
 		skipped_line = true
 		return
 	}
+	for i, part := range ans.parts {
+		ans.parts[i] = convert_character_classes(part)
+	}
 	if len(ans.parts) == 1 {
 		pattern := ans.parts[0]
 		if pattern == "**" {
@@ -247,7 +249,7 @@ func CompileGitIgnoreLine(line string) (ans GitPattern, skipped_line bool) {
 			if starts_with_slash {
 				ans.matcher = func(path string) bool { return anchored_single_match(path, pattern) }
 			} else {
-				ans.matcher = func(path string) bool { return unanchored_single_match(path, pattern) }
+				ans.matcher = func(path string) bool { return basename_match(path, pattern) }
 			}
 		}
 	} else {

@@ -5,15 +5,24 @@ import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
 from kitty.fast_data_types import Screen
 from kitty.os_window_size import WindowSize, WindowSizes, initial_window_size_func
-from kitty.session import get_os_window_sizing_data, parse_session, save_as_session
+from kitty.session import close_session_with_confirm, get_os_window_sizing_data, parse_session, save_as_session
 
 from .base import BaseTest, parse_bytes
+
+
+def fake_window_list(groups, **kw):
+    from kitty.window_list import WindowList
+
+    ans = SimpleNamespace(active_group=groups[0], groups=groups, tab_docks=(), tab_floats=(), dock_owner=lambda g: None)
+    ans.__dict__.update(kw)
+    ans.groups_to_save = MethodType(WindowList.groups_to_save, ans)
+    return ans
 
 
 class TestSessions(BaseTest):
@@ -27,6 +36,136 @@ class TestSessions(BaseTest):
             sd = get_os_window_sizing_data(opts, session)
             self.assertTrue(sd.remember_window_size)
             self.ae(initial_window_size_func(sd, remembered)(10, 20, 72, 72, 1, 1), (900, 600))
+
+    def test_remembered_window_position(self) -> None:
+        from kitty.boss import Boss
+        from kitty.fast_data_types import WINDOW_FULLSCREEN, WINDOW_MAXIMIZED, WINDOW_NORMAL
+
+        geometry = ((0, 0, 1920, 1080),)
+        # lists, as the cached values are loaded from JSON
+        cached = {'window-pos': [120, 340], 'monitor-geometry': [list(x) for x in geometry]}
+        with_pos, without_pos = parse_session('os_window_position 5x6\nlaunch\nnew_os_window\nlaunch', self.set_options())
+
+        def os_window(*is_placeholder: bool) -> list[list[Any]]:
+            return [[SimpleNamespace(is_connect_placeholder=x) for x in is_placeholder]]
+
+        def create_args(
+            session: Any = None,
+            enabled: bool = True,
+            others: Any = None,
+            wayland: bool = False,
+            current: Any = geometry,
+            cached: Any = cached,
+            work_areas: Any = geometry,
+            **kw: Any,
+        ) -> Any:
+            self.set_options({'remember_window_position': enabled, 'remember_window_size': True})
+            with (
+                patch('kitty.boss.create_os_window', return_value=2) as create,
+                patch('kitty.boss.TabManager'),
+                patch('kitty.boss.is_wayland', return_value=wayland),
+                patch('kitty.os_window_size.is_wayland', return_value=wayland),
+                patch('kitty.os_window_size.glfw_get_monitor_geometry', return_value=current),
+                patch('kitty.os_window_size.glfw_get_monitor_workarea', return_value=work_areas),
+            ):
+                os_window_map = {} if others is None else {1: others}
+                boss = SimpleNamespace(args=SimpleNamespace(cls='', name='', title=''), cached_values=cached, os_window_map=os_window_map)
+                Boss.add_os_window(cast(Any, boss), session, **kw)
+                return create.call_args
+
+        def position(*a: Any, **kw: Any) -> tuple[int | None, int | None]:
+            ca = create_args(*a, **kw)
+            return ca.kwargs['x'], ca.kwargs['y']
+
+        def state(*a: Any, **kw: Any) -> int | None:
+            return cast(int | None, create_args(*a, **kw).args[5])
+
+        self.ae(position(), (120, 340))
+        self.ae(position(without_pos), (120, 340))
+        # explicit positions win
+        self.ae(position(with_pos), (5, 6))
+        self.ae(position(x=7, y=8), (7, 8))
+        # otherwise the OS window is placed as usual
+        self.ae(position(others=os_window(False)), (None, None))
+        self.ae(position(others=os_window(True, False)), (None, None))
+        # the placeholder shown while resuming is replaced by the real windows
+        self.ae(position(others=os_window(True)), (120, 340))
+        self.ae(position(enabled=False), (None, None))
+        self.ae(position(wayland=True), (None, None))
+        self.ae(position(current=((0, 0, 800, 600),)), (None, None))
+        self.ae(position(cached={}), (None, None))
+        # a dock or panel now covers the position
+        covered = ((200, 0, 1720, 1080),)
+        both = cached | {'monitor-workarea': [list(x) for x in geometry]}
+        self.ae(position(cached=both, work_areas=covered), (None, None))
+        self.ae(position(cached=both), (120, 340))
+        # the OS window was deliberately placed outside the work area
+        self.ae(position(cached=both | {'monitor-workarea': [list(x) for x in covered]}, work_areas=covered), (120, 340))
+        # saved by an older version of kitty
+        old = {'window-pos': [120, 340], 'monitor-workarea': [list(x) for x in geometry]}
+        self.ae(position(cached=old), (120, 340))
+        self.ae(position(cached=old, work_areas=covered), (None, None))
+
+        maximized = cached | {'window-state': 'maximized'}
+        self.ae(state(cached=maximized), WINDOW_MAXIMIZED)
+        self.ae(state(cached=cached | {'window-state': 'fullscreen'}), WINDOW_FULLSCREEN)
+        self.ae(state(cached=maximized, window_state='normal'), WINDOW_NORMAL)
+        self.assertIsNone(state(cached=maximized, others=os_window(False)))
+        self.assertIsNone(state(next(parse_session('os_window_size 80c 24c\nlaunch', self.set_options())), cached=maximized))
+
+    def test_remembering_window_position(self) -> None:
+        from kitty.boss import Boss
+
+        geometry = ((0, 0, 1920, 1080),)
+
+        def remembered(enabled: bool = True, others: bool = False, wayland: bool = False, is_layer_shell: bool = False) -> tuple[Any, Any]:
+            self.set_options({'remember_window_position': enabled})
+            boss = SimpleNamespace(cached_values={}, os_window_map={1: None, 2: None} if others else {1: None}, window_id_map={}, os_window_death_actions={})
+            with (
+                patch('kitty.boss.is_wayland', return_value=wayland),
+                patch('kitty.boss.glfw_get_monitor_geometry', return_value=geometry),
+                patch('kitty.boss.glfw_get_monitor_workarea', return_value=geometry),
+                patch('kitty.boss.cocoa_set_menubar_title'),
+            ):
+                Boss.on_os_window_closed(cast(Any, boss), 1, 120, 340, 640, 400, False, False, is_layer_shell)
+            return boss.cached_values.get('window-pos'), boss.cached_values.get('monitor-geometry')
+
+        self.ae(remembered(), ((120, 340), geometry))
+        # only the position of the last OS window to be closed is remembered
+        self.ae(remembered(others=True), (None, None))
+        self.ae(remembered(enabled=False), (None, None))
+        self.ae(remembered(wayland=True), (None, None))
+        self.ae(remembered(is_layer_shell=True), (None, None))
+
+    def test_remembering_window_state(self) -> None:
+        from kitty.boss import Boss
+
+        def remembered(was_maximized: bool = False, was_fullscreen: bool = False, is_layer_shell: bool = False) -> Any:
+            self.set_options()
+            boss = SimpleNamespace(cached_values={}, os_window_map={1: None}, window_id_map={}, os_window_death_actions={})
+            with patch('kitty.boss.cocoa_set_menubar_title'):
+                Boss.on_os_window_closed(cast(Any, boss), 1, 120, 340, 640, 400, was_maximized, was_fullscreen, is_layer_shell)
+            return boss.cached_values.get('window-state')
+
+        self.ae(remembered(), 'normal')
+        self.ae(remembered(was_maximized=True), 'maximized')
+        self.ae(remembered(was_fullscreen=True), 'fullscreen')
+        # maximized before being made fullscreen
+        self.ae(remembered(was_maximized=True, was_fullscreen=True), 'fullscreen')
+        self.assertIsNone(remembered(was_fullscreen=True, is_layer_shell=True))
+
+    def test_start_as_window_state(self) -> None:
+        from kitty.cli import parse_args
+        from kitty.cli_stub import CLIOptions
+        from kitty.os_window_size import window_state_from_cli
+
+        def state(*args: str) -> str | None:
+            return window_state_from_cli(parse_args(args=list(args), result_class=CLIOptions)[0].start_as)
+
+        self.assertIsNone(state())
+        # an explicit normal must override the remembered and session states
+        self.ae(state('--start-as=normal'), 'normal')
+        self.ae(state('--start-as=fullscreen'), 'fullscreen')
 
     def test_session_os_window_geometry(self) -> None:
         from kitty.fast_data_types import WINDOW_FULLSCREEN, WINDOW_MAXIMIZED, WINDOW_NORMAL
@@ -150,6 +289,43 @@ class TestSessions(BaseTest):
                     assert_error('None of the matching windows')
         boss.edit_file.assert_not_called()
 
+    def test_save_as_session_base_dir(self) -> None:
+        boss = Mock()
+        boss.serialize_state_as_session.side_effect = lambda *a: iter(('launch',))
+        with TemporaryDirectory() as tmp:
+            home, base = Path(tmp, 'home'), Path(tmp, 'base')
+            with patch.dict(os.environ, HOME=str(home)):
+                for path, expected in {
+                    'a.kitty-session': base / 'a.kitty-session',
+                    '~/b.kitty-session': home / 'b.kitty-session',
+                    str(home / 'c.kitty-session'): home / 'c.kitty-session',
+                }.items():
+                    with self.subTest(path=path):
+                        save_as_session(boss, ('--save-only', f'--base-dir={base}', path))
+                        self.assertTrue(expected.is_file())
+        boss.show_error.assert_not_called()
+
+    def test_close_session_by_path(self) -> None:
+        self.set_options({'confirm_os_window_close': (0, False)})
+        window = SimpleNamespace(effective_session_name='work')
+        boss = Mock(all_windows=(window,))
+        boss.close_windows_with_confirmation_msg.return_value = '', 0
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp), patch('kitty.session.config_dir', os.path.join(tmp, 'config')):
+            for session_path, spec in (
+                (os.path.join(tmp, 'work.kitty-session'), os.path.join(tmp, 'work.kitty-session')),
+                (os.path.join(tmp, 'work.kitty-session'), '~/work.kitty-session'),
+                (os.path.join(tmp, 'config', 'sessions', 'work.kitty-session'), 'sessions/work.kitty-session'),
+            ):
+                with self.subTest(spec=spec), patch.dict('kitty.session.seen_session_paths', {'work': session_path}, clear=True):
+                    boss.close_windows_no_confirm.reset_mock()
+                    close_session_with_confirm(boss, (spec,))
+                    boss.close_windows_no_confirm.assert_called_once_with((window,))
+            with patch.dict('kitty.session.seen_session_paths', clear=True):
+                boss.close_windows_no_confirm.reset_mock()
+                close_session_with_confirm(boss, ('~/other.kitty-session',))
+                boss.close_windows_no_confirm.assert_not_called()
+                boss.ring_bell_if_allowed.assert_called_once()
+
     def test_session_matching_includes_inherited_windows(self) -> None:
         # Windows created in no session belong to the session of their tab, except
         # for OS window docks, both when matching session: queries and when
@@ -196,6 +372,7 @@ class TestSessions(BaseTest):
                     tabref=lambda: tab,
                     serialized_child=lambda ser_opts: SerializedChild(),
                     cwd_for_serialization=lambda serialized: tmp,
+                    child=SimpleNamespace(remote_domain='', is_temporary=False),
                     last_focused_at=wid,
                     as_launch_command=Mock(return_value=['launch', '/bin/true', label]),
                 )
@@ -203,14 +380,7 @@ class TestSessions(BaseTest):
             ]
             os_window_dock = windows[3]
             groups = [Group(w) for w in windows[:3]]
-            tab.windows = SimpleNamespace(
-                active_group=groups[1],
-                groups=groups,
-                tab_docks=(),
-                tab_floats=(),
-                dock_owner=lambda g: None,
-                is_in_os_window_scope=lambda w: w is os_window_dock,
-            )
+            tab.windows = fake_window_list(groups, active_group=groups[1], is_in_os_window_scope=lambda w: w is os_window_dock)
             tab.active_window = windows[1]
             tab.serialize_state_as_session = partial(Tab.serialize_state_as_session, cast(Tab, tab))
             tm = SimpleNamespace(tabs=[tab], active_tab=tab, wm_class='', wm_name='', os_window_docks=(), os_window_floats=())
@@ -254,6 +424,11 @@ class TestSessions(BaseTest):
                         (saved,) = parse_session(path.read_text(), opts, session_path=str(path))
                         self.ae([cast(LaunchSpec, w.launch_spec).args[-1] for w in saved.tabs[0].windows], expected_labels)
 
+            # Windows that are already matched, as by kitten @ ls, are the only ones saved
+            lines = boss.serialize_state_as_session(matched_windows=frozenset({windows[1]}))
+            (saved,) = parse_session('\n'.join(lines), opts)
+            self.ae([cast(LaunchSpec, w.launch_spec).args[-1] for w in saved.tabs[0].windows], ['inherited'])
+
     def test_save_as_session_preserves_literal_dollars(self) -> None:
         from functools import partial
 
@@ -287,6 +462,7 @@ class TestSessions(BaseTest):
                 os_window_id=0,
                 tab_id=0,
                 cwd_for_serialization=lambda serialized: str(path),
+                child=SimpleNamespace(remote_domain='', is_temporary=False),
                 last_focused_at=0,
                 creation_spec=creation_spec,
                 actions_on_close=(),
@@ -311,7 +487,7 @@ class TestSessions(BaseTest):
                 (original / name).mkdir(parents=True)
             groups = [make_group(i, original / name) for i, name in enumerate(names, 1)]
             tab = SimpleNamespace(
-                windows=SimpleNamespace(active_group=groups[0], groups=groups, tab_docks=(), tab_floats=(), dock_owner=lambda g: None),
+                windows=fake_window_list(groups),
                 enabled_layouts=['tall'],
                 _current_layout_name='tall',
                 name=literal,
@@ -361,6 +537,7 @@ class TestSessions(BaseTest):
             os_window_id=0,
             tab_id=0,
             creation_spec=WindowCreationSpec(hold=True, hold_after_ssh=True),
+            child=SimpleNamespace(remote_domain='', is_temporary=False),
             actions_on_close=(),
             actions_on_focus_change=(),
             actions_on_removal=(),
@@ -379,7 +556,8 @@ class TestSessions(BaseTest):
             (session,) = parse_session('cd /tmp\n' + session_launch_line(args), opts)
             spec = cast(LaunchSpec, session.tabs[0].windows[0].launch_spec)
             tab.new_window.reset_mock()
-            self.assertIs(launch(boss, spec.opts, spec.args, target_tab=tab, force_target_tab=True), child_window)
+            q = session.tabs[0].windows[0].domain_window
+            self.assertIs(launch(boss, spec.opts, spec.args, target_tab=tab, force_target_tab=True, domain_window=q), child_window)
 
         for cwd in ('', '/var/tmp'):
             with self.subTest(cwd=cwd):
@@ -393,6 +571,69 @@ class TestSessions(BaseTest):
         self.assertTrue(tab.new_window.call_args.kwargs['hold_after_ssh'])
         with self.assertRaisesRegex(ValueError, '--hold-after-ssh can only be supplied'):
             load(['launch', '--cwd=/tmp', '--hold-after-ssh', '/bin/true'])
+
+        # domains
+        def domain_for(*args: str) -> str:
+            load(['launch', *args])
+            return cast(str, tab.new_window.call_args.kwargs['domain'])
+
+        def domain_window() -> tuple[str, str]:
+            return tuple(tab.new_window.call_args.kwargs['domain_window'])
+
+        window.creation_spec = WindowCreationSpec(domain='local:a')
+        window.child = SimpleNamespace(remote_domain='', is_temporary=False, domain_address='local:a', domain_group='mail', uid_in_domain='ABC')
+        saved = Window.as_launch_command(cast(Window, window), default_save_as_session_opts(), '', serialized=SerializedChild())[1:]
+        self.ae(domain_for(*saved), 'local:a')
+        self.ae(domain_window(), ('mail', 'ABC'))
+        opts.domain = {'name': 'local:b'}
+        self.ae(domain_for('--domain=name'), 'local:b')
+        self.ae(domain_for('--domain=.'), '')
+        source = SimpleNamespace(id=1, effective_session_name='', child=SimpleNamespace(remote_domain='', domain_address='local:src', domain_group='mail'))
+        boss.active_window_for_cwd = source
+        self.ae(domain_for('--domain=.'), 'local:src')
+        self.ae(domain_window(), ('mail', ''))
+        self.ae(domain_for('--domain=name'), 'local:b')
+        self.ae(domain_window(), ('', ''))
+        self.ae(domain_for('--cwd=current'), 'local:src')
+        self.ae(domain_for('--cwd=current', '--domain=!'), '')
+        self.ae(domain_for('--cwd=/'), '')
+        with self.assertRaises(ValueError):
+            load(['launch', '--domain=unknown'])
+
+        def domains_in(text: str) -> list[tuple[str, str]]:
+            return [
+                (getattr(w.launch_spec, 'opts', SimpleNamespace(domain='')).domain or '', w.domain_window.group)
+                for s in parse_session(text, opts)
+                for t in s.tabs
+                for w in t.windows
+            ]
+
+        self.ae(
+            domains_in('launch\ndomain name\nlaunch\nlaunch --domain=!\ndomain "local:a b" "my mail"\nlaunch\ndomain !\nlaunch\nnew_tab\nlaunch'),
+            [('', ''), ('local:b', ''), ('!', ''), ('local:a b', 'my mail'), ('', ''), ('', '')],
+        )
+        # the window that is created when there are none
+        self.ae(domains_in('new_tab x\ndomain local: mail'), [('local:', 'mail')])
+        # the domain given to +connect applies to everything for which the file does not say otherwise
+        text = 'launch\nlaunch --domain=!\ndomain !\nlaunch\nnew_tab\nlaunch\nnew_os_window\nlaunch\nnew_tab empty'
+        found = [
+            [(getattr(w.launch_spec, 'opts', SimpleNamespace(domain='')).domain or '', w.domain_window.group) for t in s.tabs for w in t.windows]
+            for s in parse_session(text, opts, default_domain=('local:d', 'g'))
+        ]
+        self.ae(found, [[('local:d', 'g'), ('!', ''), ('', ''), ('local:d', 'g')], [('local:d', 'g'), ('local:d', 'g')]])
+        self.ae(domains_in('domain local: mail\nnew_os_window\nlayout tall'), [('local:', 'mail'), ('', '')])
+        (session,) = parse_session('cd /tmp\ndomain local:', opts)
+        self.ae(cast(LaunchSpec, session.tabs[0].windows[0].launch_spec).opts.cwd, '/tmp')
+        # paths are not those of the other computer
+        (session,) = parse_session('cd /tmp\ndomain "ssh://h/x -p 1"\nlaunch\nlaunch --cwd=dir', opts)
+        specs = [cast(LaunchSpec, w.launch_spec).opts for w in session.tabs[0].windows]
+        self.ae([(s.domain, s.cwd) for s in specs], [('ssh://h/x -p 1', None), ('ssh://h/x -p 1', 'dir')])
+        # these are run on this computer
+        (session,) = parse_session('cd /tmp\ndomain ssh://h\nlaunch --type=background', opts)
+        self.ae(session.tabs[0].windows[0].launch_spec.opts.cwd, '/tmp')
+        for bad in ('unknown', '.', 'local: a b', 'ssh:'):
+            with self.assertRaises(ValueError, msg=bad):
+                domains_in(f'domain {bad}\nlaunch')
 
     def test_session_cwd_resolution(self) -> None:
         from kitty.child import Child
@@ -560,6 +801,7 @@ class TestSessions(BaseTest):
                         id=gid * 10 + i,
                         serialized_child=lambda ser_opts: SerializedChild(),
                         cwd_for_serialization=lambda serialized, cwd=cwd: cwd,
+                        child=SimpleNamespace(remote_domain='', is_temporary=False),
                         as_launch_command=lambda ser_opts, cwd, **kw: ['launch'] + ([f'--cwd={cwd}'] if cwd else []) + [f'--var={evil_var}'],
                     )
                     for i, cwd in enumerate(cwds)
@@ -568,7 +810,7 @@ class TestSessions(BaseTest):
 
         groups = [Group(1, evil_cwd, evil_cwd), Group(2, '/home')]
         tab = SimpleNamespace(
-            windows=SimpleNamespace(active_group=groups[0], groups=groups, tab_docks=(), tab_floats=(), dock_owner=lambda g: None),
+            windows=fake_window_list(groups),
             enabled_layouts=['tall'],
             _current_layout_name='tall',
             name='name' + injected,
@@ -584,6 +826,14 @@ class TestSessions(BaseTest):
         self.ae([w.launch_spec.opts.cwd for w in t.windows], [evil_cwd, evil_cwd, '/home'])
         self.ae({tuple(w.launch_spec.opts.var) for w in t.windows}, {(evil_var,)})
         self.ae({w.launch_spec.opts.type for w in t.windows}, {'window'})
+        # directories on other computers are never those of the tab
+        remote = Group(3, '/r', '/r', '/home')
+        for w in remote:
+            w.child.remote_domain = 'ssh://h'
+        groups.append(remote)
+        lines = Tab.serialize_state_as_session(cast(Tab, tab), '/', None, default_save_as_session_opts())
+        self.assertIn('cd /home', lines)
+        self.ae([x.split()[1] for x in lines if x.startswith('launch')][-3:], ['--cwd=/r', '--cwd=/r', '--cwd=/home'])
 
     def test_scrollback_for_restore(self) -> None:
         from kitty.logout_session import sanitize_restored_output, scrollback_for_restore

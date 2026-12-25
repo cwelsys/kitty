@@ -31,6 +31,7 @@ type HostOptions struct {
 	Lines       int
 	ReadSize    int
 	CpuProfile  string
+	InMemory    bool
 }
 
 var host_opts HostOptions
@@ -113,6 +114,23 @@ func new_engine(name string, output *reply_writer) (vt.Handler, error) {
 	return nil, fmt.Errorf("Unknown engine: %s", name)
 }
 
+// Returns zero when there is no more data
+func read_from_pty(fd int, buf []byte) (int, error) {
+	for {
+		n, err := unix.Read(fd, buf)
+		switch err {
+		case nil:
+			return n, nil
+		case unix.EINTR, unix.EAGAIN:
+			continue
+		case unix.EIO: // the child exited, closing the last file descriptor of the slave
+			return 0, nil
+		default:
+			return 0, fmt.Errorf("Failed to read from the pty: %w", err)
+		}
+	}
+}
+
 // Run the benchmarks as a terminal, with a Go parser and the handler of the engine on the master of a pty, the
 // way benchmark.py runs them with the C parser and Screen
 func run_host(benchmarks []string) (err error) {
@@ -120,7 +138,7 @@ func run_host(benchmarks []string) (err error) {
 	if err != nil {
 		return err
 	}
-	master, slave, err := open_pty()
+	master, slave, err := tty.OpenPty()
 	if err != nil {
 		return err
 	}
@@ -176,27 +194,18 @@ func run_host(benchmarks []string) (err error) {
 	if err = slave.Close(); err != nil {
 		return err
 	}
-	buf := make([]byte, host_opts.ReadSize)
+	// Read in a goroutine, as C does in its I/O thread, so that reading and parsing happen at the same time
+	ring := new_input_ring(host_opts.ReadSize)
 	var tail [4096]byte
 	tail_len := 0
 	start := time.Now()
-	for {
-		n, rerr := unix.Read(master, buf)
-		if rerr != nil {
-			if rerr == unix.EINTR || rerr == unix.EAGAIN {
-				continue
-			}
-			if rerr == unix.EIO { // the child exited, closing the last file descriptor of the slave
-				break
-			}
-			return fmt.Errorf("Failed to read from the pty: %w", rerr)
-		}
-		if n == 0 {
-			break
-		}
-		parser.Parse(buf[:n])
+	go ring.fill(func(buf []byte) (int, error) { return read_from_pty(master, buf) })
+	if err = ring.drain(func(data []byte) {
+		parser.Parse(data)
 		// For the error message if the benchmark fails
-		tail_len = append_to_tail(tail[:], tail_len, buf[:n])
+		tail_len = append_to_tail(tail[:], tail_len, data)
+	}); err != nil {
+		return err
 	}
 	elapsed := time.Since(start)
 	child_running = false
@@ -214,7 +223,7 @@ func run_host(benchmarks []string) (err error) {
 	if err = json.Unmarshal(data, &results); err != nil {
 		return err
 	}
-	fmt.Printf("Engine: Go parser with %s, %dx%d, scrollback %d, reads of %d bytes (total %v)\n", host_opts.Engine, host_opts.Columns, host_opts.Lines, host_opts.Scrollback, host_opts.ReadSize, elapsed.Round(time.Millisecond))
+	fmt.Printf("Engine: Go parser with %s, %dx%d, scrollback %d, buffer of %d bytes (total %v)\n", host_opts.Engine, host_opts.Columns, host_opts.Lines, host_opts.Scrollback, host_opts.ReadSize, elapsed.Round(time.Millisecond))
 	mlen := 10
 	for _, r := range results {
 		mlen = max(mlen, len(r.Description))
@@ -226,6 +235,66 @@ func run_host(benchmarks []string) (err error) {
 		}
 		d := round(time.Duration(r.Duration*float64(time.Second)), 2)
 		fmt.Printf("  %-*s : %-10v @ \x1b[32m%-7.1f\x1b[m MB/s%s\n", mlen, r.Description, d, r.MBPerSecond, cells)
+	}
+	return nil
+}
+
+// Run the benchmarks without a pty, giving the data to the parser from memory, so that only the time taken by the parser
+// and the handler is measured, not that of reading from the pty. benchmark.py --in-memory does the same for C.
+func run_in_memory(benchmarks []string) (err error) {
+	if host_opts.CpuProfile != "" {
+		f, err := os.Create(host_opts.CpuProfile)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		if err = pprof.StartCPUProfile(f); err != nil {
+			return err
+		}
+		defer pprof.StopCPUProfile()
+	}
+	read_buf := make([]byte, host_opts.ReadSize)
+	defer func() { payload_consumer = nil }()
+	payload_consumer = func(p payload, _ run_settings) (duration time.Duration, reps int, err error) {
+		handler, err := new_engine(host_opts.Engine, &reply_writer{fd: -1})
+		if err != nil {
+			return 0, 0, err
+		}
+		parser := vt.NewParser(handler)
+		parser.Parse([]byte(p.setup))
+		data := []byte(p.data + p.end_of_loop)
+		// the first repetition is only to warm up
+		for reps = -1; reps < host_opts.Repetitions; reps++ {
+			for pos := 0; pos < len(data); {
+				// as when reading from a pty, the copy is not part of the measurement
+				n := copy(read_buf, data[pos:])
+				pos += n
+				start := time.Now()
+				parser.Parse(read_buf[:n])
+				if reps > -1 {
+					duration += time.Since(start)
+				}
+			}
+		}
+		return
+	}
+	var results []result
+	for _, b := range all_benchmarks() {
+		if slices.Contains(benchmarks, b.name) {
+			r, err := b.run()
+			if err != nil {
+				return err
+			}
+			results = append(results, r)
+		}
+	}
+	fmt.Printf("Engine: Go parser with %s, %dx%d, scrollback %d, from memory in chunks of %d bytes\n", host_opts.Engine, host_opts.Columns, host_opts.Lines, host_opts.Scrollback, host_opts.ReadSize)
+	mlen := 10
+	for _, r := range results {
+		mlen = max(mlen, len(r.desc))
+	}
+	for _, r := range results {
+		present_result(r, mlen)
 	}
 	return nil
 }
@@ -271,7 +340,11 @@ func host_entry_point(root *cli.Command) {
 				}
 				host_opts.resolve_screen_size(size)
 			}
-			if err = run_host(args); err != nil {
+			run := run_host
+			if host_opts.InMemory {
+				run = run_in_memory
+			}
+			if err = run(args); err != nil {
 				ret = 1
 			}
 			return
@@ -283,5 +356,6 @@ func host_entry_point(root *cli.Command) {
 	sc.Add(cli.OptionSpec{Name: "--columns", Default: "0", Type: "int", Help: "The width of the screen in cells, the width of the terminal this is run in, or 80, if zero"})
 	sc.Add(cli.OptionSpec{Name: "--lines", Default: "0", Type: "int", Help: "The height of the screen in cells, the height of the terminal this is run in, or 25, if zero"})
 	sc.Add(cli.OptionSpec{Name: "--cpu-profile", Help: "Write a CPU profile of the parser and the handler, which can be viewed with go tool pprof, to this file"})
-	sc.Add(cli.OptionSpec{Name: "--read-size", Default: "1048576", Type: "int", Help: "The size of the buffer reads from the pty are made into, in bytes"})
+	sc.Add(cli.OptionSpec{Name: "--in-memory", Type: "bool-set", Help: "Give the data to the parser from memory, without using a pty, measuring only the time the parser and the Screen take"})
+	sc.Add(cli.OptionSpec{Name: "--read-size", Default: "1048576", Type: "int", Help: "The size of the buffer that the pty is read into while its contents are being parsed, in bytes"})
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -18,7 +19,6 @@ import (
 
 	"github.com/dlclark/regexp2/v2"
 	"github.com/dlclark/regexp2/v2/syntax"
-	"github.com/seancfoley/ipaddress-go/ipaddr"
 
 	"github.com/kovidgoyal/kitty"
 	"github.com/kovidgoyal/kitty/tools/config"
@@ -130,6 +130,33 @@ func closing_bracket_for(ch string) string {
 	return ""
 }
 
+// The index in text of the closing bracket that matches an opening bracket
+// before it. Brackets opened and closed in text, such as in
+// https://en.wikipedia.org/wiki/Foo_(bar), are skipped. Quotes have no
+// nesting, so for them it is the first closing quote.
+func index_of_closing_bracket(text, opener, closer string) int {
+	switch opener {
+	case "(", "[", "{", "<":
+	default:
+		return strings.Index(text, closer)
+	}
+	// The brackets are ASCII, so they cannot be part of a multibyte UTF-8 char
+	o, c := opener[0], closer[0]
+	depth := 0
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case o:
+			depth++
+		case c:
+			if depth == 0 {
+				return i
+			}
+			depth--
+		}
+	}
+	return -1
+}
+
 func char_at(s string, i int) string {
 	ans, _ := utf8.DecodeRuneInString(s[i:])
 	if ans == utf8.RuneError {
@@ -186,10 +213,12 @@ var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 			for e > 1 && is_punctuation(char_before(text, e)) { // remove trailing punctuation
 				e--
 			}
-			// truncate url at closing bracket/quote
+			// truncate url at closing bracket/quote, looking only in the URL
+			// so that it is never extended into the text after it
 			if s > 0 && e <= len(text) {
-				if q := closing_bracket_for(char_before(text, s)); q != "" {
-					idx := strings.Index(text[s:], q)
+				before := char_before(text, s)
+				if q := closing_bracket_for(before); q != "" {
+					idx := index_of_closing_bracket(text[s:e], before, q)
 					if idx > 0 {
 						e = s + idx
 					}
@@ -205,8 +234,7 @@ var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 		"brackets": matching_remover("(", "{", "[", "<"),
 		"quotes":   matching_remover("'", `"`, "“", "‘"),
 		"ip": func(text string, s, e int) (int, int) {
-			addr := ipaddr.NewHostName(text[s:e])
-			if !addr.IsAddress() {
+			if _, err := netip.ParseAddr(text[s:e]); err != nil {
 				return -1, -1
 			}
 			return s, e
@@ -220,14 +248,15 @@ type KittyOpts struct {
 	Select_by_word_characters string
 }
 
-func read_relevant_kitty_opts() KittyOpts {
+func read_relevant_kitty_opts(override_conf_path ...string) KittyOpts {
 	ans := KittyOpts{
 		Select_by_word_characters: kitty.KittyConfigDefaults.Select_by_word_characters,
 		Url_excluded_characters:   kitty.KittyConfigDefaults.Url_excluded_characters}
 	handle_line := func(key, val string) error {
 		switch key {
 		case "url_prefixes":
-			ans.Url_prefixes = utils.NewSetWithItems(strings.Split(val, " ")...)
+			// Must match the parsing of the url_prefixes option by kitty itself
+			ans.Url_prefixes = utils.NewSetWithItems(strings.Fields(strings.ToLower(strings.ReplaceAll(val, ",", " ")))...)
 		case "select_by_word_characters":
 			ans.Select_by_word_characters = strings.TrimSpace(val)
 		case "url_excluded_characters":
@@ -237,7 +266,7 @@ func read_relevant_kitty_opts() KittyOpts {
 		}
 		return nil
 	}
-	config.ReadKittyConfig(handle_line)
+	config.ReadKittyConfig(handle_line, override_conf_path...)
 	if ans.Url_prefixes == nil {
 		ans.Url_prefixes = utils.NewSetWithItems(kitty.KittyConfigDefaults.Url_prefixes...)
 	}
@@ -362,7 +391,17 @@ func functions_for(opts *Options) (pattern string, post_processors []PostProcess
 		if opts.UrlPrefixes == "default" {
 			url_prefixes = RelevantKittyOpts().Url_prefixes
 		} else {
-			url_prefixes = utils.NewSetWithItems(strings.Split(opts.UrlPrefixes, ",")...)
+			url_prefixes = utils.NewSet[string]()
+			for x := range strings.SplitSeq(opts.UrlPrefixes, ",") {
+				if x = strings.TrimSpace(x); x != "" {
+					url_prefixes.Add(x)
+				}
+			}
+		}
+		// an empty list of prefixes would match any text starting with ://
+		if url_prefixes.Len() == 0 {
+			err = fmt.Errorf("No URL prefixes to search for, check the url_prefixes option and --url-prefixes")
+			return
 		}
 		url_excluded_characters := RelevantKittyOpts().Url_excluded_characters
 		if opts.UrlExcludedCharacters != "default" {
@@ -371,7 +410,8 @@ func functions_for(opts *Options) (pattern string, post_processors []PostProcess
 				return
 			}
 		}
-		pattern = fmt.Sprintf(`(?:%s)://[^%s]{3,}`, strings.Join(url_prefixes.AsSlice(), "|"), url_excluded_characters_as_ranges_for_regex(url_excluded_characters))
+		prefixes := strings.Join(utils.Map(regexp.QuoteMeta, url_prefixes.AsSlice()), "|")
+		pattern = fmt.Sprintf(`(?:%s)://[^%s]{3,}`, prefixes, url_excluded_characters_as_ranges_for_regex(url_excluded_characters))
 		post_processors = append(post_processors, PostProcessorMap()["url"])
 	case "path":
 		pattern = path_regex()
@@ -540,6 +580,11 @@ func mark(all_matches []Match, post_processors []PostProcessorFunc, group_proces
 		gd := make(map[string]string, len(m.Groups))
 		for idx, g := range m.Groups {
 			if idx > 0 && g.IsNamed {
+				if len(g.Captures) == 0 {
+					// the group did not participate in the match
+					gd[g.Name] = ""
+					continue
+				}
 				c := g.LastCapture()
 				if s, e := c.Byte_Offsets.Start, c.Byte_Offsets.End; s > -1 && e > -1 {
 					s = max(s, match_start)
@@ -555,7 +600,11 @@ func mark(all_matches []Match, post_processors []PostProcessorFunc, group_proces
 		for k, v := range gd {
 			gd2[k] = v
 		}
-		if opts.Type == "regex" && len(m.Groups) > 1 && !m.HasNamedGroups() {
+		if (opts.Type == "regex" || opts.Type == "line") && len(m.Groups) > 1 && !m.HasNamedGroups() {
+			if len(m.Groups[1].Captures) == 0 {
+				// only the group is to be matched and it did not participate
+				continue
+			}
 			cp := m.Groups[1].LastCapture()
 			ms, me := cp.Byte_Offsets.Start, cp.Byte_Offsets.End
 			match_start = max(match_start, ms)
@@ -658,12 +707,12 @@ func adjust_python_offsets(text string, marks []Mark) error {
 func (self *ErrNoMatches) Error() string {
 	none_of := "matches"
 	switch self.Type {
-	case "urls":
+	case "url":
 		none_of = "URLs"
-	case "hyperlinks":
+	case "hyperlink":
 		none_of = "hyperlinks"
 	}
-	if self.Pattern != "" {
+	if self.Pattern != "" && none_of == "matches" {
 		return fmt.Sprintf("No %s found with pattern: %s", none_of, self.Pattern)
 	}
 	return fmt.Sprintf("No %s found", none_of)
@@ -745,9 +794,12 @@ process_answer:
 	largest_index := ans[len(ans)-1].Index
 	offset := max(0, opts.HintsOffset)
 	if opts.PrefixFree {
-		alphabetLength := len(opts.Alphabet)
+		alphabetLength := utf8.RuneCountInString(opts.Alphabet)
 		if alphabetLength == 0 {
 			alphabetLength = len(DEFAULT_HINT_ALPHABET)
+		}
+		if alphabetLength < 2 {
+			return "", nil, nil, fmt.Errorf("--prefix-free needs an --alphabet with at least two characters")
 		}
 		offset = max(offset, hints_to_skip(len(ans), alphabetLength))
 	}

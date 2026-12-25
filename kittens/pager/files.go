@@ -50,12 +50,11 @@ type file_options struct {
 
 // Show the file, counting from zero, reading it, if it was not shown before
 func (self *app) show_file(i int) error {
-	return self.show_file_named(i, "")
+	return self.show_file_at(i, false)
 }
 
-// Show the file, as show_file() does, with the name, if it is read, the path
-// of the file for an empty name
-func (self *app) show_file_named(i int, name string) error {
+// When reloading, keep the old document until the file can be opened again.
+func (self *app) show_file_at(i int, reload bool) error {
 	fl := &self.files
 	if i < 0 || i >= len(fl.paths) {
 		return nil
@@ -66,11 +65,15 @@ func (self *app) show_file_named(i int, name string) error {
 			return err
 		}
 	}
-	if d := fl.docs[i]; d != nil {
-		fl.current = i
-		return self.show_document(d)
-	}
 	path := fl.paths[i]
+	name := path
+	if d := fl.docs[i]; d != nil {
+		if !reload {
+			fl.current = i
+			return self.show_document(d)
+		}
+		name = d.name // preserve --title
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		self.message = err.Error()
@@ -84,7 +87,7 @@ func (self *app) show_file_named(i int, name string) error {
 	src := NewSource()
 	// only kitty gives the pager images, of the scrollback, which is STDIN
 	src.SetTerminalImages(false)
-	d := self.new_document(src, utils.IfElse(name == "", path, name))
+	d := self.new_document(src, name)
 	d.input_path = path
 	fl.docs[i], fl.current = d, i
 	if err = self.show_document(d); err != nil {
@@ -117,20 +120,23 @@ func (self *app) next_file(n int) error {
 // Show the file of the path, adding it after the file shown, if it is not
 // one of the files, or read the file shown again, if the path is empty
 func (self *app) edit_file(path string) error {
+	if self.is_disabled(feature_examine) {
+		return nil
+	}
 	fl := &self.files
 	if path == "" {
-		if self.input_path == "" {
+		d := self.document
+		if d.filter != nil {
+			d = d.filter.base
+		}
+		if d.input_path == "" {
 			self.message = "No file to read again"
 			return nil
 		}
 		if len(fl.paths) == 0 {
-			self.set_files([]string{self.input_path})
+			self.set_files([]string{d.input_path})
 		}
-		// the file is read again, from its start, with the name it has,
-		// which is that of --title for the first one
-		name := fl.docs[fl.current].name
-		fl.docs[fl.current] = nil
-		return self.show_file_named(fl.current, name)
+		return self.show_file_at(fl.current, true)
 	}
 	if i := slices.Index(fl.paths, path); i > -1 {
 		return self.show_file(i)
@@ -173,11 +179,11 @@ func (self *app) file_status() string {
 // Go to the next match of the search, in its direction, or the other one if
 // reverse is set, going on to the next file, or the previous one, if there
 // are no more in the file shown, as alt+n does in less
-func (self *app) next_match_in_files(reverse bool) error {
+func (self *app) next_match_in_files(reverse bool, count int) error {
 	spans := self.search_spans
 	self.search_spans = len(self.files.paths) > 1
 	defer func() { self.search_spans = spans }()
-	return self.next_match(reverse)
+	return self.next_match(reverse, count)
 }
 
 // Go on with the jump in the next file, or the previous one if not forward,
@@ -197,6 +203,6 @@ func (self *app) jump_to_next_file(j *pending_jump) error {
 		// it could not be read, which the message tells of
 		return nil
 	}
-	self.jump = &pending_jump{from: Match{Line: utils.IfElse(j.forward, 0, math.MaxInt32), Start: -1}, forward: j.forward, in_files: true}
+	self.jump = &pending_jump{from: Match{Line: utils.IfElse(j.forward, 0, math.MaxInt32), Start: -1}, forward: j.forward, in_files: true, skip: j.skip}
 	return self.do_jump()
 }

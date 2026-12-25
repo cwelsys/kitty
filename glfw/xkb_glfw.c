@@ -952,7 +952,11 @@ glfw_xkb_update_ime_state(_GLFWwindow *w, _GLFWXKBData *xkb, const GLFWIMEUpdate
     if (!xkb->keymap) return;
     int x = 0, y = 0;
     switch (ev->type) {
-        case GLFW_IME_UPDATE_FOCUS: glfw_ibus_set_focused(&xkb->ibus, ev->focused); break;
+        case GLFW_IME_UPDATE_FOCUS: glfw_ibus_set_focused(&xkb->ibus, ev->focused && !w->imeDisabled); break;
+        case GLFW_IME_UPDATE_ENABLED:
+            // The input context is shared by all windows
+            if (_glfwFocusedWindow() == w) glfw_ibus_set_focused(&xkb->ibus, !w->imeDisabled);
+            break;
         case GLFW_IME_UPDATE_CURSOR_POSITION:
             _glfwPlatformGetWindowPos(w, &x, &y);
             x += ev->cursor.left;
@@ -1003,10 +1007,10 @@ glfw_xkb_key_from_ime(_GLFWIBUSKeyEvent *ev, bool handled_by_ime, bool failed) {
 }
 
 void
-glfw_xkb_forwarded_key_from_ime(xkb_keysym_t keysym, unsigned int glfw_mods) {
+glfw_xkb_forwarded_key_from_ime(xkb_keysym_t keysym, unsigned int glfw_mods, int action) {
     _GLFWwindow *w = _glfwFocusedWindow();
     if (w && w->callbacks.keyboard) {
-        GLFWkeyevent fake_ev = {.action = GLFW_PRESS};
+        GLFWkeyevent fake_ev = {.action = action};
         fake_ev.native_key = keysym;
         fake_ev.key = glfw_key_for_sym(keysym);
         fake_ev.mods = glfw_mods;
@@ -1121,7 +1125,9 @@ handle_key_event(_GLFWwindow *window, _GLFWXKBData *xkb, XKBStateGroup *sg, xkb_
     ibus_ev.ibus_keycode = ibus_keycode;
     ibus_ev.window_id = window->id;
     ibus_ev.ibus_keysym = syms[0];
-    if (ibus_process_key(&ibus_ev, &xkb->ibus)) {
+    // IBus and fcitx5 give the input context focus again when it gets a key
+    // event, so do not send keys to them while the IME is disabled
+    if (!window->imeDisabled && ibus_process_key(&ibus_ev, &xkb->ibus)) {
         debug(
             "↳ to IBUS: keycode: 0x%x keysym: 0x%x (%s) %s\n",
             ibus_ev.ibus_keycode,

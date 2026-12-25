@@ -10,6 +10,20 @@ from .base import BaseTest
 
 
 class TestClipboard(BaseTest):
+    def test_paste_url_prefixes(self):
+        from types import SimpleNamespace
+
+        from kitty.window import Window
+
+        s = self.create_screen(options={'url_prefixes': ('git+ssh', 'web.demo')})
+        w = SimpleNamespace(destroyed=False, at_prompt=True, screen=s, paste_text=s.paste)
+        for scheme, quoted in (('git+ssh', True), ('gitssh', False), ('web.demo', True), ('webxdemo', False)):
+            with self.subTest(scheme=scheme):
+                url = f'{scheme}://example.org/repo?ref=main'
+                s.callbacks.clear()
+                Window.paste_with_actions(w, url)
+                self.ae(s.callbacks.wtcbuf, (f"'{url}'" if quoted else url).encode())
+
     def test_clipboard_write_request(self):
         def t(data, expected):
             wr = WriteRequest(max_size=64)
@@ -51,7 +65,7 @@ class TestClipboard(BaseTest):
                     s = self.create_screen(options={'clipboard_control': ('read-clipboard-ask',)})
                     c = s.callbacks
                     crm = ClipboardRequestManager(1)
-                    w = SimpleNamespace(id=1, screen=s, clipboard_request_manager=crm)
+                    w = SimpleNamespace(id=1, screen=s, clipboard_request_manager=crm, child=SimpleNamespace(is_read_only=False))
                     c.clipboard_control = MethodType(Window.clipboard_control, w)
                     boss = SimpleNamespace(clipboard=Clipboard(), window_id_map={w.id: w}, choose=Mock())
                     set_boss(boss)
@@ -95,7 +109,7 @@ class TestClipboard(BaseTest):
         s = self.create_screen(options={'clipboard_control': ('read-clipboard',)})
         c = s.callbacks
         crm = ClipboardRequestManager(1)
-        w = SimpleNamespace(id=1, screen=s, clipboard_request_manager=crm)
+        w = SimpleNamespace(id=1, screen=s, clipboard_request_manager=crm, child=SimpleNamespace(is_read_only=False))
         c.clipboard_control = MethodType(Window.clipboard_control, w)
         dialogs = iter(SimpleNamespace(id=i) for i in range(101, 106))
         boss = SimpleNamespace(
@@ -298,6 +312,98 @@ class TestClipboard(BaseTest):
             self.ae([x.data_for() for x in written], [b'unpadded'])
         finally:
             set_boss(None)
+
+    def test_clipboard_osc52_in_parts(self):
+        # An OSC 52 too long to be dispatched in one piece is sent in parts,
+        # see continue_osc_52() in vt-parser.c
+        from unittest.mock import patch
+
+        from kitty.clipboard import ClipboardRequestManager
+
+        from .base import parse_bytes
+
+        big = bytes(range(256)) * 2048  # sent in three parts
+        ebig = standard_b64encode(big)
+        requests = []
+
+        class RecordingRequestManager(ClipboardRequestManager):
+            def handle_write_request(self, wr):
+                data = wr.data_for()
+                if len(data) > 64:  # keep failure messages readable
+                    data = 'big' if data == big else f'{len(data)} other bytes'
+                requests.append(('write', 'p' if wr.is_primary_selection else 'c', data))
+
+            def handle_read_request(self, rr):
+                requests.append(('read', 'p' if rr.is_primary_selection else 'c'))
+
+        s = self.create_screen()
+        crm = RecordingRequestManager(1)
+        parts = []
+
+        def clipboard_control(data, is_partial=False):
+            parts.append(is_partial)
+            crm.parse_osc_52(data, is_partial)
+
+        def on_reset(is_hard_reset=True):
+            crm.abandon_incomplete_osc52_write()
+
+        s.callbacks.clipboard_control = clipboard_control
+        s.callbacks.on_reset = on_reset
+
+        def t(where, epayload, *expected, read_size=4096):
+            requests.clear()
+            parts.clear()
+            s.callbacks.clear()
+            data = b'\x1b]52;' + where + b';' + epayload + b'\x1b\\'
+            for i in range(0, len(data), read_size):
+                parse_bytes(s, data[i : i + read_size])
+            self.ae(sorted(requests, key=repr), sorted(expected, key=repr))
+            self.assertFalse(crm.osc52_in_flight_write_requests)
+            self.ae(s.callbacks.wtcbuf, b'')
+            return len(parts)
+
+        for read_size in (4096, 65536):
+            for where, dests in ((b'c', 'c'), (b'p', 'p'), (b'pc', 'pc'), (b'cp', 'pc'), (b's', 'c'), (b'', 'c')):
+                self.ae(t(where, ebig, *(('write', d, 'big') for d in dests), read_size=read_size), 3)
+                # the request after it must not be mixed up with it
+                t(b'p', standard_b64encode(b'next'), ('write', 'p', b'next'))
+                t(b'', standard_b64encode(b'next'), ('write', 'c', b'next'))
+        # unsupported destinations are ignored for all parts, not just the first
+        t(b'0', ebig)
+        t(b'0c', ebig, ('write', 'c', 'big'))
+        # invalid base64 in any part discards the request for all destinations
+        errors = []
+        with patch('kitty.clipboard.log_error', errors.append):
+            t(b'pc', ebig[:400000] + b'!!!!' + ebig[400000:])
+        self.ae(len(errors), 1)
+        t(b'pc', standard_b64encode(b'after invalid'), ('write', 'p', b'after invalid'), ('write', 'c', b'after invalid'))
+        # read requests
+        t(b'pc', b'?', ('read', 'p'), ('read', 'c'))
+        t(b'', b'?', ('read', 'c'))
+
+        # an incomplete write, such as one whose end never arrived because the
+        # parser was reset, is abandoned when a new request comes
+        def abandoned(where, epayload, *expected):
+            crm.parse_osc_52(memoryview(b'p;' + ebig[:4000]), True)
+            self.assertTrue(crm.osc52_in_flight_write_requests)
+            t(where, epayload, *expected)
+
+        abandoned(b'p', standard_b64encode(b'new'), ('write', 'p', b'new'))
+        abandoned(b'c', standard_b64encode(b'new'), ('write', 'c', b'new'))
+        abandoned(b'pc', ebig, ('write', 'p', 'big'), ('write', 'c', 'big'))
+        abandoned(b'p', b'?', ('read', 'p'))
+        crm.parse_osc_52(memoryview(b'p;' + ebig[:4000]), True)
+        crm.close()
+        self.assertFalse(crm.osc52_in_flight_write_requests)
+
+        # a reset in the middle of a write discards the rest of it, so a later
+        # write with an empty where field is not taken as its continuation
+        for i in range(0, 300000, 4096):
+            parse_bytes(s, (b'\x1b]52;p;' + ebig)[i : i + 4096])
+        self.assertTrue(crm.osc52_in_flight_write_requests)
+        s.reset()
+        self.assertIsNone(crm.osc52_in_flight_write_requests)
+        t(b'', standard_b64encode(b'after reset'), ('write', 'c', b'after reset'))
 
     def test_clipboard_malformed_write_packets(self):
         from kitty.clipboard import Clipboard, ClipboardRequestManager, ClipboardType, encode_mime

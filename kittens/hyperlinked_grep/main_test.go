@@ -45,6 +45,33 @@ func TestRgArgParsing(t *testing.T) {
 	check_kitten_opts(false, false, false, "--kitten", "hyperlink=none")
 	check_kitten_opts(false, false, true, "--kitten", "hyperlink=none", "--count", "--kitten=hyperlink=file_headers")
 	check_kitten_opts(false, false, true, "--kitten", "hyperlink=none,file_headers")
+	check_kitten_opts(true, false, false, "--kitten", "hyperlink=matching_lines")
+	check_kitten_opts(true, false, false, "--kitten=hyperlink=matching_lines")
+	check_kitten_opts(false, true, false, "--kitten", "hyperlink=context_lines")
+	check_kitten_opts(false, false, true, "--kitten", "hyperlink=file_headers")
+	check_kitten_opts(false, true, true, "--kitten", "hyperlink=file_headers,context_lines")
+	check_kitten_opts(true, false, true, "--kitten", "hyperlink=matching_lines", "--kitten", "hyperlink=file_headers")
+	check_kitten_opts(true, false, true, "--kitten", "hyperlink=matching_lines", "-C1", "--kitten=hyperlink=file_headers")
+	check_kitten_opts(true, true, true, "--kitten", "hyperlink=matching_lines,all")
+	check_kitten_opts(true, true, true, "--kitten", "hyperlink=all")
+	check_kitten_opts(false, true, false, "--kitten", "hyperlink=matching_lines,none,context_lines")
+	check_kitten_opts(false, false, false, "--kitten", "hyperlink=matching_lines", "--kitten", "hyperlink=none")
+	check_failure("--kitten", "hyperlink=")
+	check_failure("--kitten", "hyperlink=matching_lines,xyz")
+
+	check_delegation := func(expected bool, args ...string) {
+		delegate_to_rg, _, _, err := parse_args(args...)
+		if err != nil {
+			t.Fatalf("error when parsing: %#v: %s", args, err)
+		}
+		if expected != delegate_to_rg {
+			t.Fatalf("delegate_to_rg not correct for: %#v", args)
+		}
+	}
+	check_delegation(false)
+	check_delegation(true, "--kitten", "hyperlink=none")
+	check_delegation(false, "--kitten", "hyperlink=none,file_headers")
+	check_delegation(false, "--kitten", "hyperlink=none", "--kitten", "hyperlink=matching_lines")
 
 	check_kitten_opts = func(with_filename, heading, line_number bool, args ...string) {
 		_, _, kitten_opts, err := parse_args(args...)

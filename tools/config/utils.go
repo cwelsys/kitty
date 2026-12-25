@@ -16,9 +16,16 @@ import (
 
 var _ = fmt.Print
 
+// Parse records of the form key<field_sep>value, separated by record_sep. A
+// record_sep of a single space means any run of whitespace, like str.split() in
+// the python parsers of the same options.
 func ParseStrDict(val, record_sep, field_sep string) (map[string]string, error) {
 	ans := make(map[string]string)
-	for record := range strings.SplitSeq(val, record_sep) {
+	records := strings.SplitSeq(val, record_sep)
+	if record_sep == " " {
+		records = strings.FieldsSeq(val)
+	}
+	for record := range records {
 		key, val, found := strings.Cut(record, field_sep)
 		if found {
 			ans[key] = val
@@ -250,6 +257,9 @@ type KeyAction struct {
 	Name            string
 	Args            string
 	AllowFallback   string
+	// The keyboard mode the shortcut is of, as in map --mode, empty for the
+	// default one
+	Mode string
 }
 
 func (self *KeyAction) String() string {
@@ -271,60 +281,39 @@ func validateAllowFallback(value string) error {
 
 func ParseMap(val string) (*KeyAction, error) {
 	allow_fallback := "shifted"
+	mode := ""
 	for strings.HasPrefix(val, "--") {
-		flag, rest, found := strings.Cut(val, " ")
-		if !found {
+		flag, rest := cut_word(val)
+		if rest == "" {
 			return nil, fmt.Errorf("No key specified after flag %s", flag)
 		}
-		rest = strings.TrimSpace(rest)
-		if name, value, ok := strings.Cut(flag, "="); ok {
-			// --flag=value form
-			name = strings.ReplaceAll(name[2:], "-", "_")
-			switch name {
-			case "allow_fallback":
-				if err := validateAllowFallback(value); err != nil {
-					return nil, err
-				}
-				if value == "none" {
-					allow_fallback = ""
-				} else {
-					allow_fallback = value
-				}
-			default:
-				return nil, fmt.Errorf("Unknown map option: %s", flag)
+		// --flag=value or --flag value
+		name, value, has_value := strings.Cut(flag, "=")
+		if !has_value {
+			value, rest = cut_word(rest)
+			if rest == "" {
+				return nil, fmt.Errorf("No key specified after %s %s", flag, value)
 			}
-		} else {
-			// --flag value form (space-separated)
-			name := strings.ReplaceAll(flag[2:], "-", "_")
-			switch name {
-			case "allow_fallback":
-				value, after, has_more := strings.Cut(rest, " ")
-				if !has_more {
-					return nil, fmt.Errorf("No key specified after %s %s", flag, value)
-				}
-				if err := validateAllowFallback(value); err != nil {
-					return nil, err
-				}
-				if value == "none" {
-					allow_fallback = ""
-				} else {
-					allow_fallback = value
-				}
-				rest = strings.TrimSpace(after)
-			default:
-				return nil, fmt.Errorf("Unknown map option: %s", flag)
+		}
+		switch strings.ReplaceAll(name[2:], "-", "_") {
+		case "allow_fallback":
+			if err := validateAllowFallback(value); err != nil {
+				return nil, err
 			}
+			allow_fallback = utils.IfElse(value == "none", "", value)
+		case "mode":
+			mode = value
+		default:
+			return nil, fmt.Errorf("Unknown map option: %s", flag)
 		}
 		val = rest
 	}
-	spec, action, found := strings.Cut(val, " ")
-	if !found {
+	spec, action := cut_word(val)
+	if action == "" {
 		return nil, fmt.Errorf("No action specified for shortcut %s", val)
 	}
-	action = strings.TrimSpace(action)
-	action_name, action_args, _ := strings.Cut(action, " ")
-	action_args = strings.TrimSpace(action_args)
-	return &KeyAction{Name: action_name, Args: action_args, Normalized_keys: NormalizeShortcuts(spec), AllowFallback: allow_fallback}, nil
+	action_name, action_args := cut_word(action)
+	return &KeyAction{Name: action_name, Args: action_args, Normalized_keys: NormalizeShortcuts(spec), AllowFallback: allow_fallback, Mode: mode}, nil
 }
 
 type partialMatch struct {
@@ -390,15 +379,23 @@ func (self *ShortcutTracker) Match(ev *loop.KeyEvent, all_actions []*KeyAction) 
 	return nil
 }
 
+// Whether the first keys of a shortcut of more than one key were pressed
+func (self *ShortcutTracker) InSequence() bool { return self.partial_num_consumed > 0 }
+
+// Forget the keys of a sequence pressed so far, if any
+func (self *ShortcutTracker) Reset() {
+	self.partial_num_consumed, self.partial_matches = 0, nil
+}
+
 // The actions of the keys, without those mapped again later, in the order of
 // the definitions, a key mapped again keeps the place of its first
-// definition, so that the defaults stay in the order of the docs. Keys mapped
-// to no_op are removed.
+// definition, so that the defaults stay in the order of the docs. The keys of
+// each mode are mapped separately. Keys mapped to no_op are removed.
 func ResolveShortcuts(actions []*KeyAction) []*KeyAction {
 	seen := make(map[string]int, len(actions))
 	ans := make([]*KeyAction, 0, len(actions))
 	for _, ac := range actions {
-		key := strings.Join(ac.Normalized_keys, "\x00")
+		key := ac.Mode + "\x00" + strings.Join(ac.Normalized_keys, "\x00")
 		if idx, found := seen[key]; found {
 			ans[idx] = ac
 		} else {
@@ -407,4 +404,17 @@ func ResolveShortcuts(actions []*KeyAction) []*KeyAction {
 		}
 	}
 	return slices.DeleteFunc(ans, func(ac *KeyAction) bool { return ac.Name == "no_op" || ac.Name == "no-op" })
+}
+
+// IsCopyOnSelectToClipboard returns true if val, the value of copy_on_select
+// in kitty.conf, means that selected text is also copied to the clipboard, as
+// in kitty. The private buffers of kitty, that copy_on_select can be set to,
+// cannot be copied to by a kitten.
+func IsCopyOnSelectToClipboard(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	// the boolean values are for backwards compatibility, as in kitty
+	case "clipboard", "y", "yes", "true":
+		return true
+	}
+	return false
 }

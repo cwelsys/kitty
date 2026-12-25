@@ -450,18 +450,65 @@ is_pos_ok_for_url(Line *self, index_type x, bool in_hostname, index_type last_ho
     return is_url_lc(lc);
 }
 
+static char_type
+url_sentinel_opener(char_type sentinel) {
+    switch (sentinel) {
+        case ')': return '(';
+        case ']': return '[';
+        case '}': return '{';
+        case '>': return '<';
+        default: return 0;
+    }
+}
+
+// Whether the cell at n ends a URL that is enclosed in brackets. A closing bracket
+// ends it only when it balances the bracket before the URL, so that URLs that
+// contain brackets themselves, such as (https://en.wikipedia.org/wiki/Foo_(bar)),
+// are not cut short. bracket_depth counts the brackets opened inside the URL and
+// is updated for the cell, so this must be called exactly once per cell, in order.
+static bool
+is_url_sentinel(Line *self, index_type n, char_type sentinel, unsigned *bracket_depth) {
+    if (!sentinel) return false;
+    const char_type opener = url_sentinel_opener(sentinel);
+    if (opener && cell_is_char(self->cpu_cells + n, opener)) {
+        (*bracket_depth)++;
+        return false;
+    }
+    if (!cell_is_char(self->cpu_cells + n, sentinel)) return false;
+    if (opener && *bracket_depth) {
+        (*bracket_depth)--;
+        return false;
+    }
+    return true;
+}
+
+bool
+url_bracket_depth(Line *self, index_type start, index_type end, char_type sentinel, unsigned *bracket_depth) {
+    // Set bracket_depth to the number of brackets opened and not yet closed in
+    // the cells [start, end) of a URL. Returns false if the URL ends before end,
+    // at a sentinel that is not part of it.
+    *bracket_depth = 0;
+    if (!sentinel) return true;
+    for (index_type n = start; n < end && n < self->xnum; n = next_char_pos(self, n, 1)) {
+        if (is_url_sentinel(self, n, sentinel, bracket_depth)) return false;
+    }
+    return true;
+}
+
 index_type
 line_url_end_at(
     Line *self,
     index_type x,
     bool check_short,
     char_type sentinel,
+    unsigned *bracket_depth,
     bool next_line_starts_with_url_chars,
     bool in_hostname,
     index_type last_hostname_char_pos,
     ListOfChars *lc) {
     index_type ans = x;
-#define is_not_ok(n) ((sentinel && cell_is_char(self->cpu_cells + n, sentinel)) || !is_pos_ok_for_url(self, n, in_hostname, last_hostname_char_pos, lc))
+    unsigned depth = bracket_depth ? *bracket_depth : 0;
+#define is_not_ok(n) (is_url_sentinel(self, n, sentinel, &depth) || !is_pos_ok_for_url(self, n, in_hostname, last_hostname_char_pos, lc))
     if (x >= self->xnum || (check_short && self->xnum <= MIN_URL_LEN + 3) || is_not_ok(x)) return 0;
     index_type n = ans;
     while ((n = next_char_pos(self, ans, 1)) < self->xnum) {
@@ -476,6 +523,7 @@ line_url_end_at(
             ans = n;
         }
     }
+    if (bracket_depth) *bracket_depth = depth;
     return ans;
 }
 
@@ -529,7 +577,7 @@ url_end_at(Line *self, PyObject *args) {
     int next_line_starts_with_url_chars = 0;
     if (!PyArg_ParseTuple(args, "I|Ip", &x, &sentinel, &next_line_starts_with_url_chars)) return NULL;
     RAII_ListOfChars(lc);
-    return PyLong_FromUnsignedLong((unsigned long)line_url_end_at(self, x, true, sentinel, next_line_starts_with_url_chars, false, self->xnum, &lc));
+    return PyLong_FromUnsignedLong((unsigned long)line_url_end_at(self, x, true, sentinel, NULL, next_line_starts_with_url_chars, false, self->xnum, &lc));
 }
 
 // }}}

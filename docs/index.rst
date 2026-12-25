@@ -13,6 +13,7 @@ The fast, feature-rich, GPU based terminal emulator.
     faq
     support
     sessions
+    Persistent windows <kittens/daemon>
     performance
     changelog
     integrations
@@ -47,6 +48,7 @@ The fast, feature-rich, GPU based terminal emulator.
       * Browse the :ref:`entire history <scrollback>` or the :sc:`output from the last command <show_last_command_output>`
         comfortably in pagers and editors
       * Edit or download :doc:`remote files <kittens/remote_file>` in an existing SSH session
+      * :doc:`Keep programs running <kittens/daemon>` when kitty quits or the SSH connection is lost, no multiplexer needed
 
    .. tab-item:: Cross-platform
 

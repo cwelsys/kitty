@@ -120,12 +120,25 @@ func transmit_shm(imgd *image_data, frame_num int, frame *image_frame) (err erro
 	return
 }
 
+// absolute_path is like filepath.Abs() except that it does not clean the path,
+// which would change its meaning when .. follows a symlink
+func absolute_path(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return cwd + utils.Sep + path, nil
+}
+
 func transmit_file(imgd *image_data, frame_num int, frame *image_frame) (err error) {
 	is_temp := false
 	fname := ""
 	var data_size int
 	if frame.in_memory_bytes == nil {
-		fname, err = filepath.Abs(frame.filename)
+		fname, err = absolute_path(frame.filename)
 		if err != nil {
 			return fmt.Errorf("Failed to convert image data output file: %s to absolute path with error: %w", frame.filename, err)
 		}
@@ -202,6 +215,8 @@ func place_cursor(imgd *image_data) {
 		case "right":
 			imgd.move_to.x += (place.width - imgd.width_cells)
 		}
+		// the image can be wider than place, but zero or less means no --place
+		imgd.move_to.x = max(1, imgd.move_to.x)
 	}
 }
 
@@ -235,7 +250,7 @@ func write_unicode_placeholder(imgd *image_data) {
 	}
 	id_char := images.NumberToDiacritic[(imgd.image_id>>24)&255]
 	for r := 0; r < imgd.height_cells; r++ {
-		if imgd.move_to.x > 0 {
+		if imgd.move_to.x > 1 {
 			fmt.Fprintf(&buf, "\x1b[%dC", imgd.move_to.x-1)
 		} else {
 			buf.WriteString(prefix)

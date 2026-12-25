@@ -3,6 +3,8 @@
 package diff
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -12,6 +14,28 @@ import (
 )
 
 var region_eq = cmpopts.EquateComparable(Region{})
+
+func TestDiffWithCarriageReturns(t *testing.T) {
+	conf = NewConfig()
+	defer func() { conf = nil }()
+	init_caches()
+	tdir := t.TempDir()
+	// a \r in the middle of a context line and of a changed line, plus a \r\n line ending
+	left, right := filepath.Join(tdir, "left"), filepath.Join(tdir, "right")
+	if err := os.WriteFile(left, []byte("one\r\n10%\r20%\nfoo\rbar\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(right, []byte("one\r\n10%\r20%\nfoo\rbaz\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	patch, err := do_diff(left, right, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patch.added_count != 1 || patch.removed_count != 1 {
+		t.Fatalf("unexpected number of changed lines: +%d -%d", patch.added_count, patch.removed_count)
+	}
+}
 
 func TestWordDiffCenter(t *testing.T) {
 	re := regexp.MustCompile(`\S+`)
@@ -53,11 +77,24 @@ func TestWordDiffCenter(t *testing.T) {
 		},
 		{
 			// word on left deleted: unmatched changed word → fall back to changed_center
-			// changed_center: prefix="aaa "(4), suffix=" ccc ddd"(8)
-			// left_size=3 ("bbb"), right_size=-1 → nil
+			// changed_center: prefix="aaa "(4), suffix="ccc ddd"(7)
+			// left_size=4 ("bbb "), right_size=0 → nil
 			left: "aaa bbb ccc ddd", right: "aaa ccc ddd",
-			left_regions:  []Region{{4, 3}},
+			left_regions:  []Region{{4, 4}},
 			right_regions: nil,
+		},
+		{
+			// only the whitespace between words changed → fall back to changed_center
+			left: "a b", right: "a  b",
+			left_regions:  nil,
+			right_regions: []Region{{2, 1}},
+		},
+		{
+			// word appended that repeats the last word → fall back to changed_center
+			// changed_center: prefix="x = 1"(5), suffix can't overlap the prefix
+			left: "x = 1", right: "x = 1 1",
+			left_regions:  nil,
+			right_regions: []Region{{5, 2}},
 		},
 		{
 			// word counts equal, single substitution at index 3 → positional pair
@@ -72,6 +109,13 @@ func TestWordDiffCenter(t *testing.T) {
 			right:         "version2",
 			left_regions:  []Region{{7, 1}},
 			right_regions: []Region{{7, 1}},
+		},
+		{
+			// positional pair where only the last byte of a UTF-8 character
+			// differs, the whole character is highlighted
+			left: "a 😀 b", right: "a 😁 b",
+			left_regions:  []Region{{2, 4}},
+			right_regions: []Region{{2, 4}},
 		},
 		{
 			// positional pair at index 1, char prefix="prefix"(6), suffix="suffix"(6)
@@ -145,6 +189,64 @@ func TestChangedCenter(t *testing.T) {
 			left: "hello world", right: "hello world",
 			left_regions:  nil,
 			right_regions: nil,
+		},
+		// the common prefix and suffix must not overlap
+		{
+			left: "x = 1", right: "x = 1 1",
+			left_regions:  nil,
+			right_regions: []Region{{5, 2}},
+		},
+		{
+			left: "foo bar bar", right: "foo bar",
+			left_regions:  []Region{{7, 4}},
+			right_regions: nil,
+		},
+		{
+			left: "if (a == b)", right: "if (a === b)",
+			left_regions:  nil,
+			right_regions: []Region{{8, 1}},
+		},
+		{
+			left: "}", right: "}}",
+			left_regions:  nil,
+			right_regions: []Region{{1, 1}},
+		},
+		// the regions must not start or end inside a UTF-8 character
+		{
+			left: "café", right: "cafè",
+			left_regions:  []Region{{3, 2}},
+			right_regions: []Region{{3, 2}},
+		},
+		{
+			left: "日本", right: "日木",
+			left_regions:  []Region{{3, 3}},
+			right_regions: []Region{{3, 3}},
+		},
+		{
+			left: "ä", right: "Ĥ",
+			left_regions:  []Region{{0, 2}},
+			right_regions: []Region{{0, 2}},
+		},
+		// nor inside a grapheme made of several characters
+		{
+			left: "👍🏻", right: "👍🏽",
+			left_regions:  []Region{{0, 8}},
+			right_regions: []Region{{0, 8}},
+		},
+		{
+			left: "🇮🇳", right: "🇮🇩",
+			left_regions:  []Region{{0, 8}},
+			right_regions: []Region{{0, 8}},
+		},
+		{
+			left: "cafe", right: "cafe\u0301",
+			left_regions:  []Region{{3, 1}},
+			right_regions: []Region{{3, 3}},
+		},
+		{
+			left: "e\u0301x", right: "a\u0301x",
+			left_regions:  []Region{{0, 3}},
+			right_regions: []Region{{0, 3}},
 		},
 	}
 	for _, tc := range tests {

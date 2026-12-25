@@ -1297,6 +1297,103 @@ class TestGraphics(BaseTest):
         parse_bytes(d, text.replace('\n', '\r\n').encode())
         self.ae(len(layers(d)), 2)
 
+    def test_failed_scrollback_pager_copy_does_not_change_the_used_storage(self):
+        s, d = self.create_screen(), self.create_screen()
+
+        def transmit(screen, image_id):
+            parse_bytes(screen, f'\x1b_Ga=T,f=24,i={image_id},s=4,v=3,q=2;'.encode() + base64_encode(b'x' * 36) + b'\x1b\\')
+
+        transmit(s, 1)
+        transmit(d, 2)
+        # there is room for two images in d
+        d.grman.storage_limit = 72
+        s.grman.disk_cache.clear()  # so that the data of the image cannot be copied
+        d.copy_images_for_pager(s, True)
+        self.ae(d.grman.image_count, 1)
+        transmit(d, 3)
+        transmit(d, 4)
+        self.ae(d.grman.image_count, 2)
+
+    def test_images_for_scrollback_pager_keep_clamped_sampling(self):
+        from kitty.window import as_text
+
+        s = self.create_screen(10, 5, scrollback=10, cell_width=10, cell_height=20)
+        parse_bytes(s, b'\x1b_Ga=T,f=24,i=1,s=1,v=1,C=1,k=1;AAAA\x1b\\\r\n\x1b_Ga=T,f=24,i=2,s=1,v=1,C=1;AAAA\x1b\\')
+        text = as_text(s, as_ansi=True, add_history=True, add_placements=True)
+        placements = [x.partition('\x1b')[0] for x in text.split('\x1b_Ga=p,')[1:]]
+        self.ae([x.rpartition(',')[2] for x in placements], ['k=1', 'z=0'], repr(text))
+
+    def test_images_for_scrollback_pager_replace_those_with_their_ids(self):
+        cw, ch = 10, 20
+        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, cols=10, lines=5, scrollback=10)
+        put_image(s, 30, 40, id=1, cursor_movement=1)
+        d, _, _, put_in_pager, *_ = put_helpers(self, cw, ch, cols=10, lines=5, scrollback=10)
+        put_in_pager(d, 50, 60, id=1, cursor_movement=1)
+        put_in_pager(d, 70, 80, id=2, cursor_movement=1)
+        d.copy_images_for_pager(s)
+        self.assertTrue(d.receive_images_for_pager())
+        self.assertTrue(d.grman.client_id_index_is_valid())
+        self.ae(d.grman.image_count, 2)
+        self.ae(d.grman.image_for_client_id(1)['width'], 30)
+        parse_bytes(d, b'\x1b_Ga=d,d=I,i=1\x1b\\')
+        self.assertIsNone(d.grman.image_for_client_id(1))
+        self.ae(d.grman.image_count, 1)
+        self.assertTrue(d.grman.client_id_index_is_valid())
+
+    def test_images_for_live_scrollback_pager(self):
+        # The lines added to the history while a live scrollback pager runs
+        # place their images, which are added to those of the pager, see
+        # LiveHistoryFeed
+        cw, ch = 10, 20
+        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, cols=10, lines=3, scrollback=10)
+        put_image(s, 10, 20, no_id=True, cursor_movement=1)
+        put_image(s, 30, 40, id=1, cursor_movement=1)
+        r = s.live_history_subscribe()
+        d = self.create_screen(10, 3, scrollback=10, cell_width=cw, cell_height=ch)
+        d.copy_images_for_pager(s)
+        self.assertTrue(d.receive_images_for_pager())
+        self.ae(d.grman.image_count, 2)
+        parse_bytes(s, b'\r\n')
+        put_image(s, 50, 60, id=7, cursor_movement=1)
+        parse_bytes(s, b'\r\n\r\n\r\n')
+        data, _ = s.live_history_read(r, True)
+        # the image without an id keeps the id after the largest client id
+        # there was, as the text the pager has places it with it
+        self.ae(data.count(b'\x1b_Ga=p'), 3)
+        self.assertIn(b',i=2,', data)
+        self.assertIn(b',i=7,', data)
+        put_image(s, 70, 80, id=1)
+        d.copy_images_for_pager(s, True)
+        # the images that the pager has are not copied again, the one that
+        # replaced one with the same id replaces its copy
+        self.ae(d.grman.image_count, 3)
+        self.ae({i: d.grman.image_for_client_id(i)['width'] for i in (1, 2, 7)}, {1: 70, 2: 10, 7: 50})
+        parse_bytes(s, b'\r\n')
+        put_image(s, 90, 100, id=8)
+        data, _ = s.live_history_read(r)
+        self.assertNotIn(b'\x1b_G', data)
+        # the images are added to those to be given to a pager that is not ready yet
+        d = self.create_screen(10, 3, scrollback=10, cell_width=cw, cell_height=ch)
+        d.copy_images_for_pager(s)
+        put_image(s, 110, 120, id=9)
+        d.copy_images_for_pager(s, True)
+        self.ae(d.grman.image_count, 0)
+        self.assertTrue(d.receive_images_for_pager())
+        self.ae(d.grman.image_count, 5)
+        self.ae(d.grman.image_for_client_id(9)['width'], 110)
+        # an image given the id of the copy of an image without an id replaces
+        # that copy, the image without an id is copied with the id it then has
+        put_image(s, 130, 140, no_id=True)
+        d.copy_images_for_pager(s, True)
+        self.ae(d.grman.image_for_client_id(10)['width'], 130)
+        put_image(s, 150, 160, id=10)
+        d.copy_images_for_pager(s, True)
+        self.assertTrue(d.grman.client_id_index_is_valid())
+        self.ae({i: d.grman.image_for_client_id(i)['width'] for i in (10, 11)}, {10: 150, 11: 130})
+        before = d.grman.image_count
+        d.copy_images_for_pager(s, True)
+        self.ae(d.grman.image_count, before)
+
     def test_images_for_scrollback_pager_in_tabs(self):
         # An image that starts in the cells a tab moves the cursor over is
         # placed where it is, as the cells are then written as spaces

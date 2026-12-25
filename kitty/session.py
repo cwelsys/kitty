@@ -14,11 +14,12 @@ from typing import TYPE_CHECKING, Any, Optional, Union
 
 from .cli_stub import CLIOptions, GotoSessionOptions, SaveAsSessionOptions
 from .constants import config_dir, unserialize_launch_flag
+from .domains import DomainWindow, is_remote_domain, is_remote_domain_name
 from .fast_data_types import get_options
 from .launch_wrapper import LaunchRequest, user_launch_request
 from .layout.interface import all_layouts
 from .options.types import Options
-from .options.utils import MapType, resize_window, to_layout_names, window_size
+from .options.utils import MapType, parse_domain_address, resize_window, to_layout_names, window_size
 from .os_window_size import WindowSize, WindowSizeData, WindowSizes
 from .typing_compat import BossType, SpecialWindowInstance, WindowType
 from .utils import expandvars, log_error, resolve_custom_file, resolved_shell, shlex_split
@@ -64,6 +65,7 @@ class WindowSpec:
         self.is_background_process = False
         self.serialized_id = serialized_id
         self.run_command_at_shell_startup = run_command_at_shell_startup
+        self.domain_window = DomainWindow()
         self.restored_scrollback = b''
         if hasattr(launch_spec, 'opts'):  # LaunchSpec
             from .launch import LaunchSpec
@@ -85,6 +87,8 @@ class Tab:
         # Always absolute with variables expanded, see set_cwd()
         self.cwd: str | None = None
         self.next_title: str | None = None
+        # The address of the domain windows are created in and the group in it
+        self.domain = self.domain_group = ''
 
     @property
     def has_non_background_processes(self) -> bool:
@@ -98,7 +102,9 @@ class Session:
     session_name: str = ''
     num_of_windows_in_definition: int = 0
 
-    def __init__(self, default_title: str | None = None):
+    def __init__(self, default_title: str | None = None, default_domain: tuple[str, str] = ('', '')):
+        # The address of the domain and the group in it that tabs are in, unless the session file says otherwise
+        self.default_domain = default_domain
         self.tabs: list[Tab] = []
         self.active_tab_idx = 0
         self.focus_tab_spec: str | None = None
@@ -121,7 +127,8 @@ class Session:
     def add_tab(self, opts: Options, name: str = '') -> None:
         if self.tabs and not self.tabs[-1].windows:
             del self.tabs[-1]
-        self.tabs.append(Tab(opts, name))
+        self.tabs.append(t := Tab(opts, name))
+        t.domain, t.domain_group = self.default_domain
 
     def set_next_title(self, title: str) -> None:
         self.tabs[-1].next_title = title.strip()
@@ -135,7 +142,7 @@ class Session:
         self.tabs[-1].layout_state = json.loads(val)
 
     def add_window(self, cmd: None | str | list[str], expand: Callable[[str], str] = lambda x: x, session_base_dir: str = '') -> None:
-        from .launch import hold_after_ssh_cwd_values, parse_launch_args
+        from .launch import hold_after_ssh_cwd_values, non_window_launch_types, parse_launch_args
 
         needs_expandvars = False
         if isinstance(cmd, str):
@@ -157,18 +164,26 @@ class Session:
         t = self.tabs[-1]
         if t.next_title and not spec.opts.window_title:
             spec.opts.window_title = t.next_title
-        if spec.opts.cwd:
+        # paths there are not those of this computer
+        runs_on_other_computer = spec.opts.type not in non_window_launch_types and is_remote_domain_name(spec.opts.domain or t.domain)
+        if spec.opts.cwd and not runs_on_other_computer:
             from .window import CwdRequestType
 
             # Relative paths are resolved with respect to the session file, as
             # for cd. The result is not expanded again, see Tab._startup().
             if spec.opts.cwd not in CwdRequestType.__members__:
                 spec.opts.cwd = resolve_session_cwd(spec.opts.cwd, session_base_dir)
-        spec.opts.cwd = spec.opts.cwd or t.cwd
+        if not runs_on_other_computer:
+            spec.opts.cwd = spec.opts.cwd or t.cwd
         # Older saved sessions wrote this source-window option alongside a concrete working directory.
         if serialize_data['id'] and spec.opts.hold_after_ssh and spec.opts.cwd not in hold_after_ssh_cwd_values:
             spec.opts.hold_after_ssh = False
         t.windows.append(WindowSpec(spec, serialized_id=serialize_data['id'], run_command_at_shell_startup=serialize_data.get('cmd_at_shell_startup', ())))
+        w = t.windows[-1]
+        if spec.opts.domain:
+            w.domain_window = DomainWindow(serialize_data.get('domain_group', ''), serialize_data.get('domain_window', ''))
+        elif t.domain:
+            spec.opts.domain, w.domain_window = t.domain, DomainWindow(t.domain_group)
         t.next_title = None
         if t.pending_resize_spec is not None:
             t.windows[-1].resize_spec = t.pending_resize_spec
@@ -211,6 +226,33 @@ class Session:
     def set_cwd(self, val: str, session_base_dir: str) -> None:
         if val or session_base_dir:
             self.tabs[-1].cwd = resolve_session_cwd(val, session_base_dir)
+
+    def set_domain(self, val: str, opts: Options) -> None:
+        t = self.tabs[-1]
+        t.domain = t.domain_group = ''
+        args = tuple(shlex_split(val))
+        if not args or args == ('!',):
+            return
+        if len(args) > 2:
+            raise ValueError(f'Invalid domain: {val!r}, must be a domain optionally followed by the name of a group in it, quoted if they contain spaces')
+        t.domain = opts.domain.get(args[0]) or parse_domain_address(args[0])
+        t.domain_group = args[1] if len(args) > 1 else ''
+
+    def add_default_windows(self, opts: Options) -> None:
+        from .launch import parse_launch_args
+        from .tabs import SpecialWindow
+
+        for t in self.tabs:
+            if t.windows:
+                continue
+            if t.domain:
+                spec = parse_launch_args()
+                spec.opts.domain, spec.opts.cwd = t.domain, None if is_remote_domain(t.domain) else t.cwd
+                w = WindowSpec(spec)
+                w.domain_window = DomainWindow(t.domain_group)
+            else:
+                w = WindowSpec(SpecialWindow(cmd=resolved_shell(opts), launch_request=LaunchRequest('tab')))
+            t.windows.append(w)
 
 
 SESSION_FILE_EXTENSIONS = {'session', 'kitty-session', 'kitty_session'}
@@ -272,7 +314,12 @@ def resolve_session_arg_path(path: str) -> str:
 
 
 def parse_session(
-    raw: str, opts: Options, environ: Mapping[str, str] | None = None, session_arg: str = '', session_path: str = ''
+    raw: str,
+    opts: Options,
+    environ: Mapping[str, str] | None = None,
+    session_arg: str = '',
+    session_path: str = '',
+    default_domain: tuple[str, str] = ('', ''),
 ) -> Generator[Session, None, None]:
     session_name = session_arg_to_name(session_arg)
     if session_path:
@@ -286,17 +333,13 @@ def parse_session(
     def finalize_session(ans: Session) -> Session:
         ans.session_name = session_name
         ans.num_of_windows_in_definition = sum(len(t.windows) for t in ans.tabs)
-        from .tabs import SpecialWindow
-
-        for t in ans.tabs:
-            if not t.windows:
-                t.windows.append(WindowSpec(SpecialWindow(cmd=resolved_shell(opts), launch_request=LaunchRequest('tab'))))
+        ans.add_default_windows(opts)
         return ans
 
     if environ is None:
         environ = os.environ
     expand = partial(expandvars, env=environ, fallback_to_os_env=False)
-    ans = Session()
+    ans = Session(default_domain=default_domain)
     ans.add_tab(opts)
     for line in raw.splitlines():
         line = line.strip()
@@ -313,7 +356,7 @@ def parse_session(
                 ans.add_tab(opts, rest)
             elif cmd == 'new_os_window':
                 yield finalize_session(ans)
-                ans = Session()
+                ans = Session(default_domain=default_domain)
                 ans.add_tab(opts, rest)
             elif cmd == 'layout':
                 ans.set_layout(rest)
@@ -329,6 +372,8 @@ def parse_session(
                 ans.set_enabled_layouts(rest)
             elif cmd == 'cd':
                 ans.set_cwd(rest, session_base_dir)
+            elif cmd == 'domain':
+                ans.set_domain(rest, opts)
             elif cmd == 'title':
                 ans.set_next_title(rest)
             elif cmd == 'os_window_size':
@@ -371,6 +416,16 @@ class PreReadSession(str):
         return ans
 
 
+def launch_background_processes(boss: BossType, session: Session) -> None:
+    from .launch import LaunchSpec, launch
+
+    for tab in session.tabs:
+        for window in tab.windows:
+            if window.is_background_process:
+                assert isinstance(window.launch_spec, LaunchSpec)
+                launch(boss, window.launch_spec.opts, window.launch_spec.args)
+
+
 def create_sessions(
     opts: Options,
     args: CLIOptions | None = None,
@@ -379,7 +434,9 @@ def create_sessions(
     respect_cwd: bool = False,
     default_session: str | None = None,
     env_when_no_session: dict[str, str] | None = None,
+    default_domain: tuple[str, str] = ('', ''),
 ) -> Iterator[Session]:
+    """default_domain applies only to sessions read from files, see Session"""
     if args and args.session:
         if args.session == 'none':
             default_session = 'none'
@@ -400,7 +457,7 @@ def create_sessions(
                 with f:
                     session_data = f.read()
                     session_path = f.name
-            yield from parse_session(session_data, opts, environ=environ, session_arg=session_arg, session_path=session_path)
+            yield from parse_session(session_data, opts, environ=environ, session_arg=session_arg, session_path=session_path, default_domain=default_domain)
             return
     if default_session and default_session != 'none' and not getattr(args, 'args', None):
         session_arg = session_arg_to_name(default_session)
@@ -562,8 +619,8 @@ def close_session_with_confirm(boss: BossType, cmdline: Sequence[str]) -> None:
             boss.ring_bell_if_allowed()
         return
     if '/' in path_or_name:
-        path_to_name = {v: k for k, v in get_all_known_sessions().items()}
-        name = path_to_name.get(path_or_name, '')
+        path_to_name = {os.path.abspath(v): k for k, v in get_all_known_sessions().items()}
+        name = path_to_name.get(resolve_session_arg_path(path_or_name), '')
         if not name:
             boss.ring_bell_if_allowed()
             return
@@ -734,6 +791,9 @@ the shell and you want to preserve that. WARNING: Be careful when using this opt
 running some dangerous command like :file:`rm` or :file:`mv` or similar in a shell, it will be re-run when
 the session is executed if you use this option and it is unsafe to use if you are connected to untrusted hosts.
 Note that this option requires :ref:`shell_integration` to work.
+The command that is saved is the one reported by shell integration using an escape code, which any output shown
+in the window can also send. So a malicious running program or one that displays unsanitized untrusted data
+can cause an arbitrary command to be saved. Review the saved session file before using it.
 
 
 --relocatable
@@ -782,10 +842,11 @@ def save_as_session_part2(boss: BossType, opts: SaveAsSessionOptions, path: str,
         return
     from .config import atomic_save
 
+    path = os.path.expanduser(path)
     if opts.base_dir and not os.path.isabs(path):
         base_dir = os.path.abspath(os.path.expanduser(opts.base_dir))
         path = os.path.join(base_dir, path)
-    path = os.path.abspath(os.path.expanduser(path))
+    path = os.path.abspath(path)
     if os.path.isdir(path):
         boss.show_error(_('Invalid session path'), _('{} is a directory, specify a file name for the session').format(path))
         return

@@ -175,7 +175,7 @@ def install_deps() -> None:
             'sudo apt-get install -y --fix-missing libgl1-mesa-dev libxi-dev libxrandr-dev libxinerama-dev ca-certificates'
             ' libxcursor-dev libxcb-xkb-dev libdbus-1-dev libxkbcommon-dev libharfbuzz-dev libfribidi-dev libx11-xcb-dev zsh'
             ' libpng-dev liblcms2-dev libfontconfig-dev libxkbcommon-x11-dev libcanberra-dev libxxhash-dev uuid-dev libbrotli-dev'
-            ' libsimde-dev libsystemd-dev libcairo2-dev zsh bash dash systemd-coredump gdb'
+            ' libsimde-dev libsystemd-dev libcairo2-dev zsh bash dash fish systemd-coredump gdb'
             ' libwayland-dev wayland-protocols glslang-tools librsvg2-bin'
         )
         # for some reason these directories are world writable which causes zsh
@@ -323,6 +323,7 @@ IGNORED_DEPENDENCY_CVES = [
     'CVE-2026-115791',  # fixed only in unreleased python
     'CVE-2026-19552',  # fixed only in unreleased python
     'CVE-2026-107784',  # fixed only in unreleased python
+    'CVE-2026-147483',  # http.client response splitting fixed only in unreleased python and unused by us anyway
     # github.com/nwaples/rardecode/v2
     'CVE-2025-11579',  # rardecode is version 2.2.1, not vulnerable
 ]

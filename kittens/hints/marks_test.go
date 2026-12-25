@@ -9,6 +9,7 @@ import (
 	"github.com/kovidgoyal/kitty/tools/utils"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -73,6 +74,27 @@ func TestHintMarking(t *testing.T) {
 	r("http://example.com?", "http://example.com")
 	r("“"+u+"”", u)
 	r("‘"+u+"’", u)
+	cols = 60
+	wiki := `https://en.wikipedia.org/wiki/Foo_(bar)`
+	r("("+wiki+")", wiki)
+	r("see ("+wiki+") and", wiki)
+	r("(https://a.com/f(x(1))(2)/y) z", "https://a.com/f(x(1))(2)/y")
+	r("(https://a.com/a_(b)c) d", "https://a.com/a_(b)c")
+	r("[https://a.com/x]", "https://a.com/x")
+	r(`"`+u+`" (x)`, u)
+	r("(https://a.com/f(x) and later)", "https://a.com/f(x)")
+	r("(https://a.com/x and more)", "https://a.com/x")
+	opts.UrlPrefixes = "git+ssh,ssh,web.demo"
+	r("git+ssh://example.org", "git+ssh://example.org")
+	r("web.demo://example.org", "web.demo://example.org")
+	r("webxdemo://example.org")
+	opts.UrlPrefixes = " http, ,web.demo,"
+	r("://example.org http://a.com web.demo://b.com", "http://a.com", "web.demo://b.com")
+	opts.UrlPrefixes = " ,"
+	if _, _, _, err := find_marks("://example.org", opts); err == nil {
+		t.Fatal("No error for an empty list of URL prefixes")
+	}
+	cols = 20
 
 	opts.Type = "linenum"
 	m := func(text, path string, line int) {
@@ -137,6 +159,10 @@ func TestHintMarking(t *testing.T) {
 	r(`:1`)
 
 	reset()
+	opts.Type = "line"
+	r("first line\n    indented line\n\tтаб line", "first line", "indented line", "таб line")
+
+	reset()
 	opts.Type = "regex"
 	opts.Regex = `(?ms)^[*]?\s(\S+)`
 	r(`* 2b687c2 - test1`, `2b687c2`)
@@ -145,6 +171,26 @@ func TestHintMarking(t *testing.T) {
 	// captures inside lookarounds can overlap subsequent matches
 	opts.Regex = `([αβγ])(?=([αβγ]+))`
 	r(`αβγ`, `α`, `β`)
+	// groups that did not participate in the match
+	opts.Regex = `(foo)?bar`
+	r(`a bar foobar`, `foo`)
+	opts.Regex = `(?P<x>foo)?bar`
+	marks := r(`a bar foobar`, `bar`, `foobar`)
+	if diff := cmp.Diff(marks[0].Groupdict, map[string]any{"x": ""}); diff != "" {
+		t.Fatalf("Did not get expected groupdict for a non-participating named group:\n%s", diff)
+	}
+	if diff := cmp.Diff(marks[1].Groupdict, map[string]any{"x": "foo"}); diff != "" {
+		t.Fatalf("Did not get expected groupdict for a participating named group:\n%s", diff)
+	}
+	opts.Type = "linenum"
+	opts.Regex = `(?P<path>\S+\.c)(?::(?P<line>\d+))?`
+	marks = r(`see a.c and b.c:3`, `a.c`, `b.c:3`)
+	if diff := cmp.Diff(marks[0].Groupdict, map[string]any{"path": "a.c", "line": ""}); diff != "" {
+		t.Fatalf("Did not get expected groupdict for linenum with no line number:\n%s", diff)
+	}
+	if diff := cmp.Diff(marks[1].Groupdict, map[string]any{"path": "b.c", "line": "3"}); diff != "" {
+		t.Fatalf("Did not get expected groupdict for linenum with a line number:\n%s", diff)
+	}
 
 	reset()
 	opts.Type = "word"
@@ -167,11 +213,41 @@ def mark(text, args, Mark, extra_cli_args, *a):
 `), 0o600)
 	opts.Type = "regex"
 	opts.CustomizeProcessing = simple
-	marks := r("漢字 b", `漢字`, `b`)
+	marks = r("漢字 b", `漢字`, `b`)
 	if diff := cmp.Diff(marks[0].Groupdict, map[string]any{"idx": float64(0), "args": []any{"extra1"}}); diff != "" {
 		t.Fatalf("Did not get expected groupdict from custom processor:\n%s", diff)
 	}
 	opts.Regex = "b"
 	os.WriteFile(simple, []byte(""), 0o600)
 	r("a b", `b`)
+}
+
+func TestHintURLPrefixesFromConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kitty.conf")
+	if err := os.WriteFile(path, []byte("url_prefixes HTTP,  git+ssh ,\tweb.demo,\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	actual := read_relevant_kitty_opts(path).Url_prefixes.AsSlice()
+	slices.Sort(actual)
+	if diff := cmp.Diff([]string{"git+ssh", "http", "web.demo"}, actual); diff != "" {
+		t.Fatalf("Incorrect URL prefixes:\n%s", diff)
+	}
+}
+
+func TestHintNoMatchesMessage(t *testing.T) {
+	for _, x := range []struct{ typ, regex, expected string }{
+		{"url", "", "No URLs found"},
+		{"hyperlink", "", "No hyperlinks found"},
+		{"regex", "xyz", "No matches found with pattern: xyz"},
+	} {
+		opts := &Options{Type: x.typ, UrlPrefixes: "default", Regex: x.regex}
+		_, _, _, err := find_marks("some text", opts)
+		var e *ErrNoMatches
+		if !errors.As(err, &e) {
+			t.Fatalf("Did not get a no matches error for --type %s: %v", x.typ, err)
+		}
+		if diff := cmp.Diff(x.expected, err.Error()); diff != "" {
+			t.Fatalf("Incorrect error for --type %s:\n%s", x.typ, diff)
+		}
+	}
 }

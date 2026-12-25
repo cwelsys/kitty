@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2020, Kovid Goyal <kovid at kovidgoyal.net>
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -77,7 +77,7 @@ CmdGenerator = Iterator[CmdReturnType]
 PayloadType = Optional[Union[CmdReturnType, CmdGenerator]]
 PayloadGetType = PayloadGetter
 ArgsType = list[str]
-ImageCompletion = CompletionSpec.from_string('type:file group:"Images" ext:png,jpg,jpeg,webp,gif,bmp,tiff')
+ImageCompletion = CompletionSpec.from_string('type:file group:"Images" ext:png,jpg,jpeg,webp,gif,bmp,tiff,jxl')
 SUPPORTED_IMAGE_FORMATS = tuple(x.upper() for x in ImageCompletion.extensions if x != 'jpg')
 
 
@@ -85,7 +85,7 @@ MATCH_WINDOW_OPTION = """\
 --match -m
 The window to match. Match specifications are of the form: :italic:`field:query`.
 Where :italic:`field` can be one of: :code:`id`, :code:`title`, :code:`pid`, :code:`cwd`, :code:`cmdline`, :code:`num`,
-:code:`env`, :code:`var`, :code:`state`, :code:`neighbor`, :code:`session` and :code:`recent`.
+:code:`env`, :code:`var`, :code:`state`, :code:`neighbor`, :code:`session`, :code:`domain` and :code:`recent`.
 :italic:`query` is the expression to match. Expressions can be either a number or a regular expression, and can be
 :ref:`combined using Boolean operators <search_syntax>`.
 
@@ -113,6 +113,10 @@ session of their tab.
 Use the expression :code:`^$` to match windows that do not belong to a session and
 :code:`.` to match the currently active session and :code:`~` to match either the currently
 active session or the last active session when no session is active.
+
+The field :code:`domain` matches windows whose programs are run in the specified :doc:`domain </kittens/daemon>`, using
+either the address of the domain or its name from :opt:`domain`. Use the expression :code:`^$` to match windows
+that do not belong to a domain.
 
 When using the :code:`env` field to match on environment variables, you can specify only the environment variable name
 or a name and value, for example, :code:`env:MY_ENV_VAR=2`.
@@ -148,9 +152,11 @@ MATCH_TAB_OPTION = """\
 --match -m
 The tab to match. Match specifications are of the form: :italic:`field:query`.
 Where :italic:`field` can be one of: :code:`id`, :code:`index`, :code:`title`, :code:`window_id`, :code:`window_title`,
-:code:`pid`, :code:`cwd`, :code:`cmdline` :code:`env`, :code:`var`, :code:`state`, :code:`session` and :code:`recent`.
+:code:`pid`, :code:`cwd`, :code:`cmdline` :code:`env`, :code:`var`, :code:`state`, :code:`session`, :code:`domain` and :code:`recent`.
 :italic:`query` is the expression to match. Expressions can be either a number or a regular expression, and can be
 :ref:`combined using Boolean operators <search_syntax>`.
+A tab matches :code:`pid`, :code:`cwd`, :code:`cmdline`, :code:`env` or :code:`var` if any of its windows does,
+so terms joined by :code:`and` can be matched by different windows.
 
 The special value :code:`all` matches all tabs.
 
@@ -172,6 +178,9 @@ The field :code:`session` matches tabs that were created in the specified sessio
 Use the expression :code:`^$` to match tabs that were not created in a session and
 :code:`.` to match the currently active session and :code:`~` to match either the currently
 active session or the last active session when no session is active.
+
+The field :code:`domain` matches tabs containing any window whose program is run in the specified
+:doc:`domain </kittens/daemon>`, using either the address of the domain or its name from :opt:`domain`.
 
 When using the :code:`env` field to match on environment variables, you can specify only the environment variable name
 or a name and value, for example, :code:`env:MY_ENV_VAR=2`. Tabs containing any window with the specified environment
@@ -219,7 +228,6 @@ class ArgsHandling:
     minimum_count: int = -1
     first_rest: tuple[str, str] | None = None
     special_parse: str = ''
-    args_choices: Callable[[], Iterable[str]] | None = None
 
     @property
     def args_count(self) -> int | None:
@@ -251,12 +259,6 @@ class ArgsHandling:
                 yield f'if len(args) < {self.minimum_count} {{ return fmt.Errorf("%s", "Must specify at least one argument to {cmd_name}") }}'
             else:
                 yield f'if len(args) < {self.minimum_count} {{ return fmt.Errorf("%s", "Must specify at least {self.minimum_count} arguments to {cmd_name}") }}'
-        if self.args_choices:
-            achoices = tuple(self.args_choices())
-            yield 'achoices := map[string]bool{' + ' '.join(f'"{x}":true,' for x in achoices) + '}'
-            yield 'for _, a := range args {'
-            yield 'if !achoices[a] { return fmt.Errorf("Not a valid choice: %s. Allowed values are: %s", a, "' + ', '.join(achoices) + '") }'
-            yield '}'
         if self.json_field:
             jf = self.json_field
             dest = f'payload.{jf.capitalize()}'
@@ -458,6 +460,12 @@ class RemoteCommand:
 
     def cancel_async_request(self, boss: 'Boss', window: Optional['Window'], payload_get: PayloadGetType) -> None:
         pass
+
+    def payload_stream_id(self, payload: dict[str, Any]) -> str:
+        # The id of a stream that is specified only in the payload, unlike
+        # streams specified in the command itself, the chunks of such a stream
+        # are authorized individually
+        return ''
 
     def handle_streamed_data(self, data: bytes, payload_get: PayloadGetType) -> BytesIO | AsyncResponse:
         stream_id = payload_get('stream_id')

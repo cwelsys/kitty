@@ -8,8 +8,10 @@ import (
 	"github.com/kovidgoyal/kitty/tools/utils"
 	"github.com/kovidgoyal/kitty/tools/utils/paths"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +170,27 @@ func TestSSHConfigParsing(t *testing.T) {
 
 }
 
+func TestSSHConfigChoices(t *testing.T) {
+	cf := filepath.Join(t.TempDir(), "ssh.conf")
+	if err := os.WriteFile(cf, []byte("askpass Native\nremote_kitty YES\naskpass nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, bad_lines, err := load_config("unmatched", "", nil, cf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Askpass != Askpass_native || c.Remote_kitty != Remote_kitty_yes {
+		t.Fatalf("Choice values not parsed case insensitively: askpass=%s remote_kitty=%s", c.Askpass, c.Remote_kitty)
+	}
+	if len(bad_lines) != 1 {
+		t.Fatalf("Expected one bad line, got: %v", bad_lines)
+	}
+	expected := `Failed to parse askpass = "nope" with error: "nope" is not a valid value for askpass. Valid values are: unless-set, ssh, native`
+	if diff := cmp.Diff(expected, bad_lines[0].Err.Error()); diff != "" {
+		t.Fatalf("Wrong error for an invalid choice:\n%s", diff)
+	}
+}
+
 func TestSSHCopyArcnames(t *testing.T) {
 	for _, tc := range []struct {
 		name, loc, dest, home, expected string
@@ -218,6 +241,41 @@ func TestSSHCopySymlinkedHome(t *testing.T) {
 				t.Fatalf("Incorrect arcname: %q != %q", ci[0].arcname, "home/config")
 			}
 		})
+	}
+}
+
+func TestSSHCopyTildePaths(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".vim"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".vimrc", ".vim/a.vim", ".vim/b.vim"} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig_paths_ctx := paths_ctx
+	defer func() { paths_ctx = orig_paths_ctx }()
+	paths_ctx = &paths.Ctx{}
+	paths_ctx.SetHome(home)
+	for spec, expected := range map[string][]string{
+		"~/.vimrc":                {"home/.vimrc"},
+		".vimrc":                  {"home/.vimrc"},
+		"--glob ~/.vim/*.vim":     {"home/.vim/a.vim", "home/.vim/b.vim"},
+		"--dest x/vimrc ~/.vimrc": {"home/x/vimrc"},
+	} {
+		ci, err := ParseCopyInstruction(spec)
+		if err != nil {
+			t.Fatalf("copy %s failed with error: %s", spec, err)
+		}
+		actual := make([]string, len(ci))
+		for i, c := range ci {
+			actual[i] = c.arcname
+		}
+		slices.Sort(actual)
+		if !slices.Equal(actual, expected) {
+			t.Fatalf("copy %s: %#v != %#v", spec, actual, expected)
+		}
 	}
 }
 
@@ -277,5 +335,45 @@ func TestSSHCopyDirectoryMetadata(t *testing.T) {
 	}
 	if h := headers["home/tree/link"]; h.Typeflag != tar.TypeSymlink || h.Linkname != "private" {
 		t.Errorf("Symlink to directory not copied as symlink: %#v", h)
+	}
+}
+
+func TestSSHQuoteForSH(t *testing.T) {
+	for val, expected := range map[string]string{
+		`a$HOME/b`:                `"a$HOME/b"`,
+		`${HOME}/x`:               `"${HOME}/x"`,
+		`$`:                       `"\$"`,
+		`a$`:                      `"a\$"`,
+		`$1$-$$`:                  `"\$1\$-\$\$"`,
+		`${HOME`:                  `"\${HOME"`,
+		`${}`:                     `"\${}"`,
+		`$(id)`:                   `"\$(id)"`,
+		`$((1+1))`:                `"\$((1+1))"`,
+		`${x:=a[$(id)]}${HOME:x}`: `"\${x:=a[\$(id)]}\${HOME:x}"`,
+		"`id`\\\"":                "\"\\`id\\`\\\\\\\"\"",
+	} {
+		if actual := quote_for_sh(val, false); actual != expected {
+			t.Fatalf("quote_for_sh(%#v) = %#v, expected %#v", val, actual, expected)
+		}
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		return
+	}
+	tdir := t.TempDir()
+	marker := filepath.Join(tdir, "pwned")
+	val := `${x:=a[$(touch ` + marker + `)]}${HOME:x}$((1))$(touch ` + marker + `)${HOME}`
+	cmd := exec.Command(bash, "-c", "export X="+quote_for_sh(val, false)+`; printf '%s' "$X"`)
+	cmd.Env = []string{"HOME=/h"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("Running bash failed with error: %s", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("Command was executed via quoted value: %#v", val)
+	}
+	expected := strings.ReplaceAll(val, "${HOME}", "/h")
+	if string(out) != expected {
+		t.Fatalf("Unexpected value after shell evaluation: %#v != %#v", string(out), expected)
 	}
 }

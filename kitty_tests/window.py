@@ -3,8 +3,10 @@
 import types
 from collections import deque
 
+from kitty.child import BaseChild
+from kitty.domains import DomainChild, LoginChild
 from kitty.utils import known_shell_names
-from kitty.window import CwdRequestType, Window
+from kitty.window import CwdRequest, CwdRequestType, Window
 
 from .base import BaseTest
 
@@ -15,6 +17,7 @@ def make_title_window():
     w.child_title = w.default_title
     w.shell_title = ''
     w.override_title = None
+    w.child = types.SimpleNamespace(is_read_only=False)
     w.title_stack = deque(maxlen=10)
     w.watchers = types.SimpleNamespace(on_title_change=None)
     w.call_watchers = lambda *a, **k: None
@@ -68,3 +71,36 @@ class TestWindow(BaseTest):
             ({'at_prompt': True, 'root_in_fg': False}, root, '/home/u'),
         ):
             self.ae(make_cwd_window(**kw).resolved_cwd(request_type=request_type), expected, f'{kw} {request_type}')
+
+    def test_cwd_request_is_from_process(self):
+        current, last, oldest, root = CwdRequestType.current, CwdRequestType.last_reported, CwdRequestType.oldest, CwdRequestType.root
+        for kw, request_type, expected in (
+            ({}, current, False),
+            ({'fg_exe': '/usr/bin/zsh'}, current, True),
+            ({'reported': ''}, current, True),
+            ({'remote': True}, current, True),
+            ({}, last, False),
+            ({}, oldest, True),
+            ({'at_prompt': True}, oldest, False),
+            ({}, root, True),
+            ({'at_prompt': True}, root, False),
+        ):
+            w = make_cwd_window(**kw)
+            w.id = 1
+            w.ssh_kitten_cmdline = lambda: []
+            request = type('R', (CwdRequest,), {'window': w})(w, request_type)
+            self.ae(request.is_from_process, expected, f'{kw} {request_type}')
+
+    def test_domain_children_support_resolved_cwd(self):
+        for cls in (DomainChild, LoginChild):
+            self.assertIsNot(cls.get_pid_for_cwd, BaseChild.get_pid_for_cwd)
+        child = DomainChild.__new__(DomainChild)
+        child.remote_pid = 1000
+        w = make_cwd_window(heuristic='/etc')
+        w.child = child
+        for exe, expected in (('/usr/bin/make', '/home/u/proj'), ('/usr/bin/zsh', '/etc')):
+            child.process_info = {
+                'root': {'pid': 1000, 'cwd': '/home/u', 'cmdline': ['/usr/bin/zsh']},
+                'foreground': [{'pid': 2000, 'cwd': '/etc', 'cmdline': [exe]}],
+            }
+            self.ae(w.resolved_cwd(), expected)

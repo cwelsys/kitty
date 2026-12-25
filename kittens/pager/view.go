@@ -70,6 +70,10 @@ type View struct {
 	// hover_style, if not nil, see SetHover()
 	hover_x, hover_y int
 	hover_style      func(*vt.CellStyle)
+	// Changes the style of all the cells of the text, before those of the
+	// selection, the matches and the hyperlink under the mouse, nil for none,
+	// see SetTextStyle()
+	text_style func(*vt.CellStyle)
 	// The size of a cell in pixels, zero if not known, in which case no images are shown
 	cell_width, cell_height int
 	// Counts the rows of the input, see rows.go, and is called by the
@@ -555,7 +559,10 @@ func (self *View) ScrollToLineStart() error {
 // with other lines, rather than restyled, see Source.Restyle()
 func (self *View) SourceChanged(was_at_end bool) error {
 	if generation, _, _ := self.src.State(); generation != self.generation {
-		same_lines := self.src.SameLines(self.generation)
+		// the position is kept in the lines that are the same, or that
+		// continue them after the tail of live input was replaced
+		_, unchanged := self.src.Unchanged(self.generation)
+		same_lines := unchanged || self.src.SameLines(self.generation)
 		self.generation, self.win = generation, nil
 		clear(self.caches)
 		if !same_lines {

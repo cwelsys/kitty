@@ -6,7 +6,6 @@
 import string
 
 from kitty.conf.types import Action, Definition
-from kitty.constants import website_url
 from kitty.options.utils import pointer_shape_names
 
 definition = Definition(
@@ -1795,8 +1794,11 @@ opt(
     'yes',
     option_type='to_bool',
     long_text="""
-If enabled, the :term:`OS Window <os_window>` size and maximize state will be remembered so that
-new instances of kitty will have the same size as the previous instance.
+If enabled, the :term:`OS Window <os_window>` size and whether it was maximized or
+fullscreen will be remembered so that new instances of kitty will have the same
+size as the previous instance. Being maximized or fullscreen is also restored when
+a new OS Window is created in a running kitty instance that has no other OS
+Windows, for example, by clicking the kitty dock icon on macOS.
 If disabled, the :term:`OS Window <os_window>` will initially have size
 configured by initial_window_width/height, in pixels. You can use a suffix of
 "c" on the width/height values to have them interpreted as number of cells
@@ -1824,6 +1826,9 @@ opt(
     long_text="""
 If enabled, the :term:`OS Window <os_window>` position will be remembered so that
 new instances of kitty will have the same position as the previous instance.
+It is also used when a new OS Window is created in a running kitty instance
+that has no other OS Windows, for example, by clicking the kitty dock icon on
+macOS. When there are other OS Windows, new ones are placed as usual.
 If disabled, the :term:`OS Window <os_window>` will be placed by the window manager.
 Note that remembering of position only works if the underlying desktop environment/window
 manager supports it. It never works on Wayland. See also :option:`kitty --position` to
@@ -2084,7 +2089,7 @@ opt(
     option_type='config_or_absolute_path',
     ctype='!window_logo_path',
     long_text="""
-Path to a logo image. Must be in PNG/JPEG/WEBP/GIF/TIFF/BMP format. Relative paths are interpreted
+Path to a logo image. Must be in PNG/JPEG/WEBP/GIF/TIFF/BMP/JXL format. Relative paths are interpreted
 relative to the kitty config directory. The logo is displayed in a corner of
 every kitty window. The position is controlled by :opt:`window_logo_position`.
 Individual windows can be configured to have different logos either using the
@@ -2635,6 +2640,9 @@ use :code:`{sup.index}`. All data available is:
     The name of the kitty session file from which this tab was created, if any.
 :code:`active_session_name`
     The name of the kitty session file from which the active window in this tab was created, if any.
+:code:`domain`
+    The :doc:`domain </kittens/daemon>` the active window in this tab belongs to, if any. Either its name, from
+    the :opt:`domain` option or its address.
 :code:`num_windows`
     The number of windows in the tab.
 :code:`num_window_groups`
@@ -2868,7 +2876,7 @@ opt(
     'none',
     option_type='background_images',
     ctype='!background_images',
-    long_text='Glob pattern matching one or more background images. Must be in PNG/JPEG/WEBP/TIFF/GIF/BMP format.'
+    long_text='Glob pattern matching one or more background images. Must be in PNG/JPEG/WEBP/TIFF/GIF/BMP/JXL format.'
     ' The first one is used as the default image.'
     ' Multiple images are stored in GPU VRAM (on demand) so that transitioning between them is instant.'
     ' In order to move between images in the list of background images, use the remote control command'
@@ -3224,6 +3232,25 @@ number is specified.  See the help for :option:`kitty --listen-on` for more
 details. Note that this will be ignored unless :opt:`allow_remote_control` is
 set to either: :code:`yes`, :code:`socket` or :code:`socket-only`.
 Changing this option by reloading the config is not supported.
+""",
+)
+
+opt(
+    '+domain',
+    '',
+    option_type='domain',
+    add_to_default=False,
+    long_text="""
+Give a name to a :doc:`domain </kittens/daemon>`, whose windows keep running when kitty
+quits. The name can be used anywhere the address of a domain can, such as
+:option:`launch --domain`. Can be specified multiple times to name multiple
+domains. For example::
+
+    domain work local:work
+    domain shared unix:~/.shared-domain
+    domain server ssh://user@example.com -o Compression=yes
+
+Names cannot contain colons or spaces.
 """,
 )
 
@@ -5075,12 +5102,6 @@ Some more examples::
     # Run a command at a shell prompt (like typing the command and pressing Enter)
     map ctrl+alt+a send_text normal,application some command with arguments\\r
 """,
-)
-
-map(
-    'Open kitty Website',
-    f'open_kitty_website shift+cmd+/ open_url {website_url()}',
-    only='macos',
 )
 
 map(

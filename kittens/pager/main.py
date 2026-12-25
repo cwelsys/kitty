@@ -367,6 +367,25 @@ text in the status line. With :code:`auto`, they are those of
 """,
 )
 color_opt('status_mode_bg', 'auto', auto=True)
+color_opt(
+    'man_bold_color',
+    'auto',
+    auto=True,
+    long_text="""
+The colors of the bold text and of the underlined text of man pages, such as
+their headings and the arguments of commands, see :ref:`pager_man`. Text that
+has a color of its own keeps it. With :code:`auto`, the text is in the
+foreground of the terminal, as :program:`man` formats it. For example, to show
+the bold text in the red of the palette of the terminal, and the underlined
+text in its green, with both light and dark colors::
+
+    man_bold_color 1
+    dark_man_bold_color 1
+    man_underline_color 2
+    dark_man_underline_color 2
+""",
+)
+color_opt('man_underline_color', 'auto', auto=True)
 egr()  # }}}
 
 # mouse {{{
@@ -586,6 +605,24 @@ map(
 map('Select lines with the keyboard', 'start_line_selection --allow-fallback=shifted,ascii shift+v start_visual_selection line')
 map('Open a hyperlink with the keyboard', 'hyperlink_hints --allow-fallback=shifted,ascii o hyperlink_hints')
 map(
+    'Go back to the previous man page',
+    'man_back --allow-fallback=shifted,ascii ctrl+t man_back',
+    long_text="""
+Go back to the man page shown before the one opened last, from a reference to
+it, see :ref:`pager_man`.
+""",
+)
+map(
+    'Scroll to the next section of a man page',
+    'next_section alt+down scroll_to next-section',
+    long_text="""
+Show the heading of the next section or subsection of the man page at the top
+of the window, see :ref:`pager_man`. A count typed first, such as :kbd:`3`,
+goes that many sections on.
+""",
+)
+map('Scroll to the previous section of a man page', 'prev_section alt+up scroll_to prev-section')
+map(
     'Type a command',
     'command_mode --allow-fallback=shifted,ascii : command_mode',
     long_text='Type a command as in vim, such as :code:`:quit`, see :ref:`pager_commands`.',
@@ -644,16 +681,131 @@ the view was before the last jump, such as to a match, the start or the end,
 :kbd:`^` for the start and :kbd:`$` for the end.
 """,
 )
+# Keys of cursor mode, see the docs of the pager. Keys not mapped here do
+# what they do in the default mode.
+map('Cursor mode: move left', 'cursor_left --mode=cursor --allow-fallback=shifted,ascii h cursor_move left')
+map('Cursor mode: move left', 'cursor_left --mode=cursor left cursor_move left')
+map('Cursor mode: move left', 'cursor_left --mode=cursor backspace cursor_move left')
+map('Cursor mode: move right', 'cursor_right --mode=cursor --allow-fallback=shifted,ascii l cursor_move right')
+map('Cursor mode: move right', 'cursor_right --mode=cursor right cursor_move right')
+map('Cursor mode: move right', 'cursor_right --mode=cursor space cursor_move right')
+map('Cursor mode: move down', 'cursor_down --mode=cursor --allow-fallback=shifted,ascii j cursor_move down')
+map('Cursor mode: move down', 'cursor_down --mode=cursor down cursor_move down')
+map('Cursor mode: move down', 'cursor_down --mode=cursor --allow-fallback=shifted,ascii ctrl+n cursor_move down')
+map('Cursor mode: move up', 'cursor_up --mode=cursor --allow-fallback=shifted,ascii k cursor_move up')
+map('Cursor mode: move up', 'cursor_up --mode=cursor up cursor_move up')
+map('Cursor mode: move up', 'cursor_up --mode=cursor --allow-fallback=shifted,ascii ctrl+p cursor_move up')
+map('Cursor mode: copy the selection, or move down', 'cursor_copy_or_down --mode=cursor enter cursor_copy_or_down')
+map('Cursor mode: move to the next word', 'cursor_next_word --mode=cursor --allow-fallback=shifted,ascii w cursor_word next')
+map(
+    'Cursor mode: move to the next word, of WORDs, separated by blanks',
+    'cursor_next_word_big --mode=cursor --allow-fallback=shifted,ascii shift+w cursor_word next big',
+)
+map('Cursor mode: move to the previous word', 'cursor_previous_word --mode=cursor --allow-fallback=shifted,ascii b cursor_word previous')
+map(
+    'Cursor mode: move to the previous word, of WORDs, separated by blanks',
+    'cursor_previous_word_big --mode=cursor --allow-fallback=shifted,ascii shift+b cursor_word previous big',
+)
+map('Cursor mode: move to the end of the word', 'cursor_word_end --mode=cursor --allow-fallback=shifted,ascii e cursor_word end')
+map(
+    'Cursor mode: move to the end of the word, of WORDs, separated by blanks',
+    'cursor_word_end_big --mode=cursor --allow-fallback=shifted,ascii shift+e cursor_word end big',
+)
+map('Cursor mode: move to the start of the line', 'cursor_line_start --mode=cursor --allow-fallback=shifted,ascii 0 cursor_line start')
+map('Cursor mode: move to the start of the line', 'cursor_line_start --mode=cursor home cursor_line start')
+map(
+    'Cursor mode: move to the first char of the line that is not blank',
+    'cursor_first_char --mode=cursor --allow-fallback=shifted,ascii ^ cursor_line first-char',
+)
+map('Cursor mode: move to the end of the line', 'cursor_line_end --mode=cursor --allow-fallback=shifted,ascii $ cursor_line end')
+map('Cursor mode: move to the end of the line', 'cursor_line_end --mode=cursor end cursor_line end')
+map(
+    'Cursor mode: move to the last char of the line that is not blank',
+    'cursor_last_char --mode=cursor --allow-fallback=shifted,ascii g>_ cursor_line last-char',
+)
+map('Cursor mode: move to the next char typed in the line', 'cursor_find --mode=cursor --allow-fallback=shifted,ascii f cursor_find forward')
+map(
+    'Cursor mode: move to the previous char typed in the line', 'cursor_find_backward --mode=cursor --allow-fallback=shifted,ascii shift+f cursor_find backward'
+)
+map('Cursor mode: move before the next char typed in the line', 'cursor_till --mode=cursor --allow-fallback=shifted,ascii t cursor_find till-forward')
+map(
+    'Cursor mode: move after the previous char typed in the line',
+    'cursor_till_backward --mode=cursor --allow-fallback=shifted,ascii shift+t cursor_find till-backward',
+)
+map('Cursor mode: repeat the last move to a char', 'cursor_repeat_find --mode=cursor --allow-fallback=shifted,ascii ; cursor_repeat_find same')
+map(
+    'Cursor mode: repeat the last move to a char, in the other direction',
+    'cursor_reverse_find --mode=cursor --allow-fallback=shifted,ascii , cursor_repeat_find reverse',
+)
+map('Cursor mode: search forward for the word of the cursor', 'cursor_search_word --mode=cursor --allow-fallback=shifted,ascii * cursor_search_word forward')
+map(
+    'Cursor mode: search backward for the word of the cursor',
+    'cursor_search_word_backward --mode=cursor --allow-fallback=shifted,ascii # cursor_search_word backward',
+)
+map('Cursor mode: open the link or man page at the cursor', 'cursor_open_link --mode=cursor --allow-fallback=shifted,ascii shift+k cursor_open_link')
+map('Cursor mode: open the link or man page at the cursor', 'cursor_open_link --mode=cursor --allow-fallback=shifted,ascii ctrl+] cursor_open_link')
+map(
+    'Cursor mode: move to the empty line before the paragraph',
+    'cursor_previous_paragraph --mode=cursor --allow-fallback=shifted,ascii { cursor_paragraph previous',
+)
+map('Cursor mode: move to the empty line after the paragraph', 'cursor_next_paragraph --mode=cursor --allow-fallback=shifted,ascii } cursor_paragraph next')
+map(
+    'Cursor mode: move to the previous section of a man page',
+    'cursor_previous_section --mode=cursor --allow-fallback=shifted,ascii [>[ cursor_section previous',
+)
+map('Cursor mode: move to the next section of a man page', 'cursor_next_section --mode=cursor --allow-fallback=shifted,ascii ]>] cursor_section next')
+map('Cursor mode: move to the matching bracket, or a percentage of the text', 'cursor_percent --mode=cursor --allow-fallback=shifted,ascii % cursor_percent')
+map('Cursor mode: move to the first line', 'cursor_first_line --mode=cursor --allow-fallback=shifted,ascii g>g cursor_goto first-line')
+map('Cursor mode: move to the last line', 'cursor_last_line --mode=cursor --allow-fallback=shifted,ascii shift+g cursor_goto last-line')
+map('Cursor mode: move to the top of the window', 'cursor_window_top --mode=cursor --allow-fallback=shifted,ascii shift+h cursor_window top')
+map('Cursor mode: move to the middle of the window', 'cursor_window_middle --mode=cursor --allow-fallback=shifted,ascii shift+m cursor_window middle')
+map('Cursor mode: move to the bottom of the window', 'cursor_window_bottom --mode=cursor --allow-fallback=shifted,ascii shift+l cursor_window bottom')
+map('Cursor mode: scroll down a line', 'cursor_scroll_down --mode=cursor --allow-fallback=shifted,ascii ctrl+e cursor_scroll line-down')
+map('Cursor mode: scroll up a line', 'cursor_scroll_up --mode=cursor --allow-fallback=shifted,ascii ctrl+y cursor_scroll line-up')
+map('Cursor mode: scroll down half a page', 'cursor_half_page_down --mode=cursor --allow-fallback=shifted,ascii ctrl+d cursor_scroll half-page-down')
+map('Cursor mode: scroll up half a page', 'cursor_half_page_up --mode=cursor --allow-fallback=shifted,ascii ctrl+u cursor_scroll half-page-up')
+map('Cursor mode: scroll down a page', 'cursor_page_down --mode=cursor --allow-fallback=shifted,ascii ctrl+f cursor_scroll page-down')
+map('Cursor mode: scroll down a page', 'cursor_page_down --mode=cursor page_down cursor_scroll page-down')
+map('Cursor mode: scroll up a page', 'cursor_page_up --mode=cursor --allow-fallback=shifted,ascii ctrl+b cursor_scroll page-up')
+map('Cursor mode: scroll up a page', 'cursor_page_up --mode=cursor page_up cursor_scroll page-up')
+map('Cursor mode: select chars', 'cursor_select_chars --mode=cursor --allow-fallback=shifted,ascii v cursor_select chars')
+map('Cursor mode: select lines', 'cursor_select_lines --mode=cursor --allow-fallback=shifted,ascii shift+v cursor_select lines')
+map('Cursor mode: select a block', 'cursor_select_block --mode=cursor --allow-fallback=shifted,ascii ctrl+v cursor_select block')
+map('Cursor mode: move to the other end of the selection', 'cursor_other_end --mode=cursor --allow-fallback=shifted,ascii o cursor_other_end')
+map(
+    'Cursor mode: select the word',
+    'cursor_inner_word --mode=cursor --allow-fallback=shifted,ascii i>w cursor_select_word inner',
+    long_text='Only when selecting, or after :kbd:`y`.',
+)
+map('Cursor mode: select the word and the blanks next to it', 'cursor_outer_word --mode=cursor --allow-fallback=shifted,ascii a>w cursor_select_word outer')
+map('Cursor mode: select the WORD', 'cursor_inner_word_big --mode=cursor --allow-fallback=shifted,ascii i>shift+w cursor_select_word inner big')
+map(
+    'Cursor mode: select the WORD and the blanks next to it',
+    'cursor_outer_word_big --mode=cursor --allow-fallback=shifted,ascii a>shift+w cursor_select_word outer big',
+)
+map(
+    'Cursor mode: copy the selection, or the text a move goes over',
+    'cursor_yank --mode=cursor --allow-fallback=shifted,ascii y cursor_yank',
+    long_text='Press it twice to copy the line of the cursor.',
+)
+map('Cursor mode: copy the line', 'cursor_yank_line --mode=cursor --allow-fallback=shifted,ascii shift+y cursor_yank_line')
+map('Cursor mode: stop selecting, or leave cursor mode', 'cursor_escape --mode=cursor esc cursor_escape')
+map('Cursor mode: leave cursor mode', 'cursor_leave --mode=cursor --allow-fallback=shifted,ascii q cursor_leave')
+map('Cursor mode: leave cursor mode', 'cursor_leave --mode=cursor --allow-fallback=shifted,ascii ctrl+c cursor_leave')
 egr()  # }}}
 
 OPTIONS = partial(
     """\
 --role
 default=pager
-choices=pager,scrollback
+choices=pager,scrollback,man
 The role the pager is used for. The default is a standard less like pager. With
 :code:`scrollback`, as the :opt:`scrollback_pager` of kitty, it also shows the
-images in the scrollback.
+images in the scrollback. With :code:`man`, as the :code:`MANPAGER` of
+:program:`man`, see :ref:`pager_man`, the name of the man page, from
+:code:`MAN_PN`, is shown in the status line, the text is not highlighted as
+source code, and the references to other man pages in it are links that open
+them in the pager.
 
 
 --title
@@ -753,12 +905,27 @@ that the screen wrapped are joined and wrapped again at the width of the
 window.
 
 
+--live-input
+type=bool-set
+The input is the history of a window that kitty keeps appending the lines
+the window gets to, while the pager runs. The line of :option:`--line` is
+then shown as soon as it is read, as the input does not have the lines to fill
+the window from it until the window gets them. The tail of the input, from the
+:code:`ESC P @kitty-pager-tail|start ESC \\\\` marker, is removed when a
+:code:`ESC P @kitty-pager-tail|drop ESC \\\\` marker is read, as kitty replaces
+the rows of the screen of the window with the text they then have.
+
+
 --syntax
 default=auto
 Whether to highlight the syntax of a file, when it is source code that is not
 too large and has no escape codes of its own. With :code:`auto`, the language
 of a file is detected from its name and contents, and text that is read from
-STDIN is not highlighted. With :code:`never`, nothing is highlighted. Otherwise,
+STDIN is not highlighted. The config files of kitty and its kittens, such as
+:file:`kitty.conf` and :file:`.conf` files in a :file:`kitty` config directory,
+are highlighted as such, the name of their language being :code:`kitty`, as
+are session files, whose language is :code:`session`. With :code:`never`,
+nothing is highlighted. Otherwise,
 it is the language to highlight all of the text in, which is then highlighted
 even when read from STDIN, as the name of the language, such as
 :code:`python`, or the extension of the names of its files, such as
@@ -777,7 +944,9 @@ were clicked on in the terminal, using the :doc:`protocol to open URLs
 hyperlinks, respecting :opt:`allow_hyperlinks` and its :doc:`open actions
 </open_actions>`, on the computer it runs on, even when the pager runs on
 another one over SSH. Links are not opened in terminals that do not support
-this protocol, unless this option is used.
+this protocol, unless this option is used. It is not used in secure mode,
+when :code:`LESSSECURE` or :code:`PAGERSECURE` is set, see
+:ref:`pager_secure_mode`.
 
 
 --config

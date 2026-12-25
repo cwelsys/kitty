@@ -5,7 +5,10 @@
 package simdstring
 
 import (
+	"os"
 	"simd"
+	"simd/archsimd"
+	"strings"
 	"unsafe"
 )
 
@@ -26,7 +29,26 @@ func simd_vector_size() int {
 	if simd.Emulated() {
 		return 0
 	}
-	return simd.VectorBitSize() / 8
+	ans := simd.VectorBitSize() / 8
+	// The simd package uses 32 byte vectors only on CPUs that have VPCLMULQDQ,
+	// for its carryless multiply, which is not used here. That excludes most
+	// CPUs with AVX2: Intel before Ice Lake and AMD before Zen 3.
+	if ans == 16 && archsimd.X86.AVX2() && !vector_size_requested(os.Getenv("GODEBUG")) {
+		ans = 32
+	}
+	return ans
+}
+
+// Whether the value of the GODEBUG environment variable has a vector size for
+// the simd package, such as: simd=128 or simd=+128
+func vector_size_requested(godebug string) (ans bool) {
+	for setting := range strings.SplitSeq(godebug, ",") {
+		if val, found := strings.CutPrefix(setting, "simd="); found {
+			// the last one wins
+			ans = strings.TrimPrefix(val, "+") != ""
+		}
+	}
+	return
 }
 
 // The implementations in this file. They work on all architectures, being
@@ -38,7 +60,7 @@ func portable_impl() *impl_set {
 		"portable",
 		index_byte_simd, index_byte_string_simd, index_byte2_simd, index_byte2_string_simd,
 		index_c0_simd, index_c0_string_simd, not_index_byte_simd, not_index_byte_string_simd,
-		not_index_byte2_simd, not_index_byte2_string_simd,
+		not_index_byte2_simd, not_index_byte2_string_simd, index_byte_pair_simd,
 	}
 }
 
@@ -218,4 +240,26 @@ func not_index_byte2_simd(data []byte, a, b byte) int {
 
 func not_index_byte2_string_simd(text string, a, b byte) int {
 	return not_index_byte2_simd(bytes_of_string(text), a, b)
+}
+
+// Return the index of the first a immediately followed by b in data or -1
+func index_byte_pair_simd(data []byte, a, b byte) int {
+	na, nb := simd.BroadcastUint8s(a), simd.BroadcastUint8s(b)
+	vl := na.Len()
+	// Every position is compared against a and the one after it against b
+	if len(data) <= vl {
+		return index_byte_pair_scalar(data, a, b)
+	}
+	last := len(data) - vl - 1
+	for i := 0; i < last; i += vl {
+		m := simd.LoadUint8s(data[i:]).Equal(na).And(simd.LoadUint8s(data[i+1:]).Equal(nb))
+		if idx := first_true(m); idx > -1 {
+			return i + idx
+		}
+	}
+	m := simd.LoadUint8s(data[last:]).Equal(na).And(simd.LoadUint8s(data[last+1:]).Equal(nb))
+	if idx := first_true(m); idx > -1 {
+		return last + idx
+	}
+	return -1
 }

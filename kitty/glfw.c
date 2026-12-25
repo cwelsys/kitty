@@ -290,6 +290,10 @@ update_os_window_viewport(OSWindow *window, bool notify_boss) {
     window->viewport_height = MAX(window->viewport_height, min_height);
     window->window_width = MAX(w, min_width);
     window->window_height = MAX(h, min_height);
+    if (!is_os_window_fullscreen(window)) {
+        window->windowed_size.w = window->window_width;
+        window->windowed_size.h = window->window_height;
+    }
     if (notify_boss) { call_boss(on_window_resize, "KiiO", window->id, window->viewport_width, window->viewport_height, dpi_changed ? Py_True : Py_False); }
     if (dpi_changed && window->is_layer_shell && window->handle) set_layer_shell_config_for(window, NULL);
 }
@@ -358,9 +362,38 @@ cursor_active_callback(monotonic_t now) {
     }
 }
 
+// A window manager moves a window to make it fullscreen, possibly before marking
+// it as fullscreen, so record the position only once it has stopped changing
+#define WINDOWED_POSITION_SETTLE_TIME ms_to_monotonic_t(500ll)
+
+static void
+record_windowed_position(id_type timer_id UNUSED, void *d) {
+    OSWindow *w = os_window_for_id((uintptr_t)d);
+    if (!w || !w->handle) return;
+    const monotonic_t wait = w->windowed_position.moved_at + WINDOWED_POSITION_SETTLE_TIME - monotonic();
+    if (wait > 0) {
+        add_main_loop_timer(wait, false, record_windowed_position, d, NULL);
+        return;
+    }
+    w->windowed_position.check_scheduled = false;
+    if (is_os_window_fullscreen(w)) return;
+    glfwGetWindowPos(w->handle, &w->windowed_position.x, &w->windowed_position.y);
+    w->windowed_position.is_set = true;
+}
+
+static void
+schedule_windowed_position_check(OSWindow *w) {
+    if (global_state.is_wayland || global_state.is_apple || w->is_layer_shell) return;
+    w->windowed_position.moved_at = monotonic();
+    if (w->windowed_position.check_scheduled) return;
+    w->windowed_position.check_scheduled = true;
+    add_main_loop_timer(WINDOWED_POSITION_SETTLE_TIME, false, record_windowed_position, (void *)(uintptr_t)w->id, NULL);
+}
+
 static void
 window_pos_callback(GLFWwindow *window, int x UNUSED, int y UNUSED) {
     if (!set_callback_window(window)) return;
+    schedule_windowed_position_check(global_state.callback_os_window);
 #ifdef __APPLE__
     // Apple needs IME position to be accurate before the next key event
     OSWindow *osw = global_state.callback_os_window;
@@ -1980,7 +2013,7 @@ get_os_window_content_scale(OSWindow *os_window, double *xdpi, double *ydpi, flo
     get_window_content_scale(os_window->handle, xscale, yscale, xdpi, ydpi);
 }
 
-static bool
+static void
 do_toggle_fullscreen(OSWindow *w, unsigned int flags, bool restore_sizes) {
     int width, height, x, y;
     glfwGetWindowSize(w->handle, &width, &height);
@@ -1993,26 +2026,35 @@ do_toggle_fullscreen(OSWindow *w, unsigned int flags, bool restore_sizes) {
         w->before_fullscreen.x = x;
         w->before_fullscreen.y = y;
         w->before_fullscreen.was_maximized = was_maximized;
-        return true;
+        // a resize might not have been processed yet
+        w->windowed_size.w = width;
+        w->windowed_size.h = height;
+        if (!global_state.is_wayland && !global_state.is_apple) {
+            w->windowed_position.x = x;
+            w->windowed_position.y = y;
+            w->windowed_position.is_set = true;
+        }
+        return;
     }
     if (w->before_fullscreen.is_set && restore_sizes) {
         glfwSetWindowSize(w->handle, w->before_fullscreen.w, w->before_fullscreen.h);
         if (!global_state.is_wayland) glfwSetWindowPos(w->handle, w->before_fullscreen.x, w->before_fullscreen.y);
         if (w->before_fullscreen.was_maximized) glfwMaximizeWindow(w->handle);
     }
-    return false;
 }
 
+// Returns false if the OS Window cannot be made fullscreen
 static bool
 toggle_fullscreen_for_os_window(OSWindow *w) {
     if (!w || !w->handle) return false;
     if (!w->is_layer_shell) {
 #ifdef __APPLE__
-        if (!OPT(macos_traditional_fullscreen)) return do_toggle_fullscreen(w, 1, false);
-        unsigned int flags = OPT(macos_fullscreen_ignore_safe_area_insets) ? 2u : 0u;
-        return do_toggle_fullscreen(w, flags, true);
+        if (!OPT(macos_traditional_fullscreen)) do_toggle_fullscreen(w, 1, false);
+        else do_toggle_fullscreen(w, OPT(macos_fullscreen_ignore_safe_area_insets) ? 2u : 0u, true);
+#else
+        do_toggle_fullscreen(w, 0, true);
 #endif
-        return do_toggle_fullscreen(w, 0, true);
+        return true;
     }
     const GLFWLayerShellConfig *prev = glfwGetLayerShellConfig(w->handle);
     if (!prev) return false;
@@ -2058,6 +2100,17 @@ is_os_window_fullscreen(OSWindow *w) {
     if (!OPT(macos_traditional_fullscreen)) flags = 1;
 #endif
     return glfwIsFullscreen(w->handle, flags);
+}
+
+// True for an OS Window that was created fullscreen but is not yet fullscreen
+bool
+is_os_window_fullscreen_pending(OSWindow *w) {
+#ifdef __APPLE__
+    return w && w->handle && !w->is_layer_shell && glfwCocoaIsFullscreenPending(w->handle);
+#else
+    (void)w;
+    return false;
+#endif
 }
 
 static bool
@@ -2128,6 +2181,8 @@ intercept_cocoa_fullscreen(GLFWwindow *w) {
             glfwGetWindowPos(w, &osw->before_fullscreen.x, &osw->before_fullscreen.y);
             osw->before_fullscreen.was_maximized = glfwGetWindowAttrib(w, GLFW_MAXIMIZED);
             osw->before_fullscreen.is_set = true;
+            osw->windowed_size.w = osw->before_fullscreen.w;
+            osw->windowed_size.h = osw->before_fullscreen.h;
         }
         // In non traditional fullscreen macOS forces the window to opaque
         osw->background_opacity.os_forces_opaque = !is_fullscreen;
@@ -2144,6 +2199,20 @@ intercept_cocoa_fullscreen(GLFWwindow *w) {
     toggle_fullscreen_for_os_window(global_state.callback_os_window);
     global_state.callback_os_window = NULL;
     return true;
+}
+
+static void
+cocoa_fullscreen_changed(GLFWwindow *w, bool is_fullscreen) {
+    // Not using set_callback_window() as this can be called from within other callbacks
+    OSWindow *osw = os_window_for_glfw_window(w);
+    if (!osw) return;
+    // intercept_cocoa_fullscreen() assumes the transition will succeed, which it might not
+    const bool os_forces_opaque = is_fullscreen && !OPT(macos_traditional_fullscreen);
+    if (osw->background_opacity.os_forces_opaque != os_forces_opaque) {
+        osw->background_opacity.os_forces_opaque = os_forces_opaque;
+        osw->redraw_count = 1;
+        request_tick_callback();
+    }
 }
 #endif
 
@@ -2752,8 +2821,14 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     if (pret == NULL) return NULL;
     Py_DECREF(pret);
     // Ignore positions that are not on any monitor, for example, because the monitor was disconnected
-    if (x != INT_MIN && y != INT_MIN && is_visible_on_a_monitor(x, y, width, height)) glfwSetWindowPos(glfw_window, x, y);
-    if (!global_state.is_apple && !global_state.is_wayland && window_state != WINDOW_HIDDEN) glfwShowWindow(glfw_window, false);
+    const bool use_position = x != INT_MIN && y != INT_MIN && is_visible_on_a_monitor(x, y, width, height);
+    if (use_position) glfwSetWindowPos(glfw_window, x, y);
+    if (!global_state.is_apple && !global_state.is_wayland && window_state != WINDOW_HIDDEN) {
+        glfwShowWindow(glfw_window, false);
+        // Some window managers, such as i3, ignore the StaticGravity of a window that is not yet mapped
+        // and place their frame at the position, so ask again now that the window is mapped.
+        if (use_position) glfwSetWindowPos(glfw_window, x, y);
+    }
     if (global_state.is_wayland || global_state.is_apple) {
         float n_xscale, n_yscale;
         double n_xdpi, n_ydpi;
@@ -2801,6 +2876,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
 #ifdef __APPLE__
     if (OPT(macos_option_as_alt)) glfwSetCocoaTextInputFilter(glfw_window, filter_option);
     glfwSetCocoaToggleFullscreenIntercept(glfw_window, intercept_cocoa_fullscreen);
+    glfwSetCocoaFullscreenChangedCallback(glfw_window, cocoa_fullscreen_changed);
     glfwCocoaSetWindowResizeCallback(glfw_window, cocoa_os_window_resized);
 #endif
     send_prerendered_sprites_for_window(w);
@@ -2808,6 +2884,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     set_glfw_mouse_pointer_shape_in_window(glfw_window, OPT(default_pointer_shape));
     update_os_window_viewport(w, false);
     glfwSetWindowPosCallback(glfw_window, window_pos_callback);
+    schedule_windowed_position_check(w);
     // missing size callback
     glfwSetWindowCloseCallback(glfw_window, window_close_callback);
     glfwSetWindowRefreshCallback(glfw_window, refresh_callback);
@@ -3581,9 +3658,71 @@ change_os_window_state(PyObject *self UNUSED, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+static void
+monitor_geometry(GLFWmonitor *monitor, int *x, int *y, int *width, int *height) {
+    *x = 0;
+    *y = 0;
+    glfwGetMonitorPos(monitor, x, y);
+    // mode can be NULL if the monitor has been disconnected
+    const GLFWvidmode *mode = glfwGetVideoMode(monitor);
+    *width = mode ? mode->width : 0;
+    *height = mode ? mode->height : 0;
+}
+
+static bool
+monitor_containing(int px, int py, int *x, int *y, int *width, int *height) {
+    int count = 0;
+    GLFWmonitor **monitors = glfwGetMonitors(&count);
+    for (int i = 0; monitors && i < count; i++) {
+        monitor_geometry(monitors[i], x, y, width, height);
+        if (*x <= px && px < *x + *width && *y <= py && py < *y + *height) return true;
+    }
+    return false;
+}
+
+// A fullscreen OS window can be moved to another monitor, in which case move the
+// position it had before being made fullscreen to the same place on that monitor
+static void
+move_to_monitor_of_fullscreen_window(OSWindow *w, int *x, int *y) {
+    int cx = 0, cy = 0, cw = 0, ch = 0;
+    glfwGetWindowPos(w->handle, &cx, &cy);
+    glfwGetWindowSize(w->handle, &cw, &ch);
+    const int bw = w->windowed_size.w, bh = w->windowed_size.h;
+    int fx, fy, fwidth, fheight, tx, ty, twidth, theight;
+    if (!monitor_containing(*x + bw / 2, *y + bh / 2, &fx, &fy, &fwidth, &fheight)) return;
+    if (!monitor_containing(cx + cw / 2, cy + ch / 2, &tx, &ty, &twidth, &theight)) return;
+    if (fx == tx && fy == ty) return;
+    int dx = *x - fx, dy = *y - fy;
+    // the new monitor can be smaller
+    if (dx >= twidth) dx = 0;
+    if (dy >= theight) dy = 0;
+    *x = tx + dx;
+    *y = ty + dy;
+}
+
+// Change the geometry of a fullscreen OS window to the one it had before being
+// made fullscreen, leaving values for which nothing is known unchanged
+void
+get_geometry_before_fullscreen(OSWindow *w, int *x, int *y, int *width, int *height) {
+    if (w->windowed_size.w > 0) {
+        *width = w->windowed_size.w;
+        *height = w->windowed_size.h;
+    }
+    if (global_state.is_wayland) return;
+    if (w->windowed_position.is_set) {
+        *x = w->windowed_position.x;
+        *y = w->windowed_position.y;
+    } else if (w->before_fullscreen.is_set) {
+        *x = w->before_fullscreen.x;
+        *y = w->before_fullscreen.y;
+    } else return;
+    move_to_monitor_of_fullscreen_window(w, x, y);
+}
+
 static PyObject *
 get_os_window_geometry(PyObject *self UNUSED, PyObject *args) {
-    // The geometry needed to re-create the OS Window, for fullscreen windows this is the geometry from before they were made fullscreen
+    // The geometry needed to re-create the OS Window, for fullscreen windows this is the geometry from before they were made fullscreen,
+    // on the monitor they are currently on
     id_type wid;
     if (!PyArg_ParseTuple(args, "K", &wid)) return NULL;
     OSWindow *w = os_window_for_id(wid);
@@ -3593,12 +3732,7 @@ get_os_window_geometry(PyObject *self UNUSED, PyObject *args) {
     if (!global_state.is_wayland) glfwGetWindowPos(w->handle, &x, &y);
     if (is_os_window_fullscreen(w)) {
         state = WINDOW_FULLSCREEN;
-        if (w->before_fullscreen.is_set) {
-            width = w->before_fullscreen.w;
-            height = w->before_fullscreen.h;
-            x = w->before_fullscreen.x;
-            y = w->before_fullscreen.y;
-        }
+        get_geometry_before_fullscreen(w, &x, &y, &width, &height);
     } else if (glfwGetWindowAttrib(w->handle, GLFW_ICONIFIED)) state = WINDOW_MINIMIZED;
     else if (glfwGetWindowAttrib(w->handle, GLFW_MAXIMIZED)) state = WINDOW_MAXIMIZED;
     return Py_BuildValue("{si si si si si}", "x", x, "y", y, "width", width, "height", height, "state", state);
@@ -3692,11 +3826,30 @@ get_monitor_workarea(PYNOARG) {
     RAII_PyObject(result, PyTuple_New(count));
     if (!result) return NULL;
     for (int i = 0; i < count; i++) {
-        int xpos, ypos, width, height;
+        int xpos = 0, ypos = 0, width = 0, height = 0;
         glfwGetMonitorWorkarea(monitors[i], &xpos, &ypos, &width, &height);
-        PyObject *monitor_workarea = Py_BuildValue("iiii", xpos, ypos, width, height);
-        if (!monitor_workarea) return NULL;
-        PyTuple_SET_ITEM(result, i, monitor_workarea);
+        PyObject *workarea = Py_BuildValue("iiii", xpos, ypos, width, height);
+        if (!workarea) return NULL;
+        PyTuple_SET_ITEM(result, i, workarea);
+    }
+    return Py_NewRef(result);
+}
+
+static PyObject *
+get_monitor_geometry(PYNOARG) {
+    // The full area of every monitor, unlike the work area this does not change
+    // when the dock or panels are hidden, for example, by a fullscreen window
+    int count = 0;
+    GLFWmonitor **monitors = glfwGetMonitors(&count);
+    if (count <= 0 || !monitors) return PyTuple_New(0);
+    RAII_PyObject(result, PyTuple_New(count));
+    if (!result) return NULL;
+    for (int i = 0; i < count; i++) {
+        int xpos, ypos, width, height;
+        monitor_geometry(monitors[i], &xpos, &ypos, &width, &height);
+        PyObject *geometry = Py_BuildValue("iiii", xpos, ypos, width, height);
+        if (!geometry) return NULL;
+        PyTuple_SET_ITEM(result, i, geometry);
     }
     return Py_NewRef(result);
 }
@@ -4570,6 +4723,7 @@ static PyMethodDef module_methods[] = {
     {"glfw_get_key_name", (PyCFunction)glfw_get_key_name, METH_VARARGS, ""},
     {"glfw_get_system_color_theme", (PyCFunction)glfw_get_system_color_theme, METH_VARARGS, ""},
     {"glfw_primary_monitor_size", (PyCFunction)primary_monitor_size, METH_NOARGS, ""},
+    {"glfw_get_monitor_geometry", (PyCFunction)get_monitor_geometry, METH_NOARGS, ""},
     {"glfw_get_monitor_workarea", (PyCFunction)get_monitor_workarea, METH_NOARGS, ""},
     {"glfw_get_monitor_names", (PyCFunction)get_monitor_names, METH_NOARGS, ""},
     {"glfw_primary_monitor_content_scale", (PyCFunction)primary_monitor_content_scale, METH_NOARGS, ""},

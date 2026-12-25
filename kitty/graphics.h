@@ -42,7 +42,7 @@ typedef struct {
         int32_t z_index, gap;
     };
     size_t payload_sz;
-    uint32_t unicode_placement;
+    uint32_t unicode_placement, sampling_mode;
     int32_t offset_from_parent_x, offset_from_parent_y;
 } GraphicsCommand;
 
@@ -50,15 +50,28 @@ typedef struct {
     float left, top, right, bottom;
 } ImageRect;
 
+// The values of the k key of the graphics protocol, how a placement is sampled when scaled
+typedef enum {
+    // Linear filtering, which blends pixels at the edges of the source rectangle with those outside it
+    SAMPLING_LINEAR,
+    // Linear filtering that uses only the pixels of the source rectangle
+    SAMPLING_LINEAR_CLAMPED,
+    // The nearest pixel of the source rectangle
+    SAMPLING_NEAREST,
+} SamplingMode;
+
 typedef struct {
     ImageRect src_rect, dest_rect;
+    // Unless sampling_mode is SAMPLING_LINEAR, the image is never sampled outside sample_rect
+    ImageRect sample_rect;
+    uint8_t sampling_mode;
     gpu_texture_t texture_id;
     uint32_t group_count;
     int z_index;
     // Zero for normal images, otherwise the number of bytes per pixel of an indexed color image
     uint8_t indexed_px_sz;
-    // True for indexed color images drawn at their natural size, which can use
-    // a cheaper shader. Always false for normal images.
+    // True for indexed color images drawn at their natural size or with nearest
+    // neighbor sampling, which can use a shader that reads a single pixel. Always false for normal images.
     bool is_unscaled;
     // One plus the index of the smooth scroll region the image is drawn with,
     // clipped to its rectangle, zero if none. See ImageLayerRegion.
@@ -95,6 +108,10 @@ typedef struct {
     int32_t start_row, start_column;
     uint32_t client_id;
     ImageRect src_rect;
+    // The centers of the outermost pixels of the source rectangle the client asked for. Unlike src_rect, this does
+    // not change when the placement is clipped, so that clipping does not change how the rest is drawn.
+    ImageRect sample_rect;
+    uint8_t sampling_mode;
     // Indicates whether this reference represents a cell ref that should be
     // removed when the corresponding cells are modified.
     // The internal id of the virtual ref this cell image was created from. Is a cell ref if this is non-zero.
@@ -159,6 +176,12 @@ typedef struct {
     // graphics manager, see grman_copy_images_for_pager(). NULL when they are
     // in the disk cache of the graphics manager of the image.
     PyObject *frames_cache;
+    // The id with which the scrollback pager refers to an image the client
+    // gave no id, see assign_pager_ids(), zero until it is given one
+    uint32_t pager_id;
+    // Identifies the data the image was last transmitted with, unique among
+    // all graphics managers, which its copies keep, see grman_copy_images_for_pager()
+    uint64_t data_id;
 } Image;
 
 typedef struct {
@@ -185,12 +208,19 @@ typedef struct {
 #define VAL_TY Image *
 #include "kitty-verstable.h"
 
+#define NAME client_id_map
+#define KEY_TY uint32_t
+#define VAL_TY Image *
+#include "kitty-verstable.h"
+
 typedef struct {
     PyObject_HEAD
 
         size_t storage_limit;
     LoadData currently_loading;
     id_type image_id_counter;
+    // The last id given to an image for the scrollback pager, see assign_pager_ids()
+    uint64_t pager_id_counter;
     struct {
         size_t count, capacity;
         ImageRenderData *item;
@@ -223,6 +253,9 @@ typedef struct {
     bool has_images_needing_animation, context_made_current_for_this_command;
     id_type window_id;
     image_map images_by_internal_id;
+    // Index of the images that have a client id, which no two of them share. Only add_image(), set_client_id(),
+    // remove_image_itr() and free_all_images() change it and the set of images.
+    client_id_map images_by_client_id;
 } GraphicsManager;
 #else
 typedef struct {
@@ -339,7 +372,7 @@ png_from_data(void *png_data, size_t png_data_sz, const char *path_for_error_mes
 bool image_path_to_bitmap(const char *path, uint8_t **data, unsigned int *width, unsigned int *height, size_t *sz);
 bool scan_active_animations(GraphicsManager *self, const monotonic_t now, monotonic_t *minimum_gap, bool os_window_context_set);
 void grman_pause_rendering(GraphicsManager *self, GraphicsManager *dest);
-void grman_copy_images_for_pager(GraphicsManager *self, GraphicsManager *dest, bool only_placed);
+void grman_copy_images_for_pager(GraphicsManager *self, GraphicsManager *dest, bool only_placed, bool only_new);
 void grman_set_read_token(GraphicsManager *self, const uint8_t *token, size_t sz);
 const char *grman_read_reply(const GraphicsManager *self, size_t *sz);
 const char *grman_finish_read_reply(GraphicsManager *self, const GraphicsCommand *g, bool written);

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/kovidgoyal/kitty"
 	"github.com/kovidgoyal/kitty/tools/utils"
@@ -74,6 +75,19 @@ var kitty_os = sync.OnceValue(func() string {
 	}
 	return "unknown"
 })
+
+var geninclude_allowed = func() *atomic.Bool {
+	ans := &atomic.Bool{}
+	ans.Store(true)
+	return ans
+}()
+
+// Set whether geninclude directives run programs, in all config files read
+// by the process, returning whether they did, for programs that must not run
+// other programs, such as the pager in secure mode
+func SetGenincludeAllowed(allowed bool) (previous bool) {
+	return geninclude_allowed.Swap(allowed)
+}
 
 func geninclude(path string) (string, error) {
 	cmd := exec.Command(path)
@@ -209,6 +223,10 @@ func (self *ConfigParser) parse(scanner Scanner, name, base_path_for_includes st
 				add_bad_line(err)
 			}
 		case "include", "globinclude", "envinclude", "geninclude":
+			if key == "geninclude" && !geninclude_allowed.Load() {
+				add_bad_line(fmt.Errorf("The geninclude directive is not allowed"))
+				continue
+			}
 			var includes []string
 			val = ExpandVars(utils.Expanduser(val))
 			switch key {
@@ -219,16 +237,10 @@ func (self *ConfigParser) parse(scanner Scanner, name, base_path_for_includes st
 					add_bad_line(err)
 				}
 			case "globinclude":
-				aval, err := make_absolute(val)
-				if err == nil {
-					matches, err := filepath.Glob(aval)
-					if err == nil {
-						includes = matches
-					} else {
-						add_bad_line(err)
-					}
+				if val == "" {
+					add_bad_line(fmt.Errorf("Empty include paths not allowed"))
 				} else {
-					add_bad_line(err)
+					includes = glob_include(base_path_for_includes, val)
 				}
 			case "geninclude":
 				if aval, err := make_absolute(val); err == nil {
@@ -368,9 +380,9 @@ func is_kitty_gui_cmdline(exe string, cmd ...string) bool {
 		return false
 	case `+`:
 		if cmd[1] == `+` {
-			return len(cmd) > 2 && cmd[2] == `open`
+			return len(cmd) > 2 && (cmd[2] == `open` || cmd[2] == `connect`)
 		}
-		return cmd[1] == `+open`
+		return cmd[1] == `+open` || cmd[1] == `+connect`
 	}
 	return true
 }

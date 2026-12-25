@@ -84,8 +84,13 @@ def expandvars(val: str, env: Mapping[str, str] = {}, fallback_to_os_env: bool =
     """
 
     def sub(m: 'Match[str]') -> str:
+        from .options.utils import DELETE_ENV_VAR
+
         key = m.group(1) or m.group(2)
         result = env.get(key)
+        if result is DELETE_ENV_VAR:
+            # removed with env NAME, so it is not set, even if kitty itself has it
+            return m.group()
         if result is None and fallback_to_os_env:
             result = os.environ.get(key)
         if result is None:
@@ -1054,8 +1059,8 @@ def is_kitty_gui_cmdline(*cmd: str) -> bool:
         return False
     if s == '+':
         if cmd[1] == '+':
-            return len(cmd) > 2 and cmd[2] == 'open'
-        return cmd[1] == '+open'
+            return len(cmd) > 2 and cmd[2] in ('open', 'connect')
+        return cmd[1] in ('+open', '+connect')
     return True
 
 

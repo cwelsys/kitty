@@ -5,7 +5,6 @@ Extend with kittens
 
 .. toctree::
    :hidden:
-   :glob:
 
    kittens/icat
    kittens/diff
@@ -25,7 +24,12 @@ Extend with kittens
    kittens/transfer
    kittens/ssh
    kittens/custom
-   kittens/*
+   kittens/broadcast
+   kittens/clipboard
+   kittens/desktop-ui
+   kittens/developing-builtin-kittens
+   kittens/notify
+   kittens/query_terminal
 
 |kitty| has a framework for easily creating terminal programs that make use of
 its advanced features. These programs are called kittens. They are used both to
@@ -42,8 +46,8 @@ Some prominent kittens:
 
 
 :doc:`Pager <kittens/pager>`
-    A pager like :program:`less`, with the keys of :program:`less` and
-    :program:`vim`, mouse and keyboard selection, hyperlinks and images.
+    A pager, like :program:`less`, with mouse and keyboard selection, hyperlinks,
+    images, smooth scrolling and more.
 
 
 :doc:`Unicode input <kittens/unicode_input>`
@@ -117,6 +121,11 @@ Some prominent kittens:
     SSH with automatic :ref:`shell integration <shell_integration>`, connection
     re-use for low latency and easy cloning of local shell and editor
     configuration to the remote host.
+
+
+:doc:`Persistent windows <kittens/daemon>`
+    Keep programs running when you quit kitty or lose your SSH connection and
+    get their windows back with a keypress. Replaces terminal multiplexers.
 
 
 :doc:`Clipboard <kittens/clipboard>`

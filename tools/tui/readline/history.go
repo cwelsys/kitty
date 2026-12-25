@@ -3,12 +3,15 @@
 package readline
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/utils"
@@ -73,11 +76,6 @@ func (self *History) add_item(x HistoryItem) bool {
 }
 
 func (self *History) merge_items(items ...HistoryItem) {
-	if len(self.items) == 0 {
-		self.items = items
-		self.cmd_map = map_from_items(self.items)
-		return
-	}
 	if len(items) == 0 {
 		return
 	}
@@ -99,29 +97,53 @@ func (self *History) merge_items(items ...HistoryItem) {
 	self.cmd_map = map_from_items(self.items)
 }
 
-func (self *History) Write() {
+// Write merges the history items in the file with the in-memory items and
+// writes the result back to the file. If the file contains data that cannot
+// be parsed, it is first backed up to a file with a .corrupt suffix.
+func (self *History) Write() (err error) {
 	if self.file == nil {
-		return
+		return nil
 	}
-	self.file.Seek(0, 0)
-	utils.LockFileExclusive(self.file)
-	defer utils.UnlockFile(self.file)
+	if err = utils.LockFileExclusive(self.file); err != nil {
+		return fmt.Errorf("failed to lock history file, not saving history: %w", err)
+	}
+	defer func() {
+		if uerr := utils.UnlockFile(self.file); uerr != nil && err == nil {
+			err = uerr
+		}
+	}()
+	if _, err = self.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	data, err := io.ReadAll(self.file)
 	if err != nil {
-		return
+		return fmt.Errorf("failed to read history file: %w", err)
 	}
-	var items []HistoryItem
-	err = json.Unmarshal(data, &items)
-	if err != nil {
-		self.merge_items(items...)
+	if len(bytes.TrimSpace(data)) > 0 {
+		var items []HistoryItem
+		if perr := json.Unmarshal(data, &items); perr == nil {
+			self.merge_items(items...)
+		} else {
+			backup := self.file.Name() + ".corrupt"
+			if werr := os.WriteFile(backup, data, 0o600); werr != nil {
+				return fmt.Errorf("history file is corrupted (%w) and backing it up to %s failed, not overwriting it: %w", perr, backup, werr)
+			}
+			fmt.Fprintln(os.Stderr, "History file", self.file.Name(), "is corrupted, backed it up to:", backup, "error:", perr)
+		}
 	}
 	ndata, err := json.MarshalIndent(self.items, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
-	self.file.Truncate(int64(len(ndata)))
-	self.file.Seek(0, 0)
-	self.file.Write(ndata)
+	// Write before truncating so that a failed write is less likely to leave
+	// behind an empty file.
+	if _, err = self.file.WriteAt(ndata, 0); err != nil {
+		return fmt.Errorf("failed to write history file: %w", err)
+	}
+	if err = self.file.Truncate(int64(len(ndata))); err != nil {
+		return fmt.Errorf("failed to truncate history file: %w", err)
+	}
+	return nil
 }
 
 func (self *History) Read() {
@@ -148,7 +170,9 @@ func (self *History) AddItem(cmd string, duration time.Duration) {
 
 func (self *History) Shutdown() {
 	if self.file != nil {
-		self.Write()
+		if err := self.Write(); err != nil {
+			fmt.Fprintln(os.Stderr, "Failed to save history to:", self.file_path, "with error:", err)
+		}
 		self.file.Close()
 		self.file = nil
 	}
@@ -273,7 +297,7 @@ func (self *Readline) markup_history_search() {
 		} else {
 			self.input_state.lines = []string{"No matches for: " + self.history_search.query}
 		}
-		self.input_state.cursor = Position{X: wcswidth.Stringwidth(self.input_state.lines[0])}
+		self.input_state.cursor = Position{X: len(self.input_state.lines[0])}
 		return
 	}
 	lines := utils.Splitlines(self.history_search.items[self.history_search.current_idx].Cmd)
@@ -293,11 +317,29 @@ func (self *Readline) markup_history_search() {
 	self.input_state.cursor = *self.ensure_position_in_bounds(&cursor)
 }
 
+// Remove the last character of text, which is a whole cell, except that control
+// characters are removed one at a time
+func remove_last_char(text string) string {
+	if r, sz := utf8.DecodeLastRuneInString(text); unicode.IsControl(r) {
+		return text[:len(text)-sz]
+	}
+	// Control characters can start escape codes, which are not part of any
+	// cell, so only look for cells in the text after the last one
+	start := 0
+	if idx := strings.LastIndexFunc(text, unicode.IsControl); idx > -1 {
+		_, sz := utf8.DecodeRuneInString(text[idx:])
+		start = idx + sz
+	}
+	ci := wcswidth.NewCellIterator(text[start:]).GotoEnd()
+	ci.Backward()
+	return text[:len(text)-len(ci.Current())]
+}
+
 func (self *Readline) remove_text_from_history_search(num uint) uint {
-	l := len(self.history_search.query)
-	nl := max(0, l-int(num))
-	self.history_search.query = self.history_search.query[:nl]
-	num_removed := uint(l - nl)
+	num_removed := uint(0)
+	for ; num_removed < num && self.history_search.query != ""; num_removed++ {
+		self.history_search.query = remove_last_char(self.history_search.query)
+	}
 	self.add_text_to_history_search("") // update the search results
 	return num_removed
 }

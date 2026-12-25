@@ -38,8 +38,9 @@ Some of its features:
 * Show images, both those transmitted in the text and, as the
   :opt:`scrollback_pager` of kitty, those of the scrollback
 
-* Highlight the syntax of source code files, with :program:`pygments` style
-  color schemes, for light and dark terminals
+* Highlight the syntax of source code files, of :file:`kitty.conf` and the
+  other config files of kitty, and of :ref:`session files <sessions>`, with
+  :program:`pygments` style color schemes, for light and dark terminals
 
 * Follow text that grows, as :program:`tail -f` does, by pressing :kbd:`F`, or
   with :option:`--follow <kitty +kitten pager --follow>`
@@ -70,6 +71,9 @@ As in :program:`less`:
   scroll by, so :kbd:`5j` scrolls five lines down, or the number of columns,
   for :kbd:`h` and :kbd:`l`. For :kbd:`g` and :kbd:`G` it is the line to go
   to, and for :kbd:`p` the percentage of the text.
+
+* A number typed before :kbd:`n`, :kbd:`N`, :kbd:`/` or :kbd:`?` is the number
+  of the match to go to, so :kbd:`3n` goes to the third match from here.
 
 * :kbd:`m` followed by a letter marks the position shown with it, :kbd:`'`
   followed by the letter goes back to it. :kbd:`''` goes back to where the
@@ -103,7 +107,9 @@ Keys                                        Action
 :kbd:`f` :kbd:`F` :kbd:`t` :kbd:`T`         Move to the next char typed in the line, or the previous one, or next to it
 :kbd:`;` :kbd:`,`                           Repeat the last of those moves, or in the other direction
 :kbd:`*` :kbd:`#`                           Search for the word of the cursor, forward or backward
+:kbd:`K` :kbd:`ctrl+]`                      Open the link at the cursor, or the man page of the word at the cursor, see :ref:`pager_man`
 :kbd:`{` :kbd:`}`                           Move to the empty line before or after the paragraph
+:kbd:`[[` :kbd:`]]`                         Move to the heading of the section before or after, in man pages, see :ref:`pager_man`
 :kbd:`%`                                    Move to the bracket that matches the next one in the line, or to the percentage of the text typed before
 :kbd:`gg` :kbd:`G`                          Move to the first or last line, or the line of the number typed before
 :kbd:`H` :kbd:`M` :kbd:`L`                  Move to the top, middle or bottom of the window
@@ -128,6 +134,18 @@ cursor repeats the move. Other
 keys are those of the pager, a search, for example, moves the cursor to the
 match it goes to. Start the pager in cursor mode with :option:`--start-in
 <kitty +kitten pager --start-in>`.
+
+The keys above are the default ones, they can be changed in :file:`pager.conf`
+with :code:`map --mode=cursor`, using the actions listed in the :ref:`keyboard
+shortcuts <conf-kitten-pager-shortcuts>`. For example::
+
+    # also move to the next word with z
+    map --mode=cursor z cursor_word next
+    # make j scroll, as it does outside cursor mode
+    map --mode=cursor j no_op
+
+The actions of shortcuts outside cursor mode can be mapped in cursor mode too.
+A number typed before the key applies to whatever action it is mapped to.
 
 
 .. _pager_commands:
@@ -194,6 +212,101 @@ The major differences from :program:`less`:
   quitting, rather than not using the alternate screen
 
 
+.. _pager_man:
+
+Reading man pages
+--------------------
+
+To read man pages with the pager, set :code:`MANPAGER` in your shell's
+startup file::
+
+    export MANPAGER='kitten pager --role=man -o dark_man_bold_color=2 -o man_bold_color=2 -o dark_man_underline_color=3 -o man_underline_color=3'
+
+The pager shows the bold and underlined text of man pages, both when
+:program:`man` formats it with escape codes and, as on many systems, with the
+backspaces of the printers of old, where a char typed over itself is bold and
+over an underscore is underlined. The name of the page, such as
+:code:`ls(1)`, is shown in the status line when :program:`man` gives it, as
+:program:`man-db` does.
+
+The references to other man pages, such as :code:`ls(1)`, are links, that are
+opened in the pager, by clicking them or with :kbd:`o`, as other links are,
+or with :kbd:`K` or :kbd:`ctrl+]` in :ref:`cursor mode <pager_cursor_mode>`,
+which also open the page of the word at the cursor, when it is not a link.
+The page is formatted by :program:`man` for the width of the window, and
+:kbd:`ctrl+t` goes back to the page shown before, as in :program:`vim`.
+Opening pages runs :program:`man`, so it is disabled in :ref:`secure mode
+<pager_secure_mode>`, unless :code:`examine` is allowed.
+
+When the window is resized, the pages are formatted again for the new width,
+keeping the text at the top of the window in view. The page read from
+:program:`man` is formatted again only when :program:`man` gives its name,
+as :program:`man-db` does. Pages are not formatted again when :code:`MANWIDTH`
+is set, as then :program:`man` uses that width.
+
+:kbd:`alt+down` and :kbd:`alt+up` scroll to the next or previous section of
+the page, showing its heading at the top of the window, and :kbd:`]]` and
+:kbd:`[[` move to them in :ref:`cursor mode <pager_cursor_mode>`, as in
+:program:`vim`. The headings of sections are the lines that start in the first
+column, and those of subsections the lines indented by three spaces. In cursor
+mode, :kbd:`[` and :kbd:`]` start those keys, rather than going to the
+matching bracket, when showing man pages.
+
+To show the bold and underlined text, such as the headings and the arguments of
+commands, in colors, use the :opt:`man_bold_color
+<kitten-pager.man_bold_color>` and :opt:`man_underline_color
+<kitten-pager.man_bold_color>` options.
+
+
+.. _pager_secure_mode:
+
+Secure mode
+--------------
+
+As in :program:`less`, when :code:`LESSSECURE` is set in the environment, to
+any value, such as :code:`LESSSECURE=1` as :program:`systemd` sets when it runs
+the pager as root, the features that could be used to escape from the pager are
+disabled. :code:`PAGERSECURE`, which is not specific to :program:`less`, can be
+set instead, or as well, to the same effect. Their keys and commands show a
+message instead, and are not listed in the help. The features, with the names :program:`less` gives them, are:
+
+``shell``
+    Running shell commands with :kbd:`!`
+
+``pipe``
+    Piping the text to a shell command with :kbd:`|`
+
+``examine``
+    Showing other files, or reading the file shown again, with :code:`:edit`,
+    and opening the man pages of links to them, see :ref:`pager_man`.
+    The files given on the command line can still be shown with :code:`:next`
+    and the other commands that go through them.
+
+``logfile``
+    Saving the text to a file, with :kbd:`s`, :code:`:write`, :code:`:save` and
+    :code:`:wq path`
+
+``stop``
+    Suspending the pager to the shell, with :kbd:`ctrl+z`, :code:`:suspend` and
+    the :code:`SIGTSTP` signal
+
+``osc8``
+    Opening hyperlinks with the program of :option:`--open-link-with <kitty
+    +kitten pager --open-link-with>`, they are opened by asking the terminal to
+    open them instead
+
+``lesskey``
+    Running programs with :code:`geninclude` in :file:`pager.conf`,
+    :file:`kitty.conf` and :option:`--override <kitty +kitten pager
+    --override>`, the rest of their options are still used
+
+:code:`LESSSECURE_ALLOW` can be set to a comma separated list of the names of
+features, or abbreviations of them, that are not disabled, as in
+:program:`less`. Names of features of :program:`less` that the pager does not
+have are accepted, and names that are not known, or are the abbreviations of
+more than one, are told of in the status line.
+
+
 .. _scrollback_pager_features:
 
 As the scrollback pager of kitty
@@ -203,8 +316,9 @@ It is the default :opt:`scrollback_pager` of kitty, which shows the scrollback,
 and the output of commands, with it. kitty adds the options it needs to its
 command line, those that are not in it already: :option:`--role=scrollback
 <kitty +kitten pager --role>`, :option:`--wrap-markers <kitty +kitten pager
---wrap-markers>` and the line and cursor to start at, so options of your own
-can be added to it, for instance::
+--wrap-markers>`, :option:`--live-input <kitty +kitten pager --live-input>` and
+the line and cursor to start at, so options of your own can be added to it, for
+instance::
 
     scrollback_pager kitten pager --chop-long-lines
 
@@ -232,6 +346,32 @@ line lists them. The features are:
     --stdin-add-line-wrap-markers`, so that the pager can wrap the lines at
     the width of its window. INPUT_LINE_NUMBER and CURSOR_LINE then still count
     the rows of the screen.
+
+``live``
+    STDIN stays open while the pager runs, and kitty appends the lines the
+    window gets to it, as they scroll into the scrollback, until either window
+    is closed. The text then has the rows of the screen above the cursor only,
+    the rows from that of the cursor are appended when they scroll into the
+    scrollback, so INPUT_LINE_NUMBER can be the last line of the text, and
+    there is no cursor. The text of the alternate screen is not live. kitty
+    stops writing to a pager that does not read STDIN, once a lot is waiting to
+    be written. With ``images``, the lines appended place their images too,
+    which kitty copies to the screen of the pager before it writes them, and
+    an image keeps the id the pager refers to it by.
+
+``live-tail``
+    As ``live``, but the text also has the rows of the screen, up to the
+    cursor or the last row that is not blank, which change as the window gets
+    output, and there is a cursor. They follow :code:`ESC P
+    @kitty-pager-tail|start ESC \\`, which starts the tail of the text, that
+    the pager is to remove when it reads :code:`ESC P @kitty-pager-tail|drop
+    ESC \\`. kitty writes the drop, the lines that scrolled into the scrollback,
+    the start and the rows of the screen, whenever they change. A row that the
+    window pulls back from the scrollback to the screen, as when it gets
+    taller, stays in the text as it was, and is not in the tail. The output of
+    a command that is running, shown with :ac:`show_last_command_output` and
+    the like, is live in the same way, until the command finishes, when kitty
+    writes the drop and the rest of the output, and closes STDIN.
 
 kitty sets :envvar:`KITTY_PAGER_PROVIDED` in the environment of the pager to
 the features the text it is given has, separated by commas, as the images are

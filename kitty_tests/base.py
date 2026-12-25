@@ -102,6 +102,9 @@ class Callbacks:
     def notify_child_of_resize(self):
         self.num_of_resize_events += 1
 
+    def on_live_history_input(self) -> None:
+        self.num_of_live_history_wakeups += 1
+
     def on_reset(self, is_hard_reset: bool = True) -> None:
         if self.pty is not None:
             self.pty.reset_termios_state()
@@ -213,6 +216,7 @@ class Callbacks:
         self.cc_buf.append((str(data, 'utf-8'), is_partial))
 
     def clear(self) -> None:
+        self.num_of_live_history_wakeups = 0
         self.wtcbuf = b''
         self.iconbuf = ''
         self.titlebuf = []
@@ -415,6 +419,8 @@ class SharedTestStep(TypedDict, total=False):
     cmd_output_ansi: dict[str, str]
     # the ANSI text of the output, placing the images in it
     cmd_output_ansi_placements: dict[str, str]
+    # the first row of the output, negative in the history, and the number of its rows, empty if there is none
+    cmd_output_range: dict[str, list[int]]
     as_text: dict[str, str]
     continued: dict[str, bool]
     hyperlink_ids: dict[str, list[int]]
@@ -562,8 +568,8 @@ SMOOTH_SCROLL_NO_POSITION = -(2**31)
 IMAGE_KEYS = ('width', 'height', 'client_id', 'client_number', 'is_4byte_aligned', 'indexed_px_sz', 'root_frame_gap', 'current_frame_index')
 
 
-# The attributes of the layers checked by the shared tests, besides src_rect and dest_rect
-LAYER_KEYS = ('group_count', 'z_index', 'image_id', 'ref_id', 'indexed_px_sz', 'is_unscaled', 'smooth_scroll_region')
+# The attributes of the layers checked by the shared tests, besides the rects
+LAYER_KEYS = ('group_count', 'z_index', 'image_id', 'ref_id', 'indexed_px_sz', 'is_unscaled', 'smooth_scroll_region', 'sampling_mode')
 
 
 class GraphicsFrame(TypedDict):
@@ -832,7 +838,7 @@ class BaseTest(TestCase):
         self.ae(len(expected), len(layers), f'{msg}: number of layers')
         for i, (want, got) in enumerate(zip(expected, layers)):
             for key, val in want.items():
-                if key in ('src_rect', 'dest_rect'):
+                if key in ('src_rect', 'dest_rect', 'sample_rect'):
                     if not isinstance(val, list) or len(val) != 4:
                         raise TypeError(f'{msg}: invalid {key}: {val!r}')
                     rect = cast(dict[str, float], got[key])
@@ -1052,6 +1058,9 @@ class BaseTest(TestCase):
                     output: list[str] = []
                     s.cmd_output(int(which), output.append, as_ansi, False, False, False, with_placements)
                     self.ae(text, ''.join(output), f'{msg} {key}: {which}')
+            for which, expected in step.get('cmd_output_range', {}).items():
+                r = s.cmd_output_range(int(which))
+                self.ae(expected, list(r) if r is not None else [], f'{msg} cmd_output_range: {which}')
             if 'as_text' in step:
                 from kitty.window import as_text
 
@@ -1131,6 +1140,7 @@ class BaseTest(TestCase):
             if 'response_code' in step:
                 response = c.wtcbuf.decode('ascii')
                 self.ae(step['response_code'], response.partition(';')[2].partition('\x1b')[0].partition(':')[0] if response else None, msg)
+            self.assertTrue(s.grman.client_id_index_is_valid(), f'{msg}: client id index')
             for key, lookup in (('images', s.grman.image_for_client_id), ('numbered_images', s.grman.image_for_client_number)):
                 for ident, expected in step.get(key, {}).items():
                     self.check_image(expected, cast(GraphicsImage | None, lookup(int(ident))), f'{msg} {key}: {ident}')

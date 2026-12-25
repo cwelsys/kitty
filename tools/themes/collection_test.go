@@ -70,12 +70,23 @@ func TestThemeCollections(t *testing.T) {
     },
 	{
 		"name": "Empty", "file": "empty.conf"
+	},
+	{
+		"name": "Tabs", "file": "tabs.conf"
 	}
 	]`)); err != nil {
 		t.Fatal(err)
 	}
 	fw, _ = zw.Create("x/empty.conf")
 	if _, err := fw.Write([]byte("empty")); err != nil {
+		t.Fatal(err)
+	}
+	// key and value separated by tabs and runs of whitespace, as some themes
+	// in the collection do
+	tabs_conf := "## name: Tabs\nbackground\t\t#eeeeee\nforeground \t #444444\n\tcursor\t#ff0000 \n" +
+		"color1 red\nselection_background    #aaaaaa\n# color2\tblue\nurl_color\n"
+	fw, _ = zw.Create("x/tabs.conf")
+	if _, err := fw.Write([]byte(tabs_conf)); err != nil {
 		t.Fatal(err)
 	}
 	fw, _ = zw.Create("x/themes/Alabaster_Dark.conf")
@@ -162,6 +173,35 @@ func TestThemeCollections(t *testing.T) {
 		}
 		t.Fatal("failed to load code for alabaster theme")
 	}
+	settings, err := coll.ThemeByName("Tabs").Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := map[string]string{
+		"background": "#eeeeee", "foreground": "#444444", "cursor": "#ff0000", "color1": "red", "selection_background": "#aaaaaa"}
+	if diff := cmp.Diff(expected, settings); diff != "" {
+		t.Fatalf("Incorrect settings for theme from zip file:\n%s", diff)
+	}
+	// the same as when the file is a user defined theme
+	if err := os.WriteFile(filepath.Join(tdir, "tabs.conf"), []byte(tabs_conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ut, err := (&Themes{name_map: map[string]*Theme{}}).AddFromFile(filepath.Join(tdir, "tabs.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(ut.settings, settings); diff != "" {
+		t.Fatalf("Theme from zip file parsed differently from user defined theme:\n%s", diff)
+	}
+	raw, err := coll.ThemeByName("Tabs").AsEscapeCodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"\x1b]10;#444444\x1b\\", "\x1b]11;#eeeeee\x1b\\"} {
+		if !strings.Contains(raw, q) {
+			t.Fatalf("%#v not found in %#v", q, raw)
+		}
+	}
 }
 
 func TestColorSettingsAsEscapeCodes(t *testing.T) {
@@ -205,5 +245,50 @@ func TestColorSettingsAsSpec(t *testing.T) {
 	if codes := ColorSettingsAsEscapeCodes(settings); !strings.Contains(codes, "\x1b]11;#010203\x1b\\") || !strings.Contains(codes, "\x1b]112\x1b\\") ||
 		!strings.Contains(codes, "\x1b]4;0;#000000;") {
 		t.Fatalf("Escape codes not consistent with spec: %#v", codes)
+	}
+}
+
+func TestApplySearch(t *testing.T) {
+	for q, expected := range map[string][]string{
+		"ros":  {"[R][o][s]é Pine"},
+		"rosé": {"[R][o][s][é] Pine"},
+		"é":    {"Ros[é] Pine"},
+		"日本":   {"[日][本] Theme"},
+	} {
+		themes := Themes{name_map: map[string]*Theme{"Rosé Pine": {}, "Dracula": {}, "日本 Theme": {}}}
+		themes.create_index_map()
+		if diff := cmp.Diff(expected, themes.ApplySearch(q, "[", "]")); diff != "" {
+			t.Fatalf("Unexpected result for search: %#v\n%s", q, diff)
+		}
+	}
+}
+
+func TestSaveInConf(t *testing.T) {
+	config_dir := t.TempDir()
+	other_dir := t.TempDir()
+	theme := &Theme{metadata: &ThemeMetadata{Name: "Red"}, code: "background red"}
+	// kitty resolves includes relative to the directory of the including file
+	// so current-theme.conf must be next to the file that includes it
+	for config_file_name, theme_dir := range map[string]string{
+		"kitty.conf":         config_dir,
+		"conf.d/themes.conf": filepath.Join(config_dir, "conf.d"),
+		filepath.Join(other_dir, "x", "themes.conf"): filepath.Join(other_dir, "x"),
+	} {
+		if err := os.MkdirAll(theme_dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := theme.SaveInConf(config_dir, "none", config_file_name); err != nil {
+			t.Fatal(err)
+		}
+		confpath := config_file_name
+		if !filepath.IsAbs(confpath) {
+			confpath = filepath.Join(config_dir, confpath)
+		}
+		if raw, err := os.ReadFile(confpath); err != nil || !strings.Contains(string(raw), "\ninclude current-theme.conf\n") {
+			t.Fatalf("%s does not include current-theme.conf: %v", confpath, err)
+		}
+		if raw, err := os.ReadFile(filepath.Join(theme_dir, "current-theme.conf")); err != nil || string(raw) != "background red" {
+			t.Fatalf("current-theme.conf not written next to %s: %v", config_file_name, err)
+		}
 	}
 }

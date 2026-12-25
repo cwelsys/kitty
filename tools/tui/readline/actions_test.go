@@ -4,13 +4,18 @@ package readline
 
 import (
 	"container/list"
+	"encoding/json"
 	"fmt"
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/tui/loop"
+	"github.com/kovidgoyal/kitty/tools/utils"
 	"github.com/kovidgoyal/kitty/tools/utils/shlex"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -329,6 +334,80 @@ func TestYanking(t *testing.T) {
 	rl.perform_action(ActionKillNextWord, 1)
 	assert_items("three", "one two")
 	assert_text(" ")
+
+	// Backward kills go in front of the previous kill, forward kills after it,
+	// so that yanking gives back the text in its original order
+	kill := func(initial string, actions []Action, expected_text string, expected_items ...string) {
+		rl.ResetText()
+		rl.kill_ring.clear()
+		rl.add_text(initial)
+		for _, ac := range actions {
+			rl.perform_action(ac, 1)
+		}
+		assert_text(expected_text)
+		assert_items(expected_items...)
+	}
+	kill("foo bar", []Action{ActionKillPreviousSpaceDelimitedWord, ActionKillPreviousSpaceDelimitedWord}, "", "foo bar")
+	rl.perform_action(ActionYank, 1)
+	assert_text("foo bar")
+	kill("one two three", []Action{ActionKillPreviousWord, ActionKillPreviousWord, ActionKillPreviousWord}, "", "one two three")
+	kill("one two\nthree", []Action{ActionKillPreviousWord, ActionKillPreviousWord, ActionKillPreviousWord}, "", "one two\nthree")
+	rl.perform_action(ActionYank, 1)
+	assert_text("one two\nthree")
+	kill("one\ntwo", []Action{ActionMoveToStartOfDocument, ActionKillNextWord, ActionKillNextWord}, "", "one\ntwo")
+	rl.perform_action(ActionYank, 1)
+	assert_text("one\ntwo")
+	kill("abcdef", []Action{ActionCursorLeft, ActionCursorLeft, ActionCursorLeft, ActionKillToEndOfLine, ActionKillToStartOfLine}, "", "abcdef")
+	kill("abcdef", []Action{ActionCursorLeft, ActionCursorLeft, ActionCursorLeft, ActionKillToStartOfLine, ActionKillToEndOfLine}, "", "abcdef")
+	kill("one two three", []Action{ActionMoveToStartOfWord, ActionMoveToStartOfWord, ActionKillNextWord, ActionKillPreviousWord}, " three", "one two")
+	kill("one two three", []Action{ActionMoveToStartOfWord, ActionMoveToStartOfWord, ActionKillPreviousWord, ActionKillNextWord}, " three", "one two")
+	kill("aa bb cc", []Action{ActionMoveToStartOfWord, ActionKillToEndOfLine, ActionKillPreviousSpaceDelimitedWord, ActionKillPreviousSpaceDelimitedWord}, "", "aa bb cc")
+	kill("aa bb cc", []Action{ActionKillPreviousSpaceDelimitedWord, ActionCursorLeft, ActionKillPreviousSpaceDelimitedWord}, "aa  ", "bb", "cc")
+	kill("aa bb cc dd", []Action{ActionKillPreviousSpaceDelimitedWord}, "aa bb cc ", "dd")
+	rl.perform_action(ActionKillPreviousSpaceDelimitedWord, 2)
+	assert_text("aa ")
+	assert_items("bb cc dd")
+
+	// Typing a numeric argument does not break a chain of kills
+	rl.ResetText()
+	rl.kill_ring.clear()
+	rl.add_text("aa bb cc dd")
+	for _, ac := range []Action{ActionKillPreviousSpaceDelimitedWord, ActionNumericArgumentDigit2, ActionKillPreviousSpaceDelimitedWord} {
+		if err := rl.dispatch_key_action(ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assert_text("aa ")
+	assert_items("bb cc dd")
+
+	// A kill that finds no word does not move the cursor to another line
+	for _, c := range []struct {
+		text   string
+		cursor Position
+		action Action
+	}{
+		{"one\n", Position{X: 3}, ActionKillNextWord},
+		{"\none", Position{Y: 1}, ActionKillPreviousWord},
+		{"\none", Position{Y: 1}, ActionKillPreviousSpaceDelimitedWord},
+	} {
+		rl.ResetText()
+		rl.add_text(c.text)
+		rl.input_state.cursor = c.cursor
+		if err := rl.perform_action(c.action, 1); err != ErrCouldNotPerformAction {
+			t.Fatalf("%s on %#v did not fail: %v", c.action, c.text, err)
+		}
+		if diff := cmp.Diff(c.cursor, rl.input_state.cursor); diff != "" {
+			t.Fatalf("%s on %#v moved the cursor:\n%s", c.action, c.text, diff)
+		}
+		assert_text(c.text)
+	}
+
+	// A kill joined to an item that is no longer in the kill ring
+	kill("one two", []Action{ActionKillPreviousWord}, "one ", "two")
+	rl.kill_ring.clear()
+	rl.perform_action(ActionKillPreviousWord, 1)
+	assert_text("")
+	assert_items("one ")
 }
 
 func TestEraseChars(t *testing.T) {
@@ -554,6 +633,126 @@ func TestHistory(t *testing.T) {
 	ah("xy", "z2")
 	rl.perform_action(ActionTerminateHistorySearchAndRestore, 1)
 	ah("a", "")
+
+	// Backspace must remove whole characters from the search query
+	add_item("né")
+	for _, ch := range []string{"é", "日", "e\u0301", "👩‍🚀"} {
+		rl.perform_action(ActionHistoryIncrementalSearchBackwards, 1)
+		rl.text_to_be_added = "n"
+		rl.perform_action(ActionAddText, 1)
+		ah("", "né")
+		rl.text_to_be_added = "x" + ch
+		rl.perform_action(ActionAddText, 1)
+		ah("No matches for: nx"+ch, "")
+		rl.perform_action(ActionBackspace, 1)
+		ah("No matches for: nx", "")
+		rl.perform_action(ActionBackspace, 1)
+		ah("", "né")
+		rl.text_to_be_added = ch + "x"
+		rl.perform_action(ActionAddText, 1)
+		rl.perform_action(ActionBackspace, 2)
+		ah("", "né")
+		rl.perform_action(ActionTerminateHistorySearchAndRestore, 1)
+	}
+
+	// Control characters, which can start escape codes, must be removed one at a time
+	for _, q := range [][]string{
+		{"é\x1b", "é", ""},
+		{"é\x1b[m", "é\x1b[", "é\x1b", "é", ""},
+		{"é\u009bm", "é\u009b", "é", ""},
+		{"né\n", "né", "n"},
+		{"a\tb", "a\t", "a", ""},
+		{"a\r\n", "a\r", "a", ""},
+		{"\né", "\n", ""},
+	} {
+		rl.perform_action(ActionHistoryIncrementalSearchBackwards, 1)
+		rl.text_to_be_added = q[0]
+		rl.perform_action(ActionAddText, 1)
+		for _, expected := range q[1:] {
+			rl.perform_action(ActionBackspace, 1)
+			if diff := cmp.Diff(expected, rl.history_search.query); diff != "" {
+				t.Fatalf("Unexpected search query after backspace in %#v:\n%s", q[0], diff)
+			}
+		}
+		rl.perform_action(ActionTerminateHistorySearchAndRestore, 1)
+	}
+}
+
+func TestHistoryWriteMergesWithFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.json")
+	a, b := NewHistory(path, 100), NewHistory(path, 100)
+	a.AddItem("from a", 0)
+	b.AddItem("from b", 0)
+	a.Shutdown()
+	b.Shutdown()
+	c := NewHistory(path, 100)
+	defer c.Shutdown()
+	for _, cmd := range []string{"from a", "from b"} {
+		if _, found := c.cmd_map[cmd]; !found {
+			t.Fatalf("History item %#v written by another instance was lost, have: %#v", cmd, c.cmd_map)
+		}
+	}
+}
+
+func TestHistoryWriteTrimsAndDedupes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.json")
+	base := time.Now()
+	items := []HistoryItem{}
+	for i := range 10 {
+		items = append(items, HistoryItem{Cmd: strconv.Itoa(i % 5), Timestamp: base.Add(time.Duration(i) * time.Second)})
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an instance with no history of its own writing to the file
+	h := &History{items: []HistoryItem{}, cmd_map: map[string]int{}, max_items: 3}
+	if h.file, err = os.OpenFile(path, os.O_RDWR, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = h.Write(); err != nil {
+		t.Fatal(err)
+	}
+	h.Shutdown()
+	if data, err = os.ReadFile(path); err != nil {
+		t.Fatal(err)
+	}
+	items = nil
+	if err = json.Unmarshal(data, &items); err != nil {
+		t.Fatal(err)
+	}
+	actual := utils.Map(func(x HistoryItem) string { return x.Cmd }, items)
+	if diff := cmp.Diff([]string{"2", "3", "4"}, actual); diff != "" {
+		t.Fatalf("History not trimmed and deduplicated:\n%s", diff)
+	}
+}
+
+func TestHistoryWriteBacksUpCorruptFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.json")
+	corrupt := []byte("[{\"cmd\": \"trunc")
+	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHistory(path, 100)
+	h.AddItem("new", 0)
+	if err := h.Write(); err != nil {
+		t.Fatal(err)
+	}
+	h.Shutdown()
+	backup, err := os.ReadFile(path + ".corrupt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(corrupt, backup); diff != "" {
+		t.Fatalf("Corrupt history file not backed up:\n%s", diff)
+	}
+	if h = NewHistory(path, 100); len(h.items) != 1 || h.items[0].Cmd != "new" {
+		t.Fatalf("History not written after backing up corrupt file: %#v", h.items)
+	}
+	h.Shutdown()
 }
 
 func TestReadlineCompletion(t *testing.T) {

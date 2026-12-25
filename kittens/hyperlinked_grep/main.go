@@ -111,6 +111,10 @@ func parse_args(args ...string) (delegate_to_rg bool, sanitized_args []string, k
 	context_separator := "--"
 	field_context_separator := "-"
 	field_match_separator := "-"
+	hyperlink_option_seen := false
+	set_all_hyperlinks := func(val bool) {
+		kitten_opts.matching_lines, kitten_opts.context_lines, kitten_opts.file_headers = val, val, val
+	}
 
 	handle_option_arg := func(key, val string, with_equals bool) error {
 		if key != "kitten" {
@@ -136,16 +140,17 @@ func parse_args(args ...string) (delegate_to_rg bool, sanitized_args []string, k
 			if !found || k != "hyperlink" {
 				return fmt.Errorf("Unknown --kitten option: %s", val)
 			}
+			if !hyperlink_option_seen {
+				// link only the items that are specified, not everything
+				hyperlink_option_seen = true
+				set_all_hyperlinks(false)
+			}
 			for x := range strings.SplitSeq(v, ",") {
 				switch x {
 				case "none":
-					kitten_opts.context_lines = false
-					kitten_opts.file_headers = false
-					kitten_opts.matching_lines = false
+					set_all_hyperlinks(false)
 				case "all":
-					kitten_opts.context_lines = true
-					kitten_opts.file_headers = true
-					kitten_opts.matching_lines = true
+					set_all_hyperlinks(true)
 				case "matching_lines":
 					kitten_opts.matching_lines = true
 				case "file_headers":
@@ -275,6 +280,9 @@ func parse_args(args ...string) (delegate_to_rg bool, sanitized_args []string, k
 	if !kitten_opts.with_filename || context_separator != "--" || field_context_separator != "-" || field_match_separator != "-" {
 		delegate_to_rg = true
 	}
+	if !kitten_opts.matching_lines && !kitten_opts.context_lines && !kitten_opts.file_headers {
+		delegate_to_rg = true // nothing to hyperlink
+	}
 	return
 }
 
@@ -326,7 +334,7 @@ func main(_ *cli.Command, _ *Options, args []string) (rc int, err error) {
 	sgr_pat := regexp.MustCompile("\x1b\\[.*?m")
 	osc_pat := regexp.MustCompile("\x1b\\].*?\x1b\\\\")
 	num_pat := regexp.MustCompile(`^(\d+)([:-])`)
-	path_with_count_pat := regexp.MustCompile(`^(.*?)(:\d+)`)
+	path_with_count_pat := regexp.MustCompile(`^(.+):\d+$`)
 	path_with_linenum_pat := regexp.MustCompile(`^(.*?):(\d+):`)
 	stats_pat := regexp.MustCompile(`^\d+ matches$`)
 	vimgrep_pat := regexp.MustCompile(`^(.*?):(\d+):(\d+):`)

@@ -8,6 +8,7 @@
 # https://www.sphinx-doc.org/en/master/config
 
 import glob
+import logging
 import os
 import re
 import subprocess
@@ -71,6 +72,9 @@ extensions = [
 ogp_site_url = website_url()
 # OGP needs a PNG image because of: https://github.com/wpilibsuite/sphinxext-opengraph/issues/96
 ogp_social_cards = {'image': '../logo/kitty.png'}
+# The social card font, Roboto Flex, is a variable font of which matplotlib can
+# only use the regular weight, so silence its complaints about the bold weight.
+logging.getLogger('matplotlib.font_manager').addFilter(lambda record: 'Failed to find font weight bold for Roboto Flex' not in record.getMessage())
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ['_templates']
@@ -291,6 +295,10 @@ if you specify a program-to-run you can use the special placeholder
 """,
             )
         )
+    from kitty.simple_cli_definitions import connect_message, connect_option_definitions, connect_usage
+
+    with open('generated/cli-kitty-connect.rst', 'w') as f:
+        f.write(option_spec_as_rst(appname='kitty +connect', ospec=connect_option_definitions, usage=connect_usage, message=connect_message, heading_char='^'))
     with open('generated/cli-kitty.rst', 'w') as f:
         f.write(option_spec_as_rst(appname='kitty').replace('kitty --to', 'kitty @ --to'))
     as_rst = partial(option_spec_as_rst, heading_char='_')
@@ -537,6 +545,11 @@ class ConfLexer(RegexLexer):
                 'action',
             ),
             (r'(symbol_map)(\s+)(\S+)(\s+)(.+?)$', bygroups(Keyword.Declaration, Whitespace, String, Whitespace, Literal)),
+            (
+                # name, address of the domain and, for SSH domains, options for ssh
+                r'(domain)([ \t]+)(\S+)([ \t]+)(\S+)([ \t]*)(.*?)$',
+                bygroups(Keyword.Declaration, Whitespace, Name.Label, Whitespace, Name.Namespace, Whitespace, String),
+            ),
             (r'([a-zA-Z_0-9]+)(\s+)', bygroups(Name.Variable, Whitespace), 'args'),
         ],
         'action': [
@@ -808,7 +821,7 @@ def setup_man_pages() -> None:
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for x in glob.glob(os.path.join(base, 'docs/kittens/*.rst')):
         kn = os.path.basename(x).rpartition('.')[0]
-        if kn in ('custom', 'developing-builtin-kittens'):
+        if kn in ('custom', 'daemon', 'developing-builtin-kittens'):
             continue
         cd = get_kitten_cli_docs(kn) or {}
         khn = kn.replace('_', '-')
