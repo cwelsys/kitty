@@ -9,6 +9,7 @@ from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
+from kitty.domains_conf import DomainsConf
 from kitty.fast_data_types import Screen
 from kitty.os_window_size import WindowSize, WindowSizes, initial_window_size_func
 from kitty.session import close_session_with_confirm, get_os_window_sizing_data, parse_session, save_as_session
@@ -326,6 +327,38 @@ class TestSessions(BaseTest):
                 boss.close_windows_no_confirm.assert_not_called()
                 boss.ring_bell_if_allowed.assert_called_once()
 
+    def test_close_tab_with_session_filter(self) -> None:
+        from weakref import WeakValueDictionary
+
+        from kitty.boss import Boss
+        from kitty.cli_stub import CLIOptions
+        from kitty.layout.interface import create_layout_object_for
+        from kitty.tabs import TabManager
+
+        self.set_options({'tab_bar_filter': 'session:.', 'tab_switch_strategy': 'previous'})
+        args = CLIOptions()
+        args.directory = ''
+        tm = TabManager(1, args, '', '')
+        boss = Boss.__new__(Boss)
+        boss.os_window_map = {1: tm}
+        boss.window_id_map = WeakValueDictionary()
+        with (
+            patch('kitty.boss.current_os_window', return_value=1),
+            patch('kitty.tabs.get_boss', return_value=boss),
+            patch('kitty.tabs.add_tab', side_effect=(1, 2, 3)),
+            patch.object(tm, 'mark_tab_bar_dirty'),
+            patch.dict(create_layout_object_for.cache, clear=True),
+        ):
+            sibling = tm.new_tab(empty_tab=True)
+            sibling.created_in_session_name = 'work'
+            other = tm.new_tab(empty_tab=True)
+            other.created_in_session_name = 'elsewhere'
+            closing = tm.new_tab(empty_tab=True)
+            closing.created_in_session_name = 'work'
+            self.ae(tm.active_tab_history[-1], other.id)
+            tm.remove(closing)
+            self.assertIs(tm.active_tab, sibling)
+
     def test_session_matching_includes_inherited_windows(self) -> None:
         # Windows created in no session belong to the session of their tab, except
         # for OS window docks, both when matching session: queries and when
@@ -380,8 +413,9 @@ class TestSessions(BaseTest):
             ]
             os_window_dock = windows[3]
             groups = [Group(w) for w in windows[:3]]
-            tab.windows = fake_window_list(groups, active_group=groups[1], is_in_os_window_scope=lambda w: w is os_window_dock)
+            tab.windows = fake_window_list(groups, active_group=groups[1], is_in_os_window_scope=lambda w: w is os_window_dock, has_tab_windows=True)
             tab.active_window = windows[1]
+            tab.current_session_name = cast(property, Tab.current_session_name).__get__(tab)
             tab.serialize_state_as_session = partial(Tab.serialize_state_as_session, cast(Tab, tab))
             tm = SimpleNamespace(tabs=[tab], active_tab=tab, wm_class='', wm_name='', os_window_docks=(), os_window_floats=())
             tm.serialize_state_as_session = partial(TabManager.serialize_state_as_session, cast(TabManager, tm))
@@ -548,7 +582,7 @@ class TestSessions(BaseTest):
             padding=EdgeWidths(),
             margin=EdgeWidths(),
         )
-        boss = SimpleNamespace(active_window_for_cwd=None, active_window=None)
+        boss = SimpleNamespace(active_window_for_cwd=None, active_window=None, ensure_room_for_child=Mock())
         child_window = SimpleNamespace(creation_spec=None)
         tab = SimpleNamespace(active_window=None, new_window=Mock(return_value=child_window))
 
@@ -585,7 +619,7 @@ class TestSessions(BaseTest):
         saved = Window.as_launch_command(cast(Window, window), default_save_as_session_opts(), '', serialized=SerializedChild())[1:]
         self.ae(domain_for(*saved), 'local:a')
         self.ae(domain_window(), ('mail', 'ABC'))
-        opts.domain = {'name': 'local:b'}
+        opts.domains_conf = DomainsConf({'name': 'local:b'})
         self.ae(domain_for('--domain=name'), 'local:b')
         self.ae(domain_for('--domain=.'), '')
         source = SimpleNamespace(id=1, effective_session_name='', child=SimpleNamespace(remote_domain='', domain_address='local:src', domain_group='mail'))
@@ -885,6 +919,8 @@ class TestSessions(BaseTest):
         # A running command is restored with all its output
         self.ae(restored_lines(prompt + b'$ tail -f log\r\n' + output + b'a\r\nb'), ['$ tail -f log', 'a', 'b'])
 
+        # Lines with only sized text are not blank
+        self.ae(restored_lines(b'a\r\n\x1b]66;w=2;b\a\x1b]8;;http://a.b\x1b\\\x1b]66;w=2;c\a\x1b]8;;\x1b\\\r\n'), ['a', 'bc'])
         # Shell integration marks are not restored, so restored output is not treated as the output of a command
         src = self.create_screen(cols=20, lines=6, scrollback=50)
         parse_bytes(src, prompt + b'$ ls\r\n' + output + b'a\r\n' + prompt + b'$ ')
@@ -1252,6 +1288,7 @@ class TestSessions(BaseTest):
             name = cwd = ''
             cwd_is_expanded = False
             enabled_layouts, _last_used_layout, _current_layout_name = ['tall'], None, ''
+            emptied_session_name, current_session_name = '', Tab.current_session_name
 
             def __init__(self, tm: 'FakeTabManager', session: str, *windows: FakeWindow) -> None:
                 self.id, self.os_window_id, self.created_in_session_name = next(ids), tm.os_window_id, session
@@ -1268,6 +1305,10 @@ class TestSessions(BaseTest):
 
             def __len__(self) -> int:
                 return len(self.windows)
+
+            @property
+            def active_window(self) -> FakeWindow | None:
+                return cast('FakeWindow | None', self.windows.active_window)
 
             def __iter__(self) -> Iterator[FakeWindow]:
                 return iter(cast(Iterator[FakeWindow], self.windows))
@@ -1358,7 +1399,24 @@ class TestSessions(BaseTest):
             return w.effective_session_name, tab.created_in_session_name, tm.created_in_session_name
 
         patches = (patch('kitty.tabs.detach_window'), patch('kitty.tabs.attach_window'), patch('kitty.boss.current_os_window', return_value=1))
-        with patches[0], patches[1], patches[2]:
+        with patches[0], patches[1], patches[2], patch('kitty.tabs.remove_window'):
+            # A tab emptied by its last window being closed or moved away, or by being moved itself, is still in the
+            # session of that window while it is removed, even when the tab is in another session
+            for how in ('close', 'move window', 'move tab'):
+                boss = world()[0]
+                last = FakeWindow('b')
+                tab = FakeTab(boss.os_window_map[1], '', last)
+                self.ae(tab.current_session_name, 'b', how)
+                match how:
+                    case 'close':
+                        cast(Tab, tab).remove_window(cast(RealWindow, last))
+                    case 'move window':
+                        cast(Boss, boss)._move_window_to(cast(RealWindow, last), 'new')
+                    case 'move tab':
+                        cast(Boss, boss)._move_tab_to(cast(Tab, tab), 2)
+                self.assertFalse(tab, how)
+                self.ae(tab.current_session_name, 'b', how)
+
             # A window keeps its own session, which may be none, wherever it goes. New tabs and OS Windows made for it
             # belong to its effective session, a window of no session in an existing tab belongs to that tab's session.
             # (window, target_tab_id, target_os_window_id) -> (window session, its tab's session, its OS Window's session)

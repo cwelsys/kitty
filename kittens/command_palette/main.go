@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/config"
@@ -99,6 +100,7 @@ func isWordDelimiter(r rune) bool {
 //
 // Scoring: exact=4, prefix=3, edit-distance-1=2, edit-distance-2=1, none=0.
 func matchSingleWord(queryToken string, words []wordToken) (score int, positions []int) {
+	queryLen := utf8.RuneCountInString(queryToken)
 	for _, w := range words {
 		var s int
 		var pos []int
@@ -110,8 +112,8 @@ func matchSingleWord(queryToken string, words []wordToken) (score int, positions
 		} else if strings.HasPrefix(w.word, queryToken) {
 			// Prefix match — highlight only the matched prefix
 			s = 3
-			pos = runeRange(w.startPos, w.startPos+len([]rune(queryToken)))
-		} else if len(queryToken) >= 4 && len(w.word) >= 4 {
+			pos = runeRange(w.startPos, w.startPos+queryLen)
+		} else if queryLen >= 4 && w.endPos-w.startPos >= 4 {
 			// Typo tolerance via edit distance (only for words >= 4 chars)
 			dist := utils.LevenshteinDistance(queryToken, w.word, false)
 			if dist == 1 {
@@ -975,6 +977,9 @@ func (h *Handler) onKeyEvent(ev *loop.KeyEvent) error {
 // onText handles typed characters, appending them to the search query.
 func (h *Handler) onText(text string, from_key_event bool, in_bracketed_paste bool) error {
 	h.query += text
+	if in_bracketed_paste {
+		return nil // will be called again at the end of the paste
+	}
 	h.updateFilter()
 	h.draw_screen()
 	return nil

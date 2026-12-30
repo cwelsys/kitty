@@ -95,8 +95,19 @@ func (self *Screen) write_csi(data string) {
 	self.write_escape_code("\x1b[" + data)
 }
 
+// Replies are read by whatever is running in the window, so a newline or other
+// control code in one could submit what has been typed at a shell prompt
+func is_safe_reply(data string) bool {
+	for i := range len(data) {
+		if data[i] < ' ' && data[i] != 0x1b {
+			return false
+		}
+	}
+	return true
+}
+
 func (self *Screen) write_escape_code(data string) {
-	if self.Output != nil {
+	if self.Output != nil && is_safe_reply(data) {
 		_, _ = self.Output.Write([]byte(data)) // documented on Output
 	}
 }
@@ -193,9 +204,16 @@ func (self *Screen) set_mode_from_const(mode uint, val bool) {
 	case CONTROL_CURSOR_BLINK:
 		self.Cursor.NonBlinking = !val
 	case SAVE_CURSOR:
-		self.SaveCursor()
+		if val {
+			self.SaveCursor()
+		} else {
+			self.RestoreCursor()
+		}
 	case TOGGLE_ALT_SCREEN_1, TOGGLE_ALT_SCREEN_2, ALTERNATE_SCREEN:
 		if val == self.IsMainLineBuf() {
+			if !val && mode == TOGGLE_ALT_SCREEN_2 { // xterm clears the alternate screen when leaving it with 1047
+				self.clear_alt_screen()
+			}
 			self.toggle_screen_buffer(mode == ALTERNATE_SCREEN, mode == ALTERNATE_SCREEN)
 		}
 	case PENDING_UPDATE:
@@ -282,7 +300,7 @@ func (self *Screen) ReportModeStatus(which uint, private bool) {
 		known(m.DETAILED_MOUSE_EVENTS)
 	case IME_INPUT, IME_OPEN_CLOSE:
 		known(m.IME_INPUT)
-	case ALTERNATE_SCREEN:
+	case TOGGLE_ALT_SCREEN_1, TOGGLE_ALT_SCREEN_2, ALTERNATE_SCREEN:
 		known(!self.IsMainLineBuf())
 	case MOUSE_BUTTON_TRACKING:
 		known(m.MouseTrackingMode == BUTTON_MODE)
@@ -418,7 +436,7 @@ func (self *Screen) ReportDeviceStatus(which uint, private bool) {
 		x, y := self.Cursor.X, self.Cursor.Y
 		if x >= self.columns {
 			// A wrap at the bottom margin scrolls the region, leaving the cursor on the same row
-			if y < self.lines-1 && y != self.margin_bottom {
+			if self.Modes.DECAWM && y < self.lines-1 && y != self.margin_bottom {
 				x = 0
 				y++
 			} else {

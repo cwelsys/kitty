@@ -1,13 +1,18 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2026, Kovid Goyal <kovid at kovidgoyal.net>
 
+import json
 import re
 from base64 import standard_b64encode
+from functools import partial
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import kitty.fast_data_types as defines
+from kitty.constants import read_kitty_resource
 from kitty.machine_id import machine_id
 from kitty.open_url_request import MACHINE_ID_KEY, InvalidRequest, Request, error_reply, is_remote_machine, is_remote_url, ok_reply, parse_request, query_reply
+from kitty.utils import host_of_netloc, is_local_netloc, is_loopback_name, is_same_host
 from kitty.window import Window
 
 from .base import BaseTest, parse_bytes
@@ -91,6 +96,20 @@ class TestOpenUrlRequest(BaseTest):
         ):
             self.ae(is_remote_url(Request('a', serial=1, url=u, machine_id=mid), 'myhost'), remote, (u, mid))
 
+    def test_local_host_names(self):
+        # The same cases are used to test the Go version
+        groups = json.loads(read_kitty_resource('local_host_tests.json', __name__.rpartition('.')[0]))
+        for g in groups:
+            local_hostname = g['local_hostname']
+            for url, kind in g['tests']:
+                netloc = urlparse(url).netloc
+                host = host_of_netloc(netloc)
+                q = (url, local_hostname)
+                self.ae(is_loopback_name(host), kind == 'loopback', q)
+                self.ae(is_same_host(host, local_hostname), kind == 'this', q)
+                if local_hostname:  # an empty one means the actual hostname
+                    self.ae(is_local_netloc(netloc, local_hostname), kind != 'other', q)
+
     def test_open_url_request_handling(self):
         s = self.create_screen(cols=10, lines=5)
         w = defines.create_mock_window(s)
@@ -162,7 +181,9 @@ class TestOpenUrlRequest(BaseTest):
     def test_open_url_remote_files(self):
         self.set_options()
         remote = []
-        win = SimpleNamespace(open_url_handler=None, handle_remote_file=lambda *a: remote.append(a))
+        win = SimpleNamespace(open_url_handler=None, child=SimpleNamespace(remote_domain=''), handle_remote_file=lambda *a: remote.append(a))
+        win.handle_remote_file_url = partial(Window.handle_remote_file_url, win)
+        win.window_for_files = lambda: win
         # The hostname of remote files is not known when they have none or localhost
         for u, expected in (('file:///x/y', ('', '/x/y')), ('file://localhost/x', ('', '/x')), ('file://h:22/x%20y', ('h:22', '/x y'))):
             remote.clear()

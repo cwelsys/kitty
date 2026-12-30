@@ -3,7 +3,6 @@
 package icat
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -45,6 +44,7 @@ func new_graphics_command(imgd *image_data) *graphics.GraphicsCommand {
 
 func gc_for_image(imgd *image_data, frame_num int, frame *image_frame) *graphics.GraphicsCommand {
 	gc := new_graphics_command(imgd)
+	gc.UseZstd = use_zstd
 	gc.SetDataWidth(uint64(frame.width)).SetDataHeight(uint64(frame.height))
 	gc.SetQuiet(graphics.GRT_quiet_silent)
 	gc.SetFormat(frame.transmission_format)
@@ -84,6 +84,14 @@ func gc_for_image(imgd *image_data, frame_num int, frame *image_frame) *graphics
 
 func transmit_shm(imgd *image_data, frame_num int, frame *image_frame) (err error) {
 	var mmap shm.MMap
+	var dest, payload []byte
+	gc := gc_for_image(imgd, frame_num, frame)
+	create := func(size int64) (err error) {
+		if mmap, dest, payload, err = gc.CreateSharedMemory("icat-*", uint64(size), use_verified_memory); err != nil {
+			return fmt.Errorf("Failed to create a SHM file for transmission: %w", err)
+		}
+		return nil
+	}
 	var data_size int64
 	if frame.in_memory_bytes == nil {
 		f, err := os.Open(frame.filename)
@@ -97,26 +105,25 @@ func transmit_shm(imgd *image_data, frame_num int, frame *image_frame) (err erro
 		if _, err = f.Seek(0, io.SeekStart); err != nil {
 			return fmt.Errorf("Failed to seek in image data output file: %s with error: %w", frame.filename, err)
 		}
-		if mmap, err = shm.CreateTemp("icat-*", uint64(data_size)); err != nil {
-			return fmt.Errorf("Failed to create a SHM file for transmission: %w", err)
+		if err = create(data_size); err != nil {
+			return err
 		}
-		if _, err = io.ReadFull(f, mmap.Slice()); err != nil {
+		if _, err = io.ReadFull(f, dest); err != nil {
 			mmap.Close()
 			mmap.Unlink()
 			return fmt.Errorf("Failed to read data from image output data file: %w", err)
 		}
 	} else {
-		data_size = int64(len(frame.in_memory_bytes))
-		if mmap, err = shm.CreateTemp("icat-*", uint64(data_size)); err != nil {
-			return fmt.Errorf("Failed to create a SHM file for transmission: %w", err)
+		if err = create(int64(len(frame.in_memory_bytes))); err != nil {
+			return err
 		}
-		copy(mmap.Slice(), frame.in_memory_bytes)
+		copy(dest, frame.in_memory_bytes)
 	}
 	defer mmap.Close() // terminal is responsible for unlink
-	gc := gc_for_image(imgd, frame_num, frame)
-	gc.SetTransmission(graphics.GRT_transmission_sharedmem)
-	gc.SetDataSize(uint64(data_size))
-	err = gc.WriteWithPayloadTo(os.Stdout, utils.UnsafeStringToBytes(mmap.Name()))
+	// the terminal unlinks the object, unless the command does not reach it
+	if err = gc.WriteWithPayloadTo(os.Stdout, payload); err != nil {
+		_ = mmap.Unlink()
+	}
 	return
 }
 
@@ -134,36 +141,34 @@ func absolute_path(path string) (string, error) {
 }
 
 func transmit_file(imgd *image_data, frame_num int, frame *image_frame) (err error) {
-	is_temp := false
-	fname := ""
-	var data_size int
+	gc := gc_for_image(imgd, frame_num, frame)
+	var payload []byte
+	temp_path := ""
 	if frame.in_memory_bytes == nil {
-		fname, err = absolute_path(frame.filename)
+		fname, err := absolute_path(frame.filename)
 		if err != nil {
 			return fmt.Errorf("Failed to convert image data output file: %s to absolute path with error: %w", frame.filename, err)
 		}
 		frame.filename = "" // so it isn't deleted in cleanup
+		payload = gc.SetFile(fname, use_verified_files)
 	} else {
-		is_temp = true
 		f, err := images.CreateTempInRAM()
 		if err != nil {
 			return fmt.Errorf("Failed to create a temp file for image data transmission: %w", err)
 		}
-		data_size = len(frame.in_memory_bytes)
-		_, err = bytes.NewBuffer(frame.in_memory_bytes).WriteTo(f)
+		temp_path = f.Name()
+		payload, err = gc.WriteTemporaryFile(f, frame.in_memory_bytes, use_verified_temp_files)
 		f.Close()
 		if err != nil {
-			os.Remove(f.Name())
+			os.Remove(temp_path)
 			return fmt.Errorf("Failed to write image data to temp file for transmission: %w", err)
 		}
-		fname = f.Name()
 	}
-	gc := gc_for_image(imgd, frame_num, frame)
-	gc.SetTransmission(utils.IfElse(is_temp, graphics.GRT_transmission_tempfile, graphics.GRT_transmission_file))
-	if data_size > 0 {
-		gc.SetDataSize(uint64(data_size))
+	// the terminal removes the file, unless the command does not reach it
+	if err = gc.WriteWithPayloadTo(os.Stdout, payload); err != nil && temp_path != "" {
+		os.Remove(temp_path)
 	}
-	return gc.WriteWithPayloadTo(os.Stdout, utils.UnsafeStringToBytes(fname))
+	return
 }
 
 func transmit_stream(imgd *image_data, frame_num int, frame *image_frame) (err error) {
@@ -278,9 +283,9 @@ func transmit_image(imgd *image_data, no_trailing_newline bool) {
 	var f func(*image_data, int, *image_frame) error
 	if opts.TransferMode != "detect" {
 		switch opts.TransferMode {
-		case "file":
+		case "file", "verified-file":
 			f = transmit_file
-		case "memory":
+		case "memory", "verified-memory":
 			f = transmit_shm
 		case "stream":
 			f = transmit_stream
@@ -289,7 +294,8 @@ func transmit_image(imgd *image_data, no_trailing_newline bool) {
 	if f == nil && transfer_by_memory == supported && imgd.frames[0].in_memory_bytes != nil {
 		f = transmit_shm
 	}
-	if f == nil && transfer_by_file == supported {
+	// files can be readable with t=F when the temporary file used for detection is not
+	if f == nil && (transfer_by_file == supported || (use_verified_files && imgd.frames[0].in_memory_bytes == nil)) {
 		f = transmit_file
 	}
 	if f == nil {

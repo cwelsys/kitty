@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from types import MethodType
 from typing import Any, cast
 from unittest.mock import Mock, patch
@@ -422,6 +423,42 @@ class TestRemoteControl(BaseTest):
         self.assertNotIn('many-0', active_streams)
         self.assertIn('many-39', active_streams)
 
+    def test_async_requests(self):
+        from kitty.boss import Boss as KittyBoss
+        from kitty.remote_control import active_async_requests, handle_cmd, send_response_to_client
+        from kitty.types import AsyncResponse, DataAccepted
+
+        responses: list[tuple[int, Any]] = []
+        command = command_for_name('run')
+
+        def run(async_id: str, peer_id: int, result: Any = None, **kw: Any) -> Any:
+            pcmd = {'cmd': 'run', 'version': [0, 26, 0], 'async': async_id, **kw}
+            with patch.object(command, 'response_from_kitty', side_effect=[result]):
+                return handle_cmd(Mock(spec=KittyBoss), None, pcmd, peer_id, None)
+
+        self.addCleanup(active_async_requests.clear)
+        active_async_requests.clear()
+        with patch('kitty.remote_control.send_response_to_peer', side_effect=lambda *a: responses.append(a)):
+            # nothing is remembered about requests that are finished
+            self.ae(run('a', -1, 'data'), {'ok': True, 'data': 'data'})
+            self.assertRaises(ValueError, run, 'a', -1, ValueError('x'))
+            self.assertFalse(active_async_requests)
+            # programs in domains are told that there will be no response
+            for peer_id, result, expected in ((-1, AsyncResponse(), [(-1, None)]), (1, AsyncResponse(), []), (-1, DataAccepted(), [])):
+                responses.clear()
+                self.assertIs(run('a', peer_id, result), result)
+                self.assertIsNone(run('a', -2, cancel_async=True))
+                self.ae(responses, expected)
+                send_response_to_client(data='x', peer_id=peer_id, async_id='a')
+                self.ae(responses, expected)
+            # there is a limit on the number of requests
+            responses.clear()
+            run('part', 1, DataAccepted())
+            for i in range(33):
+                run(str(i), i + 1, AsyncResponse())
+            self.ae(len(active_async_requests), 32)
+            self.ae([(peer_id, r['ok']) for peer_id, r in responses], [(1, False)])
+
     def test_stream_buffers(self):
         from base64 import standard_b64encode
 
@@ -567,6 +604,10 @@ class TestRemoteControl(BaseTest):
             # replaying an accepted command is rejected
             self.ae(parse_cmd(c1, key), {})
             self.assertIn('already been received', log_error.call_args.args[0])
+            # as is what was encrypted for another kitty using the same key
+            self.ae(parse_cmd(serialize(cmd()), key, time.time_ns() + 10**9), {})
+            self.assertIn('before this kitty', log_error.call_args.args[0])
+            self.ae(parse_cmd(serialize(cmd()), key, time.time_ns() - 10**9)['password'], 'pw')
             # passwords that are not strings are rejected
             log_error.reset_mock()
             for bad in (1, None, ['pw'], {'a': 1}):
@@ -643,7 +684,7 @@ class TestRemoteControl(BaseTest):
         boss.allow_remote_control = 'password'
         boss.peer_data_map = {}
         boss.window_id_map = {5: target}
-        boss.encryption_key = None
+        boss.domains = Mock(decryption_key_for=lambda w: (None, 0), allow_remote_control=lambda w: False)
         pcmd = {'cmd': 'ls', 'version': [0, 26, 0], 'kitty_window_id': 5, 'password': 'pw'}
         with patch('kitty.remote_control.parse_cmd', return_value=pcmd), patch('kitty.remote_control.is_cmd_allowed', return_value=False) as ica:
             KittyBoss._handle_remote_command(boss, memoryview(b''), None, 3)
@@ -1252,7 +1293,7 @@ os._exit(0)
 
 # Common to the tests below, which run in their own process as they need a ChildMonitor
 DOMAIN_CONNECTION_PRELUDE = """
-import array, os, signal, socket, sys, time
+import array, os, select, signal, socket, sys, time
 from kitty.fast_data_types import ChildMonitor, Screen, close_connection_to_domain, send_message_to_domain, set_boss
 
 events = []
@@ -1293,10 +1334,20 @@ def recv_frame(s):
     assert not more, 'fds must arrive with the first byte of a message'
     return data, fds
 
-def domain():
+def domain(buffer_size=0):
     a, b = socket.socketpair()
     b.settimeout(10)
+    if buffer_size:
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, buffer_size)
+        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buffer_size)
     return cm.inject_peer(a.detach(), True), b
+
+def stop_io_thread_at_next_output():
+    # it blocks when waking the main thread with the pipe full
+    cm.parse_input_once()
+    os.set_blocking(w, False)
+    os.write(w, bytes(1024 * 1024))
+    os.set_blocking(w, True)
 """
 
 DOMAIN_CONNECTION_MESSAGES = """
@@ -1376,6 +1427,69 @@ print('ok', flush=True)
 os._exit(0)
 """
 
+WRITING_KEYS = """
+# the I/O thread is not running yet, so only small writes to programs reach them
+def window(wid, pid):
+    a, b = socket.socketpair()
+    a.setblocking(False)
+    b.settimeout(10)
+    cm.add_child(wid, pid, a.detach(), Screen(None, 5, 20, 0, 10, 20, wid))
+    return b
+
+def received(s): return s.recv(4096) if select.select([s], [], [], 0)[0] else b''
+
+s, big, domain = window(1, os.getpid()), window(2, os.getpid()), window(3, 0)
+assert cm.needs_write(1, b'a')
+assert received(s) == b'a'
+assert cm.needs_write(1, b'b')
+assert received(s) == b'b'
+large = b'x' * 8192
+assert cm.needs_write(2, large)
+assert cm.needs_write(2, b'y')
+assert cm.needs_write(3, b'd')
+assert received(big) == received(domain) == b''
+cm.start()
+assert recv_exactly(big, len(large) + 1)[0] == large + b'y'
+assert recv_exactly(domain, 1)[0] == b'd'
+print('ok', flush=True)
+os._exit(0)
+"""
+
+RESPONSES_TO_QUERIES = """
+a, b = socket.socketpair()
+a.setblocking(False)
+b.settimeout(10)
+# the child only waits to be killed, so it is safe to fork even though the system can have started threads
+import warnings
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore', DeprecationWarning)
+    pid = os.fork()
+if not pid:
+    # do not keep the output pipes open if a test fails
+    os.closerange(0, 3)
+    signal.alarm(20), signal.pause()
+screen = Screen(None, 5, 20, 0, 10, 20, 1)
+cm.add_child(1, pid, a.detach(), screen)
+cm.start()
+for before in (0, 100, 50000):
+    for num in (1, 3, 200):
+        b.sendall(b'\\x1b[H' + b'x' * before + b'\\x1b[5n' * num + b'done')
+        wait_for(lambda: 'done' in str(screen.linebuf), f'{num} queries after {before} bytes to be parsed')
+        # few responses do not wait for the I/O thread
+        if num < 4: assert select.select([b], [], [], 0)[0]
+        assert recv_exactly(b, 4 * num)[0] == b'\\x1b[0n' * num
+        screen.reset()
+assert not select.select([b], [], [], 0.05)[0]
+stop_io_thread_at_next_output()
+b.sendall(b'\\x1b[5n' * 3 + b'done')
+wait_for(lambda: 'done' in str(screen.linebuf), 'queries to be parsed with the I/O thread stopped')
+assert select.select([b], [], [], 0)[0], 'the responses wait for the I/O thread'
+assert recv_exactly(b, 12)[0] == b'\\x1b[0n' * 3
+os.kill(pid, signal.SIGKILL)
+print('ok', flush=True)
+os._exit(0)
+"""
+
 DOMAIN_WINDOWS = """
 # our process group must not be sent a signal when a window without a process is closed
 signal.signal(signal.SIGHUP, lambda *a: os._exit(11))
@@ -1404,6 +1518,26 @@ s.close()
 wait_for(lambda: deaths, 'disconnect')
 assert deaths == [(1, False, 0, False)], deaths
 assert str(screen.line(0)) == 'hello world'
+
+# every query is answered no matter how the queries and responses interleave
+screen, s = window(2, Screen(None, 5, 20, 0, 10, 20, 2))
+num = 0
+for batch in range(300):
+    n = 1 + batch % 7
+    s.sendall(b'\\x1b[5n' * n)
+    num += n
+    if batch % 3 == 0:
+        while cm.parse_input_once(): pass
+    if batch % 5 == 0:
+        wait_for(lambda: select.select([s], [], [], 0)[0], 'query responses')
+        num -= len(s.recv(4096)) // 4
+while num > 0:
+    wait_for(lambda: select.select([s], [], [], 0)[0], f'{num} query responses')
+    num -= len(s.recv(4096)) // 4
+assert num == 0
+s.close()
+wait_for(lambda: len(deaths) == 2, 'query window disconnect')
+screen = Screen(None, 5, 20)
 
 # input that could not be sent before disconnecting is not sent after reconnecting
 del deaths[:]
@@ -1450,22 +1584,29 @@ for i in range(200):
     assert deaths == [(2, False, 0, True)], deaths
     s.close()
 
-# requests made just before quitting are sent
-pid, s = domain()
-big = os.urandom(1024 * 1024)
-assert send_message_to_domain(pid, big)
+# requests made just before quitting are sent. kitty waits only a short while
+# for this when quitting, so the reader must be running before then and, as the
+# default buffers are tiny on macOS, must not need many reads.
+pid, s = domain(256 * 1024)
+big = os.urandom(1024 * 1024)  # does not fit in the buffers
 # read in another process as shutdown_monitor() does not release the GIL. The
 # child only reads, so it is safe to fork, even though the I/O thread is running.
 # It reports over a pipe as the I/O thread can reap it.
+start_r, start_w = os.pipe()
 result_r, result_w = os.pipe()
 import warnings
 with warnings.catch_warnings():
     warnings.simplefilter('ignore', DeprecationWarning)
     child = os.fork()
 if child == 0:
+    os.write(result_w, b'r')
+    os.read(start_r, 1)
     os.write(result_w, b'y' if recv_frame(s) == (big, []) else b'n')
     os._exit(0)
 os.close(result_w)
+assert os.read(result_r, 1) == b'r'
+assert send_message_to_domain(pid, big)
+os.write(start_w, b's')
 cm.shutdown_monitor()
 assert os.read(result_r, 1) == b'y'
 print('ok', flush=True)
@@ -1505,6 +1646,35 @@ os._exit(0)
 """
 
 
+MONITOR_MANY_PROCESSES = (
+    MONITOR_EXITED_PROCESS.partition('p = ')[0]
+    + """
+r, w = os.pipe()
+pids = [subprocess.Popen(['/bin/cat'], stdin=r, stdout=subprocess.DEVNULL, start_new_session=True) for i in range(100)]
+pids = {p.pid: p for p in pids}
+for pid in pids: monitor_pid(pid)
+os.close(r), os.close(w)
+def is_running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+deadline = time.monotonic() + 10
+while any(map(is_running, pids)):
+    assert time.monotonic() < deadline, 'not reaped'
+    time.sleep(0.001)
+while len(deaths) < len(pids):
+    report_reaped_pids()
+    assert time.monotonic() < deadline, f'only {len(deaths)} deaths reported'
+    time.sleep(0.001)
+assert dict(deaths) == dict.fromkeys(pids, 0), deaths
+print('ok', flush=True)
+os._exit(0)
+"""
+)
+
+
 class TestTalkThread(BaseTest):
     def run_script(self, script, *args):
         # runpy executes code inside a function, so functions in it cannot see its
@@ -1521,8 +1691,17 @@ class TestTalkThread(BaseTest):
     def test_monitor_pid_of_exited_process(self):
         self.run_script(MONITOR_EXITED_PROCESS)
 
+    def test_monitor_pid_of_many_processes(self):
+        self.run_script(MONITOR_MANY_PROCESSES)
+
     def test_domain_windows(self):
         self.assertEqual('', self.run_script(DOMAIN_CONNECTION_PRELUDE + DOMAIN_WINDOWS))
+
+    def test_writing_keys(self):
+        self.run_script(DOMAIN_CONNECTION_PRELUDE + WRITING_KEYS)
+
+    def test_responses_to_queries(self):
+        self.run_script(DOMAIN_CONNECTION_PRELUDE + RESPONSES_TO_QUERIES)
 
     def test_talk_thread_not_blocked_by_stalled_peer(self):
         self.run_script(TALK_THREAD_STALLED_PEER)

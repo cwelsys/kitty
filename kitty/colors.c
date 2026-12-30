@@ -18,7 +18,13 @@ static const color_type NULL_COLOR_VALUE = 0xffffffff;
 static const color_type GENERATED_COLOR_MASK = 0xff000000;
 
 // The layer of colors to change in patch_color_profiles()
-typedef enum ColorLayerType { COLOR_LAYER_OVERRIDE = 0, COLOR_LAYER_GLOBAL = 1, COLOR_LAYER_WINDOW = 2, COLOR_LAYER_SESSION = 3 } ColorLayerType;
+typedef enum ColorLayerType {
+    COLOR_LAYER_OVERRIDE = 0,
+    COLOR_LAYER_GLOBAL = 1,
+    COLOR_LAYER_DOMAIN = 2,
+    COLOR_LAYER_WINDOW = 3,
+    COLOR_LAYER_SESSION = 4
+} ColorLayerType;
 
 static inline bool
 mask_test(const ColorTableMask m, unsigned i) {
@@ -340,7 +346,11 @@ palette_generation_is_dynamic(PyObject *opts, bool *semantic) {
 static void
 resolve_mark_colors(ColorProfile *self) {
     const MarkColors *layers[] = {
-        &self->overridden_mark_colors, &self->session_layer.mark_colors, &self->window_layer.mark_colors, &self->global_layer.mark_colors};
+        &self->overridden_mark_colors,
+        &self->session_layer.mark_colors,
+        &self->window_layer.mark_colors,
+        &self->domain_layer.mark_colors,
+        &self->global_layer.mark_colors};
 #define S(which, dest)                                   \
     self->dest[i] = 0;                                   \
     for (unsigned l = 0; l < arraysz(layers); l++) {     \
@@ -363,7 +373,7 @@ fill_generated_colors(color_type fg, color_type bg, color_type *color_table, boo
     else fixed_color_palette(color_table);
 }
 
-// Re-calculate the configured colors from the global, window and session layers, if
+// Re-calculate the configured colors from the global, domain, window and session layers, if
 // configured_changed, and the current colors from the configured colors and
 // the colors set by the program. opts is used for the palette generation
 // policy, if NULL the global options are used.
@@ -371,7 +381,7 @@ static void
 colorprofile_resolve(ColorProfile *self, PyObject *opts, bool configured_changed) {
     bool semantic, dynamic = palette_generation_is_dynamic(opts ? opts : global_state.options_object, &semantic);
     if (configured_changed) {
-        const ColorLayer *layers[] = {&self->session_layer, &self->window_layer};
+        const ColorLayer *layers[] = {&self->session_layer, &self->window_layer, &self->domain_layer};
 #define S(name)                                                     \
     self->configured.name = self->global_layer.dynamic_colors.name; \
     for (unsigned l = 0; l < arraysz(layers); l++) {                \
@@ -492,6 +502,7 @@ copy_color_profile(ColorProfile *dest, ColorProfile *src) {
     memcpy(dest->orig_color_table, src->orig_color_table, sizeof(dest->color_table));
     memcpy(dest->overridden_color_table_mask, src->overridden_color_table_mask, sizeof(dest->overridden_color_table_mask));
     dest->global_layer = src->global_layer;
+    dest->domain_layer = src->domain_layer;
     dest->window_layer = src->window_layer;
     dest->session_layer = src->session_layer;
     memcpy(&dest->configured, &src->configured, sizeof(dest->configured));
@@ -506,6 +517,7 @@ static ColorLayer *
 color_layer(ColorProfile *self, ColorLayerType layer) {
     switch (layer) {
         case COLOR_LAYER_GLOBAL: return &self->global_layer;
+        case COLOR_LAYER_DOMAIN: return &self->domain_layer;
         case COLOR_LAYER_WINDOW: return &self->window_layer;
         case COLOR_LAYER_SESSION: return &self->session_layer;
         case COLOR_LAYER_OVERRIDE: break;
@@ -518,6 +530,8 @@ static void
 color_layers_above(ColorProfile *self, ColorLayerType layer, ColorLayer *ans[3]) {
     unsigned n = 0;
     switch (layer) {
+        // The domain layer is left alone, it is configuration that is per window
+        case COLOR_LAYER_DOMAIN:
         case COLOR_LAYER_GLOBAL: ans[n++] = &self->window_layer;  /* fallthrough */
         case COLOR_LAYER_WINDOW: ans[n++] = &self->session_layer; /* fallthrough */
         case COLOR_LAYER_SESSION:
@@ -776,23 +790,23 @@ as_dict(ColorProfile *self, PyObject *args UNUSED) {
     RAII_PyObject(ans, PyDict_New());
     if (ans == NULL) return NULL;
     if (!colortable_colors_into_dict(self, 0, arraysz(self->color_table), ans)) return NULL;
-#define D(attr, name)                                                                                                      \
-    {                                                                                                                      \
-        if (self->overridden.attr.type != COLOR_NOT_SET || self->window_layer.dynamic_colors.attr.type != COLOR_NOT_SET || \
-            self->session_layer.dynamic_colors.attr.type != COLOR_NOT_SET) {                                               \
-            int ret;                                                                                                       \
-            PyObject *val;                                                                                                 \
-            DynamicColor c = colorprofile_to_color(self, self->overridden.attr, self->configured.attr);                    \
-            if (c.type == COLOR_IS_SPECIAL) {                                                                              \
-                val = Py_NewRef(Py_None);                                                                                  \
-            } else {                                                                                                       \
-                val = PyLong_FromUnsignedLong(c.rgb);                                                                      \
-            }                                                                                                              \
-            if (!val) { return NULL; }                                                                                     \
-            ret = PyDict_SetItemString(ans, #name, val);                                                                   \
-            Py_DECREF(val);                                                                                                \
-            if (ret != 0) { return NULL; }                                                                                 \
-        }                                                                                                                  \
+#define D(attr, name)                                                                                                                        \
+    {                                                                                                                                        \
+        if (self->overridden.attr.type != COLOR_NOT_SET || self->domain_layer.dynamic_colors.attr.type != COLOR_NOT_SET ||                   \
+            self->window_layer.dynamic_colors.attr.type != COLOR_NOT_SET || self->session_layer.dynamic_colors.attr.type != COLOR_NOT_SET) { \
+            int ret;                                                                                                                         \
+            PyObject *val;                                                                                                                   \
+            DynamicColor c = colorprofile_to_color(self, self->overridden.attr, self->configured.attr);                                      \
+            if (c.type == COLOR_IS_SPECIAL) {                                                                                                \
+                val = Py_NewRef(Py_None);                                                                                                    \
+            } else {                                                                                                                         \
+                val = PyLong_FromUnsignedLong(c.rgb);                                                                                        \
+            }                                                                                                                                \
+            if (!val) { return NULL; }                                                                                                       \
+            ret = PyDict_SetItemString(ans, #name, val);                                                                                     \
+            Py_DECREF(val);                                                                                                                  \
+            if (ret != 0) { return NULL; }                                                                                                   \
+        }                                                                                                                                    \
     }
     D(default_fg, foreground);
     D(default_bg, background);
@@ -803,12 +817,12 @@ as_dict(ColorProfile *self, PyObject *args UNUSED) {
     D(visual_bell_color, visual_bell_color);
 #undef D
     char key[32];
-#define D(which, dest, name)                                                                                                            \
-    if (self->overridden_mark_colors.which[i].type != COLOR_NOT_SET || self->window_layer.mark_colors.which[i].type != COLOR_NOT_SET || \
-        self->session_layer.mark_colors.which[i].type != COLOR_NOT_SET) {                                                               \
-        snprintf(key, sizeof(key), "mark%u_" name, i + 1);                                                                              \
-        RAII_PyObject(val, PyLong_FromUnsignedLong(self->dest[i]));                                                                     \
-        if (!val || PyDict_SetItemString(ans, key, val) != 0) return NULL;                                                              \
+#define D(which, dest, name)                                                                                                               \
+    if (self->overridden_mark_colors.which[i].type != COLOR_NOT_SET || self->domain_layer.mark_colors.which[i].type != COLOR_NOT_SET ||    \
+        self->window_layer.mark_colors.which[i].type != COLOR_NOT_SET || self->session_layer.mark_colors.which[i].type != COLOR_NOT_SET) { \
+        snprintf(key, sizeof(key), "mark%u_" name, i + 1);                                                                                 \
+        RAII_PyObject(val, PyLong_FromUnsignedLong(self->dest[i]));                                                                        \
+        if (!val || PyDict_SetItemString(ans, key, val) != 0) return NULL;                                                                 \
     }
     for (unsigned i = 0; i < MARK_MASK; i++) {
         D(bg, mark_backgrounds, "background");
@@ -1137,8 +1151,8 @@ reset_layer(ColorProfile *self, PyObject *which) {
         return NULL;
     }
     long layer = PyLong_AsLong(which);
-    if (layer != COLOR_LAYER_WINDOW && layer != COLOR_LAYER_SESSION) {
-        PyErr_Format(PyExc_ValueError, "Only the window and session color layers can be reset, not: %ld", layer);
+    if (layer != COLOR_LAYER_DOMAIN && layer != COLOR_LAYER_WINDOW && layer != COLOR_LAYER_SESSION) {
+        PyErr_Format(PyExc_ValueError, "Only the domain, window and session color layers can be reset, not: %ld", layer);
         return NULL;
     }
     zero_at_ptr(color_layer(self, layer));
@@ -1555,7 +1569,7 @@ radians_to_degrees(double radians) {
 }
 
 static void
-oklch_to_srgb(double l, double c, double h, double *r, double *g, double *b) {
+oklch_to_linear_srgb(double l, double c, double h, double rgb[3]) {
     // Convert OKLCH to OKLab
     const double h_rad = degrees_to_radians(h);
     const double a = c * cos(h_rad);
@@ -1570,36 +1584,21 @@ oklch_to_srgb(double l, double c, double h, double *r, double *g, double *b) {
     const double m_lin = m_ * m_ * m_;
     const double s_lin = s_ * s_ * s_;
 
-    const double r_lin = +4.0767416621 * l_lin - 3.3077115913 * m_lin + 0.2309699292 * s_lin;
-    const double g_lin = -1.2684380046 * l_lin + 2.6097574011 * m_lin - 0.3413193965 * s_lin;
-    const double b_lin = -0.0041960863 * l_lin - 0.7034186147 * m_lin + 1.7076147010 * s_lin;
-
-    *r = linear_to_srgb(clamp(r_lin));
-    *g = linear_to_srgb(clamp(g_lin));
-    *b = linear_to_srgb(clamp(b_lin));
+    rgb[0] = +4.0767416621 * l_lin - 3.3077115913 * m_lin + 0.2309699292 * s_lin;
+    rgb[1] = -1.2684380046 * l_lin + 2.6097574011 * m_lin - 0.3413193965 * s_lin;
+    rgb[2] = -0.0041960863 * l_lin - 0.7034186147 * m_lin + 1.7076147010 * s_lin;
 }
-
-static double
-srgb_to_linear(double c) {
-    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
-}
-
 
 static void
-srgb_to_oklab(double r, double g, double b, double *l, double *a, double *lb) {
-    // Convert sRGB to linear sRGB
-    const double r_lin = srgb_to_linear(r);
-    const double g_lin = srgb_to_linear(g);
-    const double b_lin = srgb_to_linear(b);
-
-    // Convert Linear sRGB to OKLab (inverse of oklch_to_srgb)
+linear_srgb_to_oklab(double r_lin, double g_lin, double b_lin, double *l, double *a, double *lb) {
+    // Convert Linear sRGB to OKLab (inverse of oklch_to_linear_srgb)
     const double l_lin = 0.4122214708 * r_lin + 0.5363325363 * g_lin + 0.0514459929 * b_lin;
     const double m_lin = 0.2119034982 * r_lin + 0.6806995451 * g_lin + 0.1073969566 * b_lin;
     const double s_lin = 0.0883024619 * r_lin + 0.2817188376 * g_lin + 0.6299787005 * b_lin;
 
-    const double l_ = l_lin != 0 ? copysign(pow(fabs(l_lin), 1. / 3.), l_lin) : 0;
-    const double m_ = m_lin != 0 ? copysign(pow(fabs(m_lin), 1. / 3.), m_lin) : 0;
-    const double s_ = s_lin != 0 ? copysign(pow(fabs(s_lin), 1. / 3.), s_lin) : 0;
+    const double l_ = cbrt(l_lin);
+    const double m_ = cbrt(m_lin);
+    const double s_ = cbrt(s_lin);
 
     // OKLab coordinates
     *l = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
@@ -1607,84 +1606,69 @@ srgb_to_oklab(double r, double g, double b, double *l, double *a, double *lb) {
     *lb = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
 }
 
+// Clip the linear sRGB color to the gamut, returning the deltaE OK between the
+// result and the OKLCH color
 static double
-distance(double x_l, double x_a, double x_b, double y_l, double y_a, double y_b) {
-    return sqrt((x_l - y_l) * (x_l - y_l) + (x_a - y_a) * (x_a - y_a) + (x_b - y_b) * (x_b - y_b));
+clip_to_gamut(const double rgb[3], double l, double c, double h, double clipped[3]) {
+    for (unsigned i = 0; i < 3; i++) clipped[i] = clamp(rgb[i]);
+    double cl, ca, cb;
+    linear_srgb_to_oklab(clipped[0], clipped[1], clipped[2], &cl, &ca, &cb);
+    const double h_rad = degrees_to_radians(h);
+    const double dl = cl - l, da = ca - c * cos(h_rad), db = cb - c * sin(h_rad);
+    return sqrt(dl * dl + da * da + db * db);
+}
+
+static bool
+in_gamut(const double rgb[3]) {
+    return 0. <= rgb[0] && rgb[0] <= 1. && 0. <= rgb[1] && rgb[1] <= 1. && 0. <= rgb[2] && rgb[2] <= 1.;
+}
+
+// The "Binary Search Gamut Mapping with Local MINDE" algorithm from CSS Color
+// Module Level 4. The result is in linear light sRGB.
+static void
+gamut_map_to_linear_srgb(double l, double c, double h, double rgb[3]) {
+    static const double JND = 0.02;       // Just Noticeable Difference in deltaE OK
+    static const double EPSILON = 0.0001; // Precision of the binary search
+    if (!isfinite(l) || !isfinite(c) || !isfinite(h) || l <= 0) {
+        rgb[0] = rgb[1] = rgb[2] = 0;
+        return;
+    }
+    if (l >= 1) {
+        rgb[0] = rgb[1] = rgb[2] = 1;
+        return;
+    }
+    double current[3];
+    oklch_to_linear_srgb(l, c, h, current);
+    if (in_gamut(current)) {
+        memcpy(rgb, current, sizeof(current));
+        return;
+    }
+    if (clip_to_gamut(current, l, c, h, rgb) < JND) return;
+    double min_chroma = 0, max_chroma = c;
+    bool min_in_gamut = true;
+    while (max_chroma - min_chroma > EPSILON) {
+        const double chroma = (min_chroma + max_chroma) * 0.5;
+        oklch_to_linear_srgb(l, chroma, h, current);
+        if (min_in_gamut && in_gamut(current)) {
+            min_chroma = chroma;
+            continue;
+        }
+        const double delta_e = clip_to_gamut(current, l, chroma, h, rgb);
+        if (delta_e < JND) {
+            if (JND - delta_e < EPSILON) return;
+            min_in_gamut = false;
+            min_chroma = chroma;
+        } else max_chroma = chroma;
+    }
 }
 
 static void
 oklch_to_srgb_gamut_map(double l, double c, double h, double *r, double *g, double *b) {
-    // Edge cases: pure black or white don't need gamut mapping
-    if (!isfinite(l) || !isfinite(c) || !isfinite(h) || l <= 0) {
-        *r = 0;
-        *g = 0;
-        *b = 0;
-        return;
-    }
-    if (l >= 1) {
-        *r = 1;
-        *g = 1;
-        *b = 1;
-        return;
-    }
-    // Constants from CSS Color Module Level 4
-    static const double JND = 0.02;               // Just Noticeable Difference threshold (2% in deltaEOK)
-    static const double MIN_CONVERGENCE = 0.0001; // Binary search precision (0.01% chroma)
-    static const double EPSILON = 0.00001;        // Small value for doubleing point comparisons
-
-    // If chroma is very small, color is essentially achromatic, and for a
-    // gray the linear light is the cube of the OKLab lightness
-    if (c < EPSILON) {
-        *r = linear_to_srgb(l * l * l);
-        *g = *r;
-        *b = *r;
-        return;
-    }
-    // Try the original color first
-    oklch_to_srgb(l, c, h, r, g, b);
-#define in_gamut(r, g, b) (0. <= r && r <= 1. && 0. <= g && g <= 1. && 0. <= b && b <= 1.)
-    if (in_gamut(*r, *g, *b)) return;
-    // Binary search for maximum in-gamut chroma
-    double low_chroma = 0, high_chroma = c, r_test, g_test, b_test, r_clipped, g_clipped, b_clipped;
-
-    // Convert original color to OKLab for deltaE calculations
-    while ((high_chroma - low_chroma) > MIN_CONVERGENCE) {
-        double mid_chroma = (high_chroma + low_chroma) * 0.5;
-        // Try this chroma value
-        oklch_to_srgb(l, mid_chroma, h, &r_test, &g_test, &b_test);
-        // Check if in gamut (before clipping)
-        if (in_gamut(r_test, g_test, b_test)) {
-            // In gamut - try higher chroma
-            low_chroma = mid_chroma;
-        } else {
-            // Out of gamut - clip and check deltaE
-            r_clipped = clamp(r_test);
-            g_clipped = clamp(g_test);
-            b_clipped = clamp(b_test);
-
-            // Convert both to OKLab for comparison
-            double l_test, a_test, lb_test, l_clipped, a_clipped, lb_clipped;
-            srgb_to_oklab(r_test, g_test, b_test, &l_test, &a_test, &lb_test);
-            srgb_to_oklab(r_clipped, g_clipped, b_clipped, &l_clipped, &a_clipped, &lb_clipped);
-
-            // Calculate perceptual difference
-            double de = distance(l_test, a_test, lb_test, l_clipped, a_clipped, lb_clipped);
-
-            if (de < JND) {
-                // Difference is imperceptible - accept this chroma
-                low_chroma = mid_chroma;
-            } else {
-                // Difference is noticeable - reduce chroma more
-                high_chroma = mid_chroma;
-            }
-        }
-    }
-    // Use the final chroma value and clip to ensure in-gamut
-    oklch_to_srgb(l, low_chroma, h, r, g, b);
-    *r = clamp(*r);
-    *g = clamp(*g);
-    *b = clamp(*b);
-#undef in_gamut
+    double rgb[3];
+    gamut_map_to_linear_srgb(l, c, h, rgb);
+    *r = linear_to_srgb(rgb[0]);
+    *g = linear_to_srgb(rgb[1]);
+    *b = linear_to_srgb(rgb[2]);
 }
 
 static double
@@ -1694,28 +1678,29 @@ f_inv(double t) {
 }
 
 
+// As in CSS, LAB colors are relative to the D50 white point
 static void
 lab_to_oklch(double l, double a, double b, double *okl, double *c, double *h) {
     const double y = (l + 16.) / 116.;
     const double x = a / 500. + y;
     const double z = y - b / 200.;
-    const double x_val = 0.95047 * f_inv(x);
-    const double y_val = f_inv(y);
-    const double z_val = 1.08883 * f_inv(z);
+    const double x_d50 = (0.3457 / 0.3585) * f_inv(x);
+    const double y_d50 = f_inv(y);
+    const double z_d50 = ((1. - 0.3457 - 0.3585) / 0.3585) * f_inv(z);
+
+    // Bradford chromatic adaptation to D65
+    const double x_val = +0.955473421488075 * x_d50 - 0.02309845494876471 * y_d50 + 0.06325924320057072 * z_d50;
+    const double y_val = -0.0283697093338637 * x_d50 + 1.0099953980813041 * y_d50 + 0.021041441191917323 * z_d50;
+    const double z_val = +0.012314014864481998 * x_d50 - 0.020507649298898964 * y_d50 + 1.330365926242124 * z_d50;
 
     // XYZ to Linear sRGB (don't clip here to preserve out-of-gamut info)
-    const double r_lin = +3.2404542 * x_val - 1.5371385 * y_val - 0.4985314 * z_val;
-    const double g_lin = -0.9692660 * x_val + 1.8760108 * y_val + 0.0415560 * z_val;
-    const double b_lin = +0.0556434 * x_val - 0.2040259 * y_val + 1.0572252 * z_val;
-
-    // Convert linear sRGB to sRGB gamma
-    const double r_srgb = r_lin >= 0 ? linear_to_srgb(r_lin) : 0;
-    const double g_srgb = g_lin >= 0 ? linear_to_srgb(g_lin) : 0;
-    const double b_srgb = b_lin >= 0 ? linear_to_srgb(b_lin) : 0;
+    const double r_lin = (12831. / 3959.) * x_val - (329. / 214.) * y_val - (1974. / 3959.) * z_val;
+    const double g_lin = -(851781. / 878810.) * x_val + (1648619. / 878810.) * y_val + (36519. / 878810.) * z_val;
+    const double b_lin = (705. / 12673.) * x_val - (2585. / 12673.) * y_val + (705. / 667.) * z_val;
 
     // Convert to OKLab
     double a_ok, b_ok;
-    srgb_to_oklab(r_srgb, g_srgb, b_srgb, okl, &a_ok, &b_ok);
+    linear_srgb_to_oklab(r_lin, g_lin, b_lin, okl, &a_ok, &b_ok);
     // Convert OKLab to OKLCH
     *c = sqrt(a_ok * a_ok + b_ok * b_ok);
     *h = fmod(radians_to_degrees(atan2(b_ok, a_ok)), 360.f);
@@ -1733,12 +1718,15 @@ parse_oklch(const char *spec, size_t len) {
     buf[len] = 0;
     double l, c, h;
     char *tok;
-#define p(buf, out) \
-    if (!(tok = strtok(buf, " ,")) || !parse_double_intensity(tok, &out, 100)) Py_RETURN_NONE;
-    p(buf, l);
-    p(NULL, c);
-    p(NULL, h);
+#define p(buf, out, percentage_divider) \
+    if (!(tok = strtok(buf, " ,")) || !parse_double_intensity(tok, &out, percentage_divider)) Py_RETURN_NONE;
+    // As in CSS, 100% is a lightness of 1 and a chroma of 0.4
+    p(buf, l, 100);
+    p(NULL, c, 100 / 0.4);
 #undef p
+    // The hue is an angle, it cannot be a percentage
+    if (!(tok = strtok(NULL, " ,")) || !parse_double(tok, &h)) Py_RETURN_NONE;
+    if (!isfinite(l) || !isfinite(c) || !isfinite(h)) Py_RETURN_NONE;
     // Clamp to reasonable ranges
     l = clamp(l);
     c = MAX(0.f, c);  // Chroma is unbounded but we don't clamp high end
@@ -1760,15 +1748,19 @@ parse_lab(const char *spec, size_t len) {
     buf[len] = 0;
     double l, a, b;
     char *tok;
-#define p(buf, out) \
-    if (!(tok = strtok(buf, " ,")) || !parse_double_intensity(tok, &out, 1)) Py_RETURN_NONE;
-    p(buf, l);
-    p(NULL, a);
-    p(NULL, b);
+#define p(buf, out, percentage_divider) \
+    if (!(tok = strtok(buf, " ,")) || !parse_double_intensity(tok, &out, percentage_divider)) Py_RETURN_NONE;
+    // As in CSS, 100% is a lightness of 100 and an a or b of 125
+    p(buf, l, 1);
+    p(NULL, a, 100. / 125);
+    p(NULL, b, 100. / 125);
 #undef p
-    // Clamp to reasonable ranges
+    if (!isfinite(l) || !isfinite(a) || !isfinite(b)) Py_RETURN_NONE;
+    // As in CSS, the darkest and lightest colors are black and white
+    if (l <= 0) return (PyObject *)alloc_color(0, 0, 0, 0);
+    if (l >= 100) return (PyObject *)alloc_color(255, 255, 255, 0);
     double okl, c, h, r, g, bb;
-    lab_to_oklch(MAX(0., MIN(l, 100.)), a, b, &okl, &c, &h);
+    lab_to_oklch(l, a, b, &okl, &c, &h);
     oklch_to_srgb_gamut_map(okl, c, h, &r, &g, &bb);
     return (PyObject *)alloc_color(as8bit(r), as8bit(g), as8bit(bb), 0);
 }
@@ -1798,6 +1790,10 @@ parse_color(PyTypeObject *type UNUSED, PyObject *pspec) {
     if (!lower_cased) return NULL;
     Py_ssize_t len;
     const char *spec = PyUnicode_AsUTF8AndSize(lower_cased, &len);
+    if (!spec) { // contains surrogates
+        PyErr_Clear();
+        Py_RETURN_NONE;
+    }
     spec = trim_view(spec, &len);
     if (len < 2) Py_RETURN_NONE;
     // Remove trailing comments
@@ -1907,6 +1903,7 @@ init_ColorProfile(PyObject *module) {
     if (!null_color_value || PyModule_AddObjectRef(module, "NULL_COLOR_VALUE", null_color_value) != 0) return 0;
     PyModule_AddIntMacro(module, COLOR_LAYER_OVERRIDE);
     PyModule_AddIntMacro(module, COLOR_LAYER_GLOBAL);
+    PyModule_AddIntMacro(module, COLOR_LAYER_DOMAIN);
     PyModule_AddIntMacro(module, COLOR_LAYER_WINDOW);
     PyModule_AddIntMacro(module, COLOR_LAYER_SESSION);
     return 1;

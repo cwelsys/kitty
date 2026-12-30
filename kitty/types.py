@@ -12,6 +12,10 @@ if TYPE_CHECKING:
     from kitty.fast_data_types import SingleKey
 
 
+class TooManyChildren(ValueError):
+    "There is no room for another window, see Boss.ensure_room_for_child()"
+
+
 class SingleInstanceData(TypedDict):
     cmd: str
     args: Sequence[str]
@@ -631,6 +635,11 @@ sentinel = sentinel_type()
 
 class AsyncResponse:
     pass
+
+
+class DataAccepted(AsyncResponse):
+    """A part of the data of a streamed command was accepted. There is no response to
+    it, only one to the last part."""
 
 
 class RunOnce[T]:

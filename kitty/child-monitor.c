@@ -94,6 +94,8 @@ typedef struct {
     // domain, fd is then a socket connected to the daemon.
     pid_t pid;
     int exit_status;
+    // Set when something was written to the child and it has not sent anything since, cleared by the I/O thread
+    atomic_bool reaction_expected;
 } Child;
 
 static const Child EMPTY_CHILD = {0};
@@ -163,6 +165,11 @@ set_maximum_wait(monotonic_t val) {
 // repaint_delay option.
 #define NO_RENDER_FRAMES_MIN_INTERVAL (10 * MONOTONIC_T_1e6)
 
+// How long to wait after a render frame for a GPU surface that is not ready before waiting for the next frame instead,
+// and how often to check if it is ready
+#define SURFACE_READY_MAX_WAIT (4 * MONOTONIC_T_1e6)
+#define SURFACE_READY_CHECK_INTERVAL (MONOTONIC_T_1e6 / 2)
+
 // The minimum time between redraws of an OS Window
 static monotonic_t
 min_render_interval(void) {
@@ -189,6 +196,37 @@ request_animation_frame(OSWindow *w) {
     if (USE_RENDER_FRAMES) w->tick_on_render_frame = true;
     else set_maximum_wait(animation_wakeup_floor());
 }
+
+#ifdef __APPLE__
+// How rendering is paced on macOS:
+// 1) Continuous rendering requests a render frame after every render and waits for it. glfw delivers it a while after the
+//    refresh, so that it has newer contents, unless frames take long to draw, see request_frame_render()
+// 2) Occasional renders do not request a frame, the next render happens immediately, or after waiting for the rest of the
+//    refresh period using a timer (pace_next_render)
+// 3) Rendering also waits while the GPU surface is not ready, for a short time and then for the next frame. This is also
+//    how the driver skips a refresh when frames wait for one another, see gpu/lag.h
+
+// Renders with at least this much time between them are occasional
+#define OCCASIONAL_RENDER_INTERVAL (40 * MONOTONIC_T_1e6)
+// The number of renders in quick succession that are paced with a timer before switching to render frames
+#define MAX_QUICK_RENDERS 3u
+// No render is occasional for this long after user activity
+#define USER_ACTIVITY_INTERVAL MONOTONIC_T_1e9
+// The refresh rate can change and only frames report it, so request one at least this often
+#define REFRESH_RATE_CHECK_INTERVAL MONOTONIC_T_1e9
+// Running the display link for a single frame wakes up the process several times so it is not used after renders like
+// cursor blinks, or output slower than the refresh rate, unless the user is active
+static bool
+is_occasional_render(OSWindow *w, monotonic_t now, monotonic_t previous_render_at) {
+    if (w->tick_on_render_frame || now - MAX(w->cursor_blink_zero_time, w->last_mouse_activity_at) < USER_ACTIVITY_INTERVAL) return false;
+    const monotonic_t gap = now - previous_render_at;
+    if (gap >= OCCASIONAL_RENDER_INTERVAL) return true;
+    const monotonic_t period = glfwCocoaGetFramePeriod(w->handle);
+    if (period <= 0 || now - w->last_render_frame_received_at >= REFRESH_RATE_CHECK_INTERVAL) return false;
+    if (gap >= period + period / 4) w->num_quick_renders = 0;
+    return w->num_quick_renders++ < MAX_QUICK_RENDERS;
+}
+#endif
 
 // Whether a render frame is requested after every render. On X11 frames are
 // requested only when needed, since a pending frame request interferes with
@@ -253,6 +291,15 @@ is_render_deferred_by_frame_pacing(OSWindow *w, monotonic_t now) {
         }
     }
     if (USE_RENDER_FRAMES) {
+        bool skip_refresh = false;
+        if (w->render_state != RENDER_FRAME_REQUESTED && !gpu_surface_is_ready(w->gpu_surface, &skip_refresh)) {
+            // The window system often finishes using a frame a moment after a refresh, otherwise skip this refresh
+            if (!skip_refresh && !is_thumbnail && now - w->last_render_frame_received_at < SURFACE_READY_MAX_WAIT) {
+                set_maximum_wait(SURFACE_READY_CHECK_INTERVAL);
+                return true;
+            }
+            request_frame_render(w);
+        }
         if (w->render_state == RENDER_FRAME_READY) return false;
 #ifndef __APPLE__
         if (RENDER_FRAMES_REQUESTED_LAZILY) {
@@ -281,10 +328,13 @@ is_render_deferred_by_frame_pacing(OSWindow *w, monotonic_t now) {
             // for hidden windows, see https://github.com/kovidgoyal/kitty/issues/10597
             if (w->render_state == RENDER_FRAME_NOT_REQUESTED) request_frame_render(w);
             else (void)no_render_frame_received_recently(w, now, RENDER_FRAME_STALL_TIMEOUT);
-        } else if (w->render_state == RENDER_FRAME_NOT_REQUESTED) {
-            request_frame_render(w);
         } else {
-            // Only reached on macOS, as frames are requested lazily on X11. Here
+            // Only reached on macOS, as frames are requested lazily on X11
+            if (w->render_state == RENDER_FRAME_NOT_REQUESTED) {
+                const monotonic_t wait = w->pace_next_render ? w->last_rendered_at + glfwCocoaGetFramePeriod(w->handle) - now : 0;
+                if (wait > 0) set_maximum_wait(wait);
+                return wait > 0 && !is_thumbnail;
+            }
             // render_frame_requested_at is the time of the oldest unanswered request,
             // see request_frame_render()
             const monotonic_t stalled_at = w->render_frame_requested_at + RENDER_FRAME_STALL_TIMEOUT;
@@ -543,6 +593,15 @@ wakeup(ChildMonitor *self, PyObject *args UNUSED) {
 }
 
 static PyObject *
+num_of_free_child_slots(ChildMonitor *self, PyObject *args UNUSED) {
+#define num_of_free_child_slots_doc "num_of_free_child_slots() -> The number of times add_child() can be called before there are too many children"
+    children_mutex(lock);
+    size_t used = self->count + add_queue_count;
+    children_mutex(unlock);
+    return PyLong_FromSize_t(used < MAX_CHILDREN ? MAX_CHILDREN - used : 0);
+}
+
+static PyObject *
 add_child(ChildMonitor *self, PyObject *args) {
 #define add_child_doc "add_child(id, pid, fd, screen) -> Add a child. pid must be zero if the program is run by the daemon of a domain."
     children_mutex(lock);
@@ -565,7 +624,7 @@ add_child(ChildMonitor *self, PyObject *args) {
         Screen *screen = add_queue[add_queue_count].screen;
         reset_vt_parser(screen->vt_parser);
         screen_mutex(lock, write);
-        screen->write_buf_start = screen->write_buf_used = 0;
+        screen->write_buf_start = screen->write_buf_used = screen->write_buf_unlimited_end = 0;
         screen_mutex(unlock, write);
     }
     add_queue_count++;
@@ -575,17 +634,26 @@ add_child(ChildMonitor *self, PyObject *args) {
 }
 
 static const unsigned write_buf_limit = 100 * 1024 * 1024;
+#define MAX_DIRECT_WRITE 256u
+#define MAX_UNPARSED_TO_DELAY_RESPONSE 4096u
+
+static void
+compact_write_buf(Screen *screen) {
+    const size_t start = screen->write_buf_start;
+    if (!start) return;
+    memmove(screen->write_buf, screen->write_buf + start, screen->write_buf_used - start);
+    screen->write_buf_used -= start;
+    screen->write_buf_unlimited_end = screen->write_buf_unlimited_end > start ? screen->write_buf_unlimited_end - start : 0;
+    screen->write_buf_start = 0;
+}
 
 static bool
 ensure_write_buf_space(Screen *screen, size_t sz, size_t limit) {
     if (screen->write_buf_sz - screen->write_buf_used >= sz) return true;
     const size_t pending = screen->write_buf_used - screen->write_buf_start;
-    if (pending + sz > limit) return false;
-    if (screen->write_buf_start) {
-        memmove(screen->write_buf, screen->write_buf + screen->write_buf_start, pending);
-        screen->write_buf_start = 0;
-        screen->write_buf_used = pending;
-    }
+    const size_t unlimited = screen->write_buf_unlimited_end > screen->write_buf_start ? screen->write_buf_unlimited_end - screen->write_buf_start : 0;
+    if (pending - unlimited + sz > limit) return false;
+    compact_write_buf(screen);
     if (screen->write_buf_sz - pending < sz) {
         screen->write_buf_sz = pending + sz;
         screen->write_buf = PyMem_RawRealloc(screen->write_buf, screen->write_buf_sz);
@@ -595,16 +663,53 @@ ensure_write_buf_space(Screen *screen, size_t sz, size_t limit) {
 }
 
 // Must be called with the children mutex held
-static Screen *
-screen_of_child(ChildMonitor *self, id_type id) {
+static Child *
+child_with_id(ChildMonitor *self, id_type id) {
     for (size_t i = 0; i < self->count; i++) {
-        if (children[i].id == id) return children[i].screen;
+        if (children[i].id == id) return children + i;
     }
     // the I/O thread might not have noticed newly added children yet
     for (size_t i = 0; i < add_queue_count; i++) {
-        if (add_queue[i].id == id) return add_queue[i].screen;
+        if (add_queue[i].id == id) return add_queue + i;
     }
     return NULL;
+}
+
+static bool write_to_child(Child *child);
+// The screen whose input is being parsed and whether responses to it are to be written after that
+static Screen *screen_being_parsed = NULL;
+static bool responses_pending = false;
+
+// Must be called with the children and the write mutex held
+static void
+write_now(ChildMonitor *self, Child *child) {
+    // Waking the I/O thread delays key presses and responses, noticeably so when the CPU is busy
+    if (child->pid > 0 && child->screen->write_buf_used <= MAX_DIRECT_WRITE && write_to_child(child)) return;
+    wakeup_io_loop(self, false);
+}
+
+// Must be called with the children and the write mutex held
+static void
+write_soon(ChildMonitor *self, Child *child) {
+    // Responses to many queries are written together
+    if (child->screen == screen_being_parsed && vt_parser_unparsed_size(child->screen->vt_parser) <= MAX_UNPARSED_TO_DELAY_RESPONSE) responses_pending = true;
+    else if (global_state.parsing_input) wakeup_io_loop(self, false);
+    else write_now(self, child);
+}
+
+static void
+write_pending_responses(void) {
+    if (!responses_pending) return;
+    Screen *screen = screen_being_parsed;
+    responses_pending = false;
+    children_mutex(lock);
+    Child *child = child_with_id(the_monitor, screen->window_id);
+    if (child) {
+        screen_mutex(lock, write);
+        if (screen->write_buf_used) write_now(the_monitor, child);
+        screen_mutex(unlock, write);
+    }
+    children_mutex(unlock);
 }
 
 #define schedule_write_to_child_generic(id, num, va_start, get_next_arg, va_end, found, too_much_data) \
@@ -618,7 +723,8 @@ screen_of_child(ChildMonitor *self, id_type id) {
     }                                                                                                  \
     va_end(ap);                                                                                        \
     children_mutex(lock);                                                                              \
-    for (Screen *screen = screen_of_child(self, id); screen; screen = NULL) {                          \
+    for (Child *child = child_with_id(self, id); child; child = NULL) {                                \
+        Screen *screen = child->screen;                                                                \
         screen_mutex(lock, write);                                                                     \
         if (!ensure_write_buf_space(screen, sz, write_buf_limit)) {                                    \
             too_much_data = true;                                                                      \
@@ -638,7 +744,7 @@ screen_of_child(ChildMonitor *self, id_type id) {
             screen->write_buf = PyMem_RawRealloc(screen->write_buf, screen->write_buf_sz);             \
             if (screen->write_buf == NULL) { fatal("Out of memory."); }                                \
         }                                                                                              \
-        if (screen->write_buf_used) wakeup_io_loop(self, false);                                       \
+        if (screen->write_buf_used) write_soon(self, child);                                           \
         screen_mutex(unlock, write);                                                                   \
     }                                                                                                  \
     children_mutex(unlock);
@@ -650,7 +756,8 @@ schedule_write_to_child_if_possible(id_type id, const char *data, size_t sz, boo
     *found = false;
     *too_much_data = false;
     size_t limit = write_buf_limit > keep_space ? write_buf_limit - keep_space : 0;
-    for (Screen *screen = screen_of_child(self, id); screen; screen = NULL) {
+    for (Child *child = child_with_id(self, id); child; child = NULL) {
+        Screen *screen = child->screen;
         screen_mutex(lock, write);
         if (!ensure_write_buf_space(screen, sz, limit)) {
             *too_much_data = true;
@@ -665,10 +772,40 @@ schedule_write_to_child_if_possible(id_type id, const char *data, size_t sz, boo
             screen->write_buf = PyMem_RawRealloc(screen->write_buf, screen->write_buf_sz);
             if (screen->write_buf == NULL) { fatal("Out of memory."); }
         }
-        if (screen->write_buf_used) wakeup_io_loop(self, false);
+        if (screen->write_buf_used) write_soon(self, child);
         screen_mutex(unlock, write);
     }
     children_mutex(unlock);
+}
+
+// Queue a reply that can be larger than write_buf_limit, such as the contents of
+// the clipboard. It is queued all at once so that later replies cannot overtake
+// it and so that it is never truncated. Returns false, queuing nothing, if the
+// program has not yet read write_buf_limit bytes of what it was sent before.
+bool
+schedule_reply_to_child(id_type id, const struct iovec *parts, size_t num) {
+    ChildMonitor *self = the_monitor;
+    size_t sz = 0;
+    for (size_t i = 0; i < num; i++) sz += parts[i].iov_len;
+    bool queued = false;
+    children_mutex(lock);
+    Child *child = child_with_id(self, id);
+    if (child) {
+        Screen *screen = child->screen;
+        screen_mutex(lock, write);
+        if (screen->write_buf_used - screen->write_buf_start <= write_buf_limit && ensure_write_buf_space(screen, sz, SIZE_MAX)) {
+            for (size_t i = 0; i < num; i++) {
+                memcpy(screen->write_buf + screen->write_buf_used, parts[i].iov_base, parts[i].iov_len);
+                screen->write_buf_used += parts[i].iov_len;
+            }
+            screen->write_buf_unlimited_end = screen->write_buf_used;
+            queued = true;
+            if (screen->write_buf_used) wakeup_io_loop(self, false);
+        }
+        screen_mutex(unlock, write);
+    }
+    children_mutex(unlock);
+    return queued;
 }
 
 bool
@@ -738,6 +875,19 @@ needs_write(ChildMonitor UNUSED *self, PyObject *args) {
 }
 
 static PyObject *
+needs_write_reply(ChildMonitor UNUSED *self, PyObject *args) {
+#define needs_write_reply_doc \
+    "needs_write_reply(id, data) -> Queue a reply that can be larger than the write buffer limit. Returns False if nothing was queued."
+    unsigned long long id;
+    Py_buffer buf;
+    if (!PyArg_ParseTuple(args, "Ky*", &id, &buf)) return NULL;
+    const struct iovec part = {.iov_base = buf.buf, .iov_len = buf.len};
+    const bool queued = schedule_reply_to_child(id, &part, 1);
+    PyBuffer_Release(&buf);
+    return Py_NewRef(queued ? Py_True : Py_False);
+}
+
+static PyObject *
 shutdown_monitor(ChildMonitor *self, PyObject *a UNUSED) {
 #define shutdown_monitor_doc "shutdown_monitor() -> Shutdown the monitor loop."
     self->shutting_down = true;
@@ -767,8 +917,10 @@ static bool parse_input(ChildMonitor *self);
 static PyObject *
 parse_input_once(ChildMonitor *self, PyObject *a UNUSED) {
 #define parse_input_once_doc "parse_input_once() -> Call parse_input once. Returns True if any input was consumed."
-    if (parse_input(self)) { Py_RETURN_TRUE; }
-    Py_RETURN_FALSE;
+    global_state.parsing_input = true; // as in process_global_state()
+    const bool input_read = parse_input(self);
+    global_state.parsing_input = false;
+    return Py_NewRef(input_read ? Py_True : Py_False);
 }
 
 static void
@@ -781,7 +933,11 @@ do_parse(ChildMonitor *self, Screen *screen, monotonic_t now, bool flush) {
     ParseData pd = {.dump_callback = self->dump_callback, .now = now, .write_space_created = wakeup_io_loop_for_write_space, .write_space_created_data = self};
     const bool had_url_highlight = screen->url_ranges.count > 0;
     const MouseShape pointer_shape_before = screen_pointer_shape(screen);
+    pd.input_parsed = write_pending_responses;
+    screen_being_parsed = screen;
     self->parse_func(screen, &pd, flush);
+    write_pending_responses();
+    screen_being_parsed = NULL;
     // Apply pointer shape changes once per parse and only if the shape
     // actually changed, so that a program doing a pop followed by a push of
     // the same shape does not touch the OS pointer, which would restart
@@ -1283,6 +1439,14 @@ prepare_to_render_os_window(
             }
         }
     }
+    WindowRenderData *hints = &os_window->key_hint_render_data;
+    if (hints->screen && can_show_key_hints(os_window)) {
+        // Allocate only when needed and with the correct GPU context current.
+        if (hints->vao_idx < 0) hints->vao_idx = create_cell_vao();
+        zero_at_ptr(&hints->screen->cursor_render_info);
+        if (send_cell_data_to_gpu(hints->vao_idx, hints->screen, os_window)) needs_render = true;
+        os_window->needs_layers = os_window->needs_layers || screen_needs_rendering_in_layers(os_window, NULL, hints->screen);
+    }
     // The active window background is used for the blank areas around the
     // other windows, which a floating window, that draws its own, must not change
     if (tab->active_window < tab->num_windows && tab->windows[tab->active_window].float_z)
@@ -1385,6 +1549,10 @@ render_prepared_os_window(
     bool all_windows_have_same_bg,
     monotonic_t now) {
     Tab *tab = os_window->tabs + os_window->active_tab;
+#ifdef __APPLE__
+    const monotonic_t previous_render_at = os_window->last_rendered_at;
+    const bool skip_render_frame = USE_RENDER_FRAMES && is_occasional_render(os_window, now, previous_render_at);
+#endif
     setup_os_window_for_rendering(os_window, tab, NULL, true, now);
     BorderRects *br = &tab->border_rects;
 #define BORDER_ARGS active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window
@@ -1447,6 +1615,8 @@ render_prepared_os_window(
     if (!drew_base_rounded_borders) draw_rounded_borders(br, 0, br->num_base_rects, BORDER_ARGS, NULL);
     if (!drew_cursor_trail) draw_cursor_trail_if_needed(tab, active_window);
 #undef BORDER_ARGS
+    WindowRenderData *hints = &os_window->key_hint_render_data;
+    if (hints->screen && hints->vao_idx >= 0 && can_show_key_hints(os_window)) draw_cells(hints, os_window, true, true, false, NULL, NULL, now);
     setup_os_window_for_rendering(os_window, tab, active_window, false, now);
     if (global_state.thumbnail_callback.os_window == os_window->id) {
         const OSWindowRef ref = os_window_ref(os_window);
@@ -1467,6 +1637,11 @@ render_prepared_os_window(
             // Render the next frame even if the frame is never reported
             set_maximum_wait(MAX(0, lazy_render_frame_deadline(os_window) - monotonic()));
         } else os_window->render_state = RENDER_FRAME_NOT_REQUESTED;
+    } else
+#else
+    if (skip_render_frame) {
+        os_window->render_state = RENDER_FRAME_NOT_REQUESTED;
+        os_window->pace_next_render = now - previous_render_at < OCCASIONAL_RENDER_INTERVAL;
     } else
 #endif
         if (USE_RENDER_FRAMES || global_state.is_wayland) {
@@ -1510,7 +1685,7 @@ render_os_window(OSWindow *w, monotonic_t now, bool scan_for_animated_images, bo
         needs_render = true;
     }
     unsigned int active_window_id = 0, num_visible_windows = 0;
-    bool all_windows_have_same_bg;
+    bool all_windows_have_same_bg = true;
     color_type active_window_bg = 0;
     if (!w->fonts_data) {
         log_error("No fonts data found for window id: %llu", w->id);
@@ -1674,7 +1849,7 @@ monitor_pid(PyObject *self UNUSED, PyObject *args) {
 
 static void
 report_reaped_pids(void) {
-    static ReapedPID pids[64];
+    static ReapedPID pids[arraysz(reaped_pids)];
     size_t i = 0;
     children_mutex(lock);
     if (reaped_pids_count) {
@@ -1991,13 +2166,14 @@ process_pending_resizes(monotonic_t now) {
                 }
             } else {
                 monotonic_t debounce_time = OPT(resize_debounce_time).on_end;
-                // if more than one resize event has occurred, wait at least 0.2 secs
+                // if more than one resize event has occurred, wait for a pause
                 // before repainting, to avoid rapid transitions between the cells banner
                 // and the normal screen
-                if (now - w->live_resize.last_resize_event_at >= debounce_time) update_viewport = true;
+                const monotonic_t since = w->live_resize.num_of_resize_events == 1 ? w->viewport_resized_at : w->live_resize.last_resize_event_at;
+                if (now - since >= debounce_time) update_viewport = true;
                 else {
                     global_state.has_pending_resizes = true;
-                    set_maximum_wait(debounce_time - now + w->live_resize.last_resize_event_at);
+                    set_maximum_wait(debounce_time - now + since);
                 }
             }
             if (update_viewport) {
@@ -2071,6 +2247,13 @@ process_pending_closes(ChildMonitor *self) {
         }
     }
     global_state.has_pending_closes = false;
+    // Python code run while closing, such as watchers, can create new OS
+    // windows, which the loop above does not visit
+    if (global_state.quit_request != IMPERATIVE_CLOSE_REQUESTED) {
+        for (size_t w = 0; w < global_state.num_os_windows; w++) {
+            if (global_state.os_windows[w].close_request != IMPERATIVE_CLOSE_REQUESTED) has_open_windows = true;
+        }
+    }
 #ifdef __APPLE__
     if (!OPT(macos_quit_when_last_window_closed)) {
         if (!has_open_windows && global_state.quit_request != IMPERATIVE_CLOSE_REQUESTED) has_open_windows = true;
@@ -2186,6 +2369,7 @@ static void
 process_cocoa_pending_actions(void) {
     block_cocoa_actions_for_modal_popup();
     if (cocoa_pending_actions[PREFERENCES_WINDOW]) { call_boss(edit_config_file, NULL); }
+    if (cocoa_pending_actions[APPLICATION_REOPEN]) { call_boss(application_reopen, NULL); }
     if (cocoa_pending_actions[NEW_OS_WINDOW]) { call_boss(new_os_window, NULL); }
     if (cocoa_pending_actions[CLOSE_OS_WINDOW]) { call_boss(close_os_window, NULL); }
     if (cocoa_pending_actions[CLOSE_TAB]) { call_boss(close_tab, NULL); }
@@ -2263,7 +2447,9 @@ process_global_state(void *data) {
 
     monotonic_t now = monotonic();
     if (global_state.has_pending_resizes) process_pending_resizes(now);
+    global_state.parsing_input = true;
     parse_input(self);
+    global_state.parsing_input = false;
     render(now);
 #ifdef __APPLE__
     if (has_cocoa_pending_actions) {
@@ -2500,10 +2686,14 @@ print_text(const unsigned char *text, ssize_t sz) {
 #endif
 
 
-static void
-write_to_child(int fd, Screen *screen) {
+// Returns true if everything queued for the child was written. Must be called with the write mutex held.
+static bool
+write_to_child(Child *child) {
     ssize_t ret = 0;
-    screen_mutex(lock, write);
+    const int fd = child->fd;
+    Screen *screen = child->screen;
+    // Before writing as the reaction can arrive before write() returns
+    child->reaction_expected = true;
     while (screen->write_buf_start < screen->write_buf_used) {
         ret = write(fd, screen->write_buf + screen->write_buf_start, screen->write_buf_used - screen->write_buf_start);
 #ifdef KITTY_PRINT_BYTES_SENT_TO_CHILD
@@ -2529,14 +2719,20 @@ write_to_child(int fd, Screen *screen) {
 #endif
     }
     const size_t pending = screen->write_buf_used - screen->write_buf_start;
-    if (!pending) screen->write_buf_start = screen->write_buf_used = 0;
-    else if (screen->write_buf_start > pending) {
-        // compact lazily to keep large pastes linear
-        memmove(screen->write_buf, screen->write_buf + screen->write_buf_start, pending);
-        screen->write_buf_start = 0;
-        screen->write_buf_used = pending;
+    if (!pending) {
+        screen->write_buf_start = screen->write_buf_used = screen->write_buf_unlimited_end = 0;
+        // free the memory used by large replies and pastes
+        if (screen->write_buf_sz > BUFSIZ) {
+            screen->write_buf_sz = BUFSIZ;
+            screen->write_buf = PyMem_RawRealloc(screen->write_buf, screen->write_buf_sz);
+            if (screen->write_buf == NULL) { fatal("Out of memory."); }
+        }
     }
-    screen_mutex(unlock, write);
+    // compact lazily to keep large pastes linear
+    else if (screen->write_buf_start > pending)
+        compact_write_buf(screen);
+    if (pending) child->reaction_expected = false;
+    return !pending;
 }
 
 // Input that arrives within INPUT_WAKEUP_MIN_INTERVAL of the last wakeup for input
@@ -2662,6 +2858,11 @@ io_loop(void *data) {
             for (i = 0; i < self->count; i++) {
                 if (children_fds[EXTRA_FDS + i].revents & (POLLIN | POLLHUP)) {
                     child_data_received = true;
+                    if (children[i].reaction_expected) {
+                        // Such as the echo of a key press or the next query of a program so parse it without delay
+                        children[i].reaction_expected = false;
+                        last_input_wakeup_at = 0;
+                    }
                     has_more = read_bytes(children_fds[EXTRA_FDS + i].fd, children[i].screen, &bytes_since_input_wakeup);
                     if (!has_more) {
                         // child is dead. The next iteration queues it and wakes the main thread.
@@ -2670,7 +2871,12 @@ io_loop(void *data) {
                         children_mutex(unlock);
                     }
                 }
-                if (children_fds[EXTRA_FDS + i].revents & POLLOUT) { write_to_child(children[i].fd, children[i].screen); }
+                if (children_fds[EXTRA_FDS + i].revents & POLLOUT) {
+                    screen = children[i].screen;
+                    screen_mutex(lock, write);
+                    write_to_child(children + i);
+                    screen_mutex(unlock, write);
+                }
                 if (children_fds[EXTRA_FDS + i].revents & POLLNVAL) {
                     // fd was closed
                     children_mutex(lock);
@@ -3337,9 +3543,10 @@ send_response_to_peer(id_type peer_id, const char *msg, size_t msg_sz, bool is_a
 
 // Boilerplate {{{
 static PyMethodDef methods[] = {
-    METHOD(add_child, METH_VARARGS) METHOD(inject_peer, METH_VARARGS) METHOD(fail_next_accepts, METH_O) METHOD(needs_write, METH_VARARGS)
-        METHOD(start, METH_NOARGS) METHOD(wakeup, METH_NOARGS) METHOD(shutdown_monitor, METH_NOARGS) METHOD(main_loop, METH_NOARGS)
-            METHOD(mark_for_close, METH_VARARGS) METHOD(resize_pty, METH_VARARGS) METHODB(handled_signals, METH_NOARGS),
+    METHOD(add_child, METH_VARARGS) METHOD(num_of_free_child_slots, METH_NOARGS) METHOD(inject_peer, METH_VARARGS) METHOD(fail_next_accepts, METH_O)
+        METHOD(needs_write, METH_VARARGS) METHOD(needs_write_reply, METH_VARARGS) METHOD(start, METH_NOARGS) METHOD(wakeup, METH_NOARGS)
+            METHOD(shutdown_monitor, METH_NOARGS) METHOD(main_loop, METH_NOARGS) METHOD(mark_for_close, METH_VARARGS) METHOD(resize_pty, METH_VARARGS)
+                METHODB(handled_signals, METH_NOARGS),
     METHOD(set_wakeup_fd, METH_VARARGS) METHOD(parse_input_once, METH_NOARGS){"set_iutf8_winid", (PyCFunction)pyset_iutf8, METH_VARARGS, ""},
     {NULL} /* Sentinel */
 };

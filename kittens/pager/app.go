@@ -17,6 +17,7 @@ import (
 	"github.com/kovidgoyal/kitty/tools/tui"
 	"github.com/kovidgoyal/kitty/tools/tui/graphics"
 	"github.com/kovidgoyal/kitty/tools/tui/loop"
+	"github.com/kovidgoyal/kitty/tools/tui/scrolling"
 	"github.com/kovidgoyal/kitty/tools/utils"
 )
 
@@ -24,6 +25,10 @@ var _ = fmt.Print
 
 // The number of rows of the window that are not the text, the status line
 const status_rows = 1
+
+// The first image id of the queries for support of zstd compression, a query
+// does not affect any image with the same id
+const zstd_query_id = 7891227
 
 // The shortest time between two draws while the input is read, so that reading
 // fast does not draw for every read
@@ -71,8 +76,14 @@ type app struct {
 	// Whether the screen is to be cleared before it is drawn
 	clear_pending bool
 	smooth        smooth_scroll
+	// Scrolls the text continuously, see auto_scroll.go
+	auto_scroller *scrolling.AutoScroller
+	// The part of a row continuous scrolling has not scrolled yet, when the
+	// terminal does not support smooth scrolling
+	auto_pending float64
 	// The images placed in the terminal, and the number of virtual placements sent, see images.go
 	images       images_state
+	zstd         graphics.ZstdSupport
 	virtual_sent int
 	// The token to read the data of the images the terminal has with, if
 	// it gave one, and the save that waits for it, if any, see save.go
@@ -243,6 +254,7 @@ func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool)
 	ans := &app{document: new_document(src, name, follow), lp: lp, conf: conf, term: loop_terminal{lp}, timers: lp, cursor_line: -1, follow_opt: follow, spinner: tui.NewSpinner("dots")}
 	ans.mouse = config.MouseShortcutTracker{Actions: conf.MouseShortcuts, Dispatch: ans.dispatch_mouse_action, Timers: lp}
 	ans.hover.x, ans.hover.y = -1, -1
+	ans.init_auto_scroll()
 	// the colors of the terminal are taken to be dark until it tells
 	ans.scrollbar.colors = &terminal_colors{}
 	colors := ans.colors_for(false)
@@ -623,9 +635,12 @@ func (self *app) dispatch_action(name, args string) (err error) {
 	if err = self.apply_input_changes(); err != nil {
 		return err
 	}
+	self.stop_auto_scroll_for(name)
 	// the count typed before the key, as in less, see app.count
 	count, has_count := self.take_count()
 	switch name {
+	case "auto_scroll":
+		return self.start_auto_scroll(args)
 	case "quit":
 		return self.quit()
 	case "scroll_by":
@@ -835,6 +850,9 @@ func (self *app) on_key_event(ev *loop.KeyEvent) error {
 		ev.Handled = true
 		return self.draw()
 	}
+	if handled, err := self.on_auto_scroll_key(ev); handled {
+		return err
+	}
 	// keys that are not commands drop the count, except the first keys of
 	// commands of more than one key, such as gg, and y in cursor mode
 	defer func() {
@@ -850,6 +868,10 @@ func (self *app) on_key_event(ev *loop.KeyEvent) error {
 	}
 	if ac := self.shortcut.Match(ev, shortcuts_of_mode(self.conf, "")); ac != nil {
 		ev.Handled = true
+		// holding the key down must not change the speed
+		if ac.Name == "auto_scroll" && ev.Type == loop.REPEAT {
+			return nil
+		}
 		if err := self.dispatch_action(ac.Name, ac.Args); err != nil || self.visual == nil {
 			return err
 		}

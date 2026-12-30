@@ -9,13 +9,15 @@ import stat
 import sys
 import tempfile
 import time
+import unittest
 from collections import namedtuple
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from unittest import mock
 
 from kittens.transfer.rsync import Differ, Hasher, Patcher, parse_ftc
 from kittens.transfer.utils import set_paths
-from kitty.constants import kitten_exe
+from kitty.constants import is_macos, kitten_exe
 from kitty.file_transmission import Action, Compression, FileTransmissionCommand, FileType, TransmissionType, ZlibDecompressor
 from kitty.file_transmission import TestFileTransmission as FileTransmission
 
@@ -536,6 +538,61 @@ class TestFileTransmission(BaseTest):
             received = b''.join(x['data'] for x in ft.test_responses)
             self.ae(received.decode('utf-8'), src)
 
+    def test_sending_large_files(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from kitty.file_transmission import FileTransmission
+        from kitty.utils import MAX_QUEUED_DATA
+
+        class Screen:
+            write_buf_used = 0
+
+            def send_escape_code_to_child(self, code, data):
+                self.write_buf_used += sum(map(len, data))
+                received.append(''.join(x if isinstance(x, str) else x.decode() for x in data))
+                return True
+
+        received, screen, timers = [], Screen(), []
+        src = os.path.join(self.tdir, 'src.bin')
+        data = os.urandom(3 * MAX_QUEUED_DATA)
+        with open(src, 'wb') as f:
+            f.write(data)
+        ft = FileTransmission(1)
+        ft.callback_after = lambda callback, timeout=0: timers.append(callback) or len(timers)
+        ft.start_send = lambda asd_id: ft.handle_receive_confirmation(True, asd_id)
+        boss = SimpleNamespace(window_id_map={1: SimpleNamespace(screen=screen)})
+        with patch('kitty.file_transmission.get_boss', lambda: boss):
+            ft.handle_serialized_command(serialized_cmd(action='receive', size=1))
+            ft.active_sends['test'].metadata_sent = True
+            received.clear()
+            for file_id in 'ab':
+                ft.handle_serialized_command(serialized_cmd(action='file', file_id=file_id, name=src))
+            self.assertTrue(timers)
+            while timers:
+                self.assertLess(screen.write_buf_used, MAX_QUEUED_DATA + 8192)
+                self.ae(len(timers), 1)
+                screen.write_buf_used = 0
+                timers.pop()(None)
+            files = {'a': b'', 'b': b''}
+            for x in received:
+                cmd = FileTransmissionCommand.deserialize(x.partition(';')[2])
+                files[cmd.file_id] += cmd.data
+            self.assertTrue(files == {'a': data, 'b': data})
+            # an error while sending the rest of a file
+            ft.handle_serialized_command(serialized_cmd(action='file', file_id='c', name=src))
+            ft.active_sends['test'].next_chunk = Mock(side_effect=OSError)
+            timers.pop()(None)
+            self.assertFalse(ft.active_sends)
+            # signatures are not retried after the window is closed
+            ft.active_receives['r'] = Mock(signature_pending_chunks=[FileTransmissionCommand()])
+            screen.write_buf_used = 2 * MAX_QUEUED_DATA
+            ft.transmit_rsync_signature('r')
+            self.ae(len(timers), 1)
+            del boss.window_id_map[1]
+            timers.pop()(None)
+            self.assertFalse(timers)
+
     def test_check_bypass(self):
         import json
         from base64 import b85encode
@@ -559,8 +616,15 @@ class TestFileTransmission(BaseTest):
                 {k: b85encode(v).decode() for k, v in {'pubkey': remote_key.public, 'iv': e.iv, 'tag': e.tag, 'encrypted': encrypted}.items()}
             )
 
-        with patch('kitty.file_transmission.get_boss', return_value=SimpleNamespace(encryption_key=kitty_key)):
-            self.assertTrue(check_bypass('secret', 'rid', kitty_1('rid', 'secret')))
+        # what is encrypted for the kitty that was connected to a domain earlier is not accepted
+        domains, window_id_map = SimpleNamespace(decryption_key_for=lambda w: w), {0: (kitty_key, 0), 1: (kitty_key, time_ns() + 10**12), 2: (remote_key, 0)}
+        with patch('kitty.file_transmission.get_boss', return_value=SimpleNamespace(domains=domains, window_id_map=window_id_map)):
+            for window_id in (1, 2):
+                self.assertFalse(check_bypass('secret', 'rid', kitty_1('rid', 'secret'), window_id))
+            bypass = kitty_1('rid', 'secret')
+            self.assertTrue(check_bypass('secret', 'rid', bypass))
+            with patch('kitty.file_transmission.log_error'):
+                self.assertFalse(check_bypass('secret', 'rid', bypass), 'a bypass was used twice')
             self.assertFalse(check_bypass('secret', 'rid', kitty_1('rid', 'wrong')))
             self.assertFalse(check_bypass('secret', 'rid', kitty_1('other', 'secret')))
             self.assertTrue(check_bypass('secret', 'rid', encode_bypass('rid', 'secret')))
@@ -823,6 +887,32 @@ class TestFileTransmission(BaseTest):
                         self.ae(stat.S_IMODE(target.stat().st_mode), 0o600)
                         self.ae(os.listdir(dest.parent), ['received'])
 
+    def test_transfer_receive_killed(self):
+        self.direction_receive = True
+        for args in ([], ['--transmit-deltas']):
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                with self.subTest(args=args, sig=sig):
+                    self.clean_tdir()
+                    src, dest_dir = Path(self.tdir) / 'source', Path(self.tdir) / 'dest'
+                    src.write_bytes(os.urandom(1024 * 1024))
+                    dest_dir.mkdir()
+                    expected = set()
+                    if args:
+                        (dest_dir / 'source').write_bytes(b'original' * 1024)
+                        expected = {'source'}
+                    with self.run_kitten([*args, str(src), str(dest_dir) + '/']) as pty, pty:
+                        end_time = time.monotonic() + 30
+                        while set(os.listdir(dest_dir)) == expected and time.monotonic() < end_time:
+                            pty.process_input_from_child(timeout=0.01)
+                        self.assertNotEqual(set(os.listdir(dest_dir)), expected)
+                        os.kill(pty.child_pid, sig)
+                        while pty.reap_child() is None and time.monotonic() < end_time + 10:
+                            # the terminal is closed a little before the kitten exits
+                            with suppress(OSError):
+                                pty.process_input_from_child(timeout=0.01)
+                        self.assertIsNotNone(pty.reap_child())
+                    self.ae(set(os.listdir(dest_dir)), expected)
+
     def test_transfer_receive_directories_only(self):
         self.direction_receive = True
         for confirm_paths in (False, True):
@@ -842,6 +932,48 @@ class TestFileTransmission(BaseTest):
                     pty.wait_till_child_exits(require_exit_code=0)
                     self.assertFalse(pty.fc.active_sends)
                 self.assertTrue((received / 'nested' / 'empty').is_dir())
+
+    def test_transfer_receive_source_removed(self):
+        self.direction_receive = True
+        src, dest = Path(self.tdir) / 'source', Path(self.tdir) / 'dest'
+        src.mkdir()
+        dest.mkdir()
+        for name in ('kept', 'removed'):
+            (src / name).write_bytes(b'new')
+            (dest / name).write_bytes(b'original')
+        with self.run_kitten(['--confirm-paths', str(src / 'kept'), str(src / 'removed'), str(dest) + '/']) as pty, pty:
+            pty.wait_till(lambda: 'to continue or' in pty.screen_contents())
+            (src / 'removed').unlink()
+            pty.write_to_child('y')
+            pty.wait_till_child_exits(require_exit_code=1)
+            # the screen wraps long lines
+            screen = pty.screen_contents().replace('\n', '')
+            self.assertIn('File not found', screen)
+            self.assertIn('only 1 of 2 files were received', screen)
+        self.ae((dest / 'kept').read_bytes(), b'new')
+        self.ae((dest / 'removed').read_bytes(), b'original')
+
+    def test_transfer_receive_no_requests_after_cancel(self):
+        self.direction_receive = True
+        src, dest = Path(self.tdir) / 'source', Path(self.tdir) / 'dest'
+        src.mkdir()
+        dest.mkdir()
+        names = [f'{i:03}' for i in range(1000)]
+        for name in names:
+            (src / name).write_bytes(b'data')
+        # writing the first file fails as its destination is a directory
+        (dest / names[0]).mkdir()
+        actions = []
+        original = FileTransmission.handle_serialized_command
+
+        def record(ft, data):
+            actions.append(FileTransmissionCommand.deserialize(data).action)
+            original(ft, data)
+
+        with mock.patch.object(FileTransmission, 'handle_serialized_command', record):
+            with self.run_kitten([*(str(src / n) for n in names), str(dest) + '/']) as pty, pty:
+                pty.wait_till_child_exits(require_exit_code=1)
+        self.ae(actions[actions.index(Action.cancel) + 1 :], [])
 
     def test_transfer_receive_readonly_directory(self):
         self.direction_receive = True
@@ -908,6 +1040,25 @@ class TestFileTransmission(BaseTest):
         # mirroring
         self.setup_dirs()
         self.mirror_test(self.kitty_home, self.kitten_home)
+
+    @unittest.skipIf(is_macos, 'File names must be valid UTF-8 on macOS')
+    def test_transfer_file_names_that_are_not_utf8(self):
+        name, target = b'a\xff', b'missing\xfe'
+        for self.direction_receive in (False, True):
+            with self.subTest(receive=self.direction_receive):
+                self.setup_dirs()
+                src_home, dest_home = (self.kitty_home, self.kitten_home) if self.direction_receive else (self.kitten_home, self.kitty_home)
+                src, dest = os.path.join(os.fsencode(src_home), b'src'), os.path.join(os.fsencode(dest_home), b'dest')
+                os.mkdir(src)
+                os.mkdir(dest)
+                with open(os.path.join(src, name), 'wb') as f:
+                    f.write(b'data')
+                os.symlink(target, os.path.join(src, b'sym'))
+                with self.run_kitten(['~/src', f'{os.fsdecode(dest)}/']) as pty, pty:
+                    pty.wait_till_child_exits(require_exit_code=0)
+                with open(os.path.join(dest, b'src', name), 'rb') as f:
+                    self.ae(f.read(), b'data')
+                self.ae(os.readlink(os.path.join(dest, b'src', b'sym')), target)
 
     def test_transfer_send_directories_only(self):
         for confirm_paths in (False, True):

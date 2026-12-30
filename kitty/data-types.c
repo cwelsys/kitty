@@ -19,6 +19,9 @@
 #include "base64.h"
 #include <sys/socket.h>
 #include <sys/types.h>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 #include "cleanup.h"
 #include "safe-wrappers.h"
@@ -526,7 +529,9 @@ expand_ansi_c_escapes(PyObject *self UNUSED, PyObject *src) {
                 w(ch);
             } break;
             case CONTROL_CHAR:
-                w(ch & 0x1f);
+                w(ch == '?' ? 0x7f : ch & 0x1f);
+                // as in bash, \c\\ is a single control character
+                if (ch == '\\' && idx < PyUnicode_GET_LENGTH(src) && PyUnicode_READ(kind, data, idx) == '\\') idx++;
                 state = NORMAL;
                 break;
             case HEX_DIGIT: {
@@ -840,7 +845,26 @@ set_uint_at_address(PyObject *self UNUSED, PyObject *const *args, Py_ssize_t nar
     Py_RETURN_NONE;
 }
 
+#if defined(__APPLE__) || defined(__FreeBSD__)
+static PyObject *
+read_sysctl(PyObject *self UNUSED, PyObject *name) {
+    if (!PyUnicode_Check(name)) {
+        PyErr_SetString(PyExc_TypeError, "name must be a string");
+        return NULL;
+    }
+    const char *n = PyUnicode_AsUTF8(name);
+    if (!n) return NULL;
+    char buf[256];
+    size_t sz = sizeof(buf);
+    if (sysctlbyname(n, buf, &sz, NULL, 0) != 0) return PyErr_SetFromErrno(PyExc_OSError);
+    return PyBytes_FromStringAndSize(buf, sz);
+}
+#endif
+
 static PyMethodDef module_methods[] = {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    METHODB(read_sysctl, METH_O),
+#endif
     METHODB(replace_c0_codes_except_nl_space_tab, METH_O),
     METHODB(read_file, METH_O),
     {"parse_cli_from_spec", parse_cli_from_python_spec, METH_VARARGS, ""},
@@ -929,6 +953,7 @@ extern bool init_kittens(PyObject *module);
 extern bool init_logging(PyObject *module);
 extern bool init_png_reader(PyObject *module);
 extern bool init_utmp(PyObject *module);
+extern bool init_strip_ansi(PyObject *module);
 extern bool init_loop_utils(PyObject *module);
 extern bool init_systemd_module(PyObject *module);
 extern bool init_mime_cache(PyObject *module);
@@ -1000,6 +1025,7 @@ PyInit_fast_data_types(void) {
     if (!init_font_select(m)) return NULL;
     if (!init_startup_timing(m)) return NULL;
     if (!init_utmp(m)) return NULL;
+    if (!init_strip_ansi(m)) return NULL;
     if (!init_loop_utils(m)) return NULL;
     if (!init_crypto_library(m)) return NULL;
     if (!init_systemd_module(m)) return NULL;

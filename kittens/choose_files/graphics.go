@@ -30,8 +30,11 @@ func (p placement) equal(o placement) bool {
 type GraphicsHandler struct {
 	running_in_tmux                     bool
 	image_id_counter, detection_file_id uint32
+	detection_verified_file_id          uint32
+	verified_files_supported            atomic.Bool
 	files_to_delete                     []string
 	files_supported                     atomic.Bool
+	zstd                                graphics.ZstdSupport
 	last_rendered_image                 struct {
 		p                         *ImagePreview
 		width, height             int
@@ -74,12 +77,19 @@ func (self *GraphicsHandler) Initialize(lp *loop.Loop) error {
 		tf, err := images.CreateTempInRAM()
 		if err == nil {
 			if _, err = tf.Write([]byte{1, 2, 3}); err == nil {
+				// before the t=t query, which removes the file
+				if payload, err := graphics.VerifiedFilePayload(tf.Name()); err == nil {
+					self.detection_verified_file_id = g(graphics.GRT_transmission_verified_file, string(payload))
+				}
 				self.detection_file_id = g(graphics.GRT_transmission_tempfile, tf.Name())
 				self.files_to_delete = append(self.files_to_delete, tf.Name())
 			}
 			tf.Close()
 		}
-
+		if err := self.zstd.WriteQueriesToLoop(lp, *self.new_graphics_command(), self.image_id_counter+1); err != nil {
+			return err
+		}
+		self.image_id_counter += graphics.NumOfZstdQueries
 	}
 	self.image_id_counter++
 	return nil
@@ -116,10 +126,17 @@ func (self *GraphicsHandler) ApplyPlacements(lp *loop.Loop) {
 }
 
 func (self *GraphicsHandler) HandleGraphicsCommand(gc *graphics.GraphicsCommand) error {
+	if self.zstd.HandleResponse(gc) {
+		return nil
+	}
 	switch gc.ImageId() {
 	case self.detection_file_id:
 		if gc.ResponseMessage() == "OK" {
 			self.files_supported.Store(true)
+		}
+	case self.detection_verified_file_id:
+		if gc.ResponseMessage() == "OK" {
+			self.verified_files_supported.Store(true)
 		}
 	}
 
@@ -181,9 +198,9 @@ func transmit_by_escape_code(lp *loop.Loop, frame []byte, gc *graphics.GraphicsC
 	}
 }
 
-func transmit_by_file(lp *loop.Loop, frame_path []byte, gc *graphics.GraphicsCommand) {
-	gc.SetTransmission(graphics.GRT_transmission_file)
-	_ = gc.WriteWithPayloadToLoop(lp, frame_path)
+func transmit_by_file(lp *loop.Loop, frame_path string, verified bool, gc *graphics.GraphicsCommand) {
+	payload := gc.SetFile(frame_path, verified)
+	_ = gc.WriteWithPayloadToLoop(lp, payload)
 }
 
 func (self *GraphicsHandler) transmit(lp *loop.Loop, img *images.ImageData, m *images.SerializableImageMetadata, cached_data map[string]string) {
@@ -202,6 +219,7 @@ func (self *GraphicsHandler) transmit(lp *loop.Loop, img *images.ImageData, m *i
 		gc := self.new_graphics_command()
 		gc.SetImageId(self.image_transmitted)
 		gc.SetDataWidth(uint64(frame.Width)).SetDataHeight(uint64(frame.Height))
+		gc.UseZstd = self.zstd.Supported()
 		gc.SetFormat(utils.IfElse(frame.Is_opaque, graphics.GRT_format_rgb, graphics.GRT_format_rgba))
 		switch frame_num {
 		case 0:
@@ -223,7 +241,7 @@ func (self *GraphicsHandler) transmit(lp *loop.Loop, img *images.ImageData, m *i
 			transmit_by_escape_code(lp, data, gc)
 		} else {
 			path := cached_data[IMAGE_DATA_PREFIX+strconv.Itoa(frame_num)]
-			transmit_by_file(lp, utils.UnsafeStringToBytes(path), gc)
+			transmit_by_file(lp, path, self.verified_files_supported.Load(), gc)
 		}
 		if is_animated {
 			switch frame_num {
@@ -281,7 +299,7 @@ func (self *GraphicsHandler) RenderImagePreview(h *Handler, p *ImagePreview, x, 
 	if self.last_rendered_image.p == p && self.last_rendered_image.width == width && self.last_rendered_image.height == height {
 		return
 	}
-	files_supported := self.files_supported.Load()
+	files_supported := self.files_supported.Load() || self.verified_files_supported.Load()
 
 	if p.custom_metadata.image.Width <= px_width && p.custom_metadata.image.Height <= px_height {
 		if files_supported {

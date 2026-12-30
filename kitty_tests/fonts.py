@@ -1637,6 +1637,12 @@ class Rendering(FontBaseTest):
         q = {(0, 30): 'a', (10, 10): 'b', (11, 11): 'b', (2, 2): 'c', (1, 1): 'c'}
         self.ae(coalesce_symbol_maps(q), {(0, 0): 'a', (1, 2): 'c', (3, 9): 'a', (10, 11): 'b', (12, 30): 'a'})
 
+        # The last rule cannot change any code point outside its own range.
+        q = {(1, 26): 'a', (7, 8): 'b', (1, 3): 'a'}
+        self.ae(coalesce_symbol_maps(q), {(1, 6): 'a', (7, 8): 'b', (9, 26): 'a'})
+        q = {(2, 7): 'a', (4, 5): 'b', (1, 6): 'c'}
+        self.ae(coalesce_symbol_maps(q), {(1, 6): 'c', (7, 7): 'a'})
+
 
 class LargeFontRendering(FontBaseTest):
     # With large cells and a small subscale, the scratch area used to render into a smaller
@@ -1659,6 +1665,28 @@ class LargeFontRendering(FontBaseTest):
         self.assertLess(test_canvas_size(), 3 * image_size)
         sprites = (self.sprites[sprite_idx_to_pos(line.sprite_at(x), setup_for_testing.xnum, setup_for_testing.ynum)] for x in range(n))
         self.assertTrue(any(any(sprite) for sprite in sprites), 'the group was not rendered')
+
+
+class PrivateUseRendering(FontBaseTest):
+    # scaled to the cell height of the main face, this glyph spans the space after it
+    pua = '\ue0a0'
+    symbol_map = {(ord(pua), ord(pua)): 'FiraCode-Medium.otf'}
+    font_name = 'CascadiaCode-Regular.otf'
+
+    def test_wide_space_after_private_use_char(self):
+        def sprites(space):
+            s = self.create_screen(cols=10, lines=1, scrollback=0)
+            parse_bytes(s, f'{self.pua}{space}ab'.encode())
+            line = s.line(0)
+            test_render_line(line)
+            return [line.sprite_at(x) for x in range(s.columns)]
+
+        narrow = sprites('\x1b]66;w=1; \a')
+        self.assertTrue(narrow[1])
+        for width in (2, 3):
+            wide = sprites(f'\x1b]66;w={width}; \a')
+            self.ae(wide[1 + width : 3 + width], narrow[2:4])
+            self.assertFalse(any(wide[1 : 1 + width]))
 
 
 class BidiRenderingBase(FontBaseTest):

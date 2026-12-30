@@ -7,6 +7,7 @@
 
 #include "data-types.h"
 #include "unicodeobject.h"
+#include <structmember.h>
 #include "launcher/shlex.h"
 
 typedef struct {
@@ -26,9 +27,15 @@ new_shlex_object(PyTypeObject *type, PyObject *args, PyObject UNUSED *kwds) {
     if (self) {
         const char *src;
         Py_ssize_t sz;
-        int support_ansi_c_quoting;
-        if (!PyArg_ParseTuple(args, "s#|p", &src, &sz, &support_ansi_c_quoting)) return NULL;
-        if (!alloc_shlex_state(&self->state, src, sz, support_ansi_c_quoting != 0)) return PyErr_NoMemory();
+        int support_ansi_c_quoting = 0;
+        if (!PyArg_ParseTuple(args, "s#|p", &src, &sz, &support_ansi_c_quoting)) {
+            Py_DECREF(self);
+            return NULL;
+        }
+        if (!alloc_shlex_state(&self->state, src, sz, support_ansi_c_quoting != 0)) {
+            Py_DECREF(self);
+            return PyErr_NoMemory();
+        }
         self->src = PyTuple_GetItem(args, 0);
         self->data = PyUnicode_DATA(self->src);
         self->kind = PyUnicode_KIND(self->src);
@@ -41,6 +48,7 @@ static void
 dealloc(Shlex *self) {
     Py_CLEAR(self->src);
     dealloc_shlex_state(&self->state);
+    Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
 static size_t
@@ -96,6 +104,11 @@ static PyMethodDef methods[] = {
     {"next_word", (PyCFunction)next_word_with_position, METH_NOARGS, ""}, {NULL} /* Sentinel */
 };
 
+static PyMemberDef members[] = {
+    {"word_start", T_PYSSIZET, offsetof(Shlex, unicode_pos), READONLY, "Start of the word last read by next_word(), even if it was malformed"},
+    {NULL} /* Sentinel */
+};
+
 PyTypeObject Shlex_Type = {
     PyVarObject_HEAD_INIT(NULL, 0).tp_name = "fast_data_types.Shlex",
     .tp_basicsize = sizeof(Shlex),
@@ -106,6 +119,7 @@ PyTypeObject Shlex_Type = {
     .tp_new = new_shlex_object,
     .tp_iter = iter,
     .tp_methods = methods,
+    .tp_members = members,
 };
 
 INIT_TYPE(Shlex)

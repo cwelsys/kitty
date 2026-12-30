@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 class RemoveMarker(RemoteCommand):
     protocol_spec = __doc__ = """
     match/str: Which window to remove the marker from
-    self/bool: Boolean indicating whether to detach the window the command is run in
+    self/bool: Boolean indicating whether to remove the marker from the window the command is run in
     """
 
     short_desc = 'Remove the currently set marker, if any.'
@@ -22,7 +22,7 @@ class RemoveMarker(RemoteCommand):
         + """\n
 --self
 type=bool-set
-Apply marker to the window this command is run in, rather than the active window.
+Remove the marker from the window this command is run in, rather than the active window.
 """
     )
 

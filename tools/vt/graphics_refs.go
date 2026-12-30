@@ -1,6 +1,7 @@
 package vt
 
 import (
+	"cmp"
 	"math"
 	"slices"
 )
@@ -12,6 +13,10 @@ import (
 
 // The size of a cell in pixels, matches CellPixelSize
 type cell_pixel_size struct{ width, height uint32 }
+
+// What Screen.cell_pixel_size() returns when the size of a cell is not known, placements made then take the first size
+// that is known as the one they were placed with
+var unknown_cell_pixel_size = cell_pixel_size{1, 1}
 
 // The scrolling of the screen the images have to follow, matches ScrollData
 type scroll_data struct {
@@ -44,7 +49,7 @@ func (ref *image_ref) update_dest_rect(num_cols, num_rows uint32, cell cell_pixe
 	auto_cols, auto_rows := num_cols == 0, num_rows == 0
 	if auto_cols {
 		if auto_rows {
-			t := uint32(ref.src_width + float32(ref.cell_x_offset))
+			t := uint32(ref.src_width*ref.scale + float32(ref.cell_x_offset))
 			num_cols = t / cell.width
 			if t > num_cols*cell.width {
 				num_cols++
@@ -57,7 +62,7 @@ func (ref *image_ref) update_dest_rect(num_cols, num_rows uint32, cell cell_pixe
 	}
 	if auto_rows {
 		if auto_cols {
-			t := uint32(ref.src_height + float32(ref.cell_y_offset))
+			t := uint32(ref.src_height*ref.scale + float32(ref.cell_y_offset))
 			num_rows = t / cell.height
 			if t > num_rows*cell.height {
 				num_rows++
@@ -70,6 +75,43 @@ func (ref *image_ref) update_dest_rect(num_cols, num_rows uint32, cell cell_pixe
 	}
 	ref.effective_num_rows = num_rows
 	ref.effective_num_cols = num_cols
+}
+
+// The size in cells of a virtual placement. If its number of columns or rows is not set, they are computed so that the
+// image is as close as possible to its natural size, with the size of a cell when it was placed, as the program then
+// wrote the placeholder cells for that size. Matches virtual_placement_size()
+func (img *graphics_image) virtual_placement_size(ref *image_ref) (num_cols, num_rows uint32) {
+	cell := ref.placed.cell
+	if num_cols = ref.num_cols; num_cols == 0 {
+		num_cols = (img.width + cell.width - 1) / cell.width
+	}
+	if num_rows = ref.num_rows; num_rows == 0 {
+		num_rows = (img.height + cell.height - 1) / cell.height
+	}
+	return
+}
+
+// The size in cells to create a placement of the same size as ref with, with the current cell size. They are zero for
+// images drawn at their size in pixels. When the cell size changed after such an image was placed, its size need not be
+// a whole number of cells, so the larger dimension is rounded. Matches size_in_cells_to_place_at()
+func (img *graphics_image) size_in_cells_to_place_at(ref *image_ref, cell cell_pixel_size) (num_cols, num_rows uint32) {
+	num_cols, num_rows = ref.num_cols, ref.num_rows
+	if ref.placed.cell == cell {
+		return
+	}
+	if ref.is_virtual_ref {
+		return img.virtual_placement_size(ref)
+	}
+	if num_cols == 0 && num_rows == 0 && ref.scale != 1 {
+		w := (ref.src_width*ref.scale + float32(ref.cell_x_offset)) / float32(cell.width)
+		h := (ref.src_height*ref.scale + float32(ref.cell_y_offset)) / float32(cell.height)
+		if w >= h {
+			num_cols = max(1, uint32(math.Round(float64(w))))
+		} else {
+			num_rows = max(1, uint32(math.Round(float64(h))))
+		}
+	}
+	return
 }
 
 // Whether the ref is of an image drawn in a cell, as Unicode placeholders do
@@ -140,16 +182,20 @@ func (self *graphics_manager) handle_put_command(g *GraphicsCommand, c *Cursor, 
 			self.fail("ENOPARENT", "Put command refers to a parent image with id: %d that does not exist", g.Parent_id)
 			return g.Id
 		}
-		if len(parent.refs) == 0 {
-			self.fail("ENOPARENT", "Put command refers to a parent image with id: %d that has no placements", g.Parent_id)
-			return g.Id
-		}
-		parent_ref := parent.refs[0]
+		var parent_ref *image_ref
 		if g.Parent_placement_id != 0 {
 			if parent_ref = parent.ref_by_client_id(g.Parent_placement_id); parent_ref == nil {
 				self.fail("ENOPARENT", "Put command refers to a parent image placement with id: %d and placement id: %d that does not exist", g.Parent_id, g.Parent_placement_id)
 				return g.Id
 			}
+		} else {
+			// The oldest placement, but not one made from Unicode placeholders, as those are transient
+			idx := slices.IndexFunc(parent.refs, func(r *image_ref) bool { return !r.is_cell_image() })
+			if idx < 0 {
+				self.fail("ENOPARENT", "Put command refers to a parent image with id: %d that has no placements", g.Parent_id)
+				return g.Id
+			}
+			parent_ref = parent.refs[idx]
 		}
 		parent_id = parent.internal_id
 		parent_placement_id = parent_ref.internal_id
@@ -201,6 +247,10 @@ func (self *graphics_manager) handle_put_command(g *GraphicsCommand, c *Cursor, 
 	ref.cell_y_offset = min(g.Cell_y_offset, cell.height-1)
 	ref.num_cols = g.Num_cells
 	ref.num_rows = g.Num_lines
+	ref.moved_left_by = 0
+	ref.placed.cell = cell
+	ref.placed.x_offset, ref.placed.y_offset = ref.cell_x_offset, ref.cell_y_offset
+	ref.scale = 1
 	if img.client_id != 0 {
 		ref.client_id = g.Placement_id
 	}
@@ -311,7 +361,7 @@ func (ref *image_ref) src_pixels_per_screen_pixel(cell cell_pixel_size) float32 
 		dest_width_px := float32(ref.num_cols*cell.width) - float32(ref.cell_x_offset)
 		dest_height_px = dest_width_px * ref.src_height / ref.src_width
 	} else {
-		return 1 // rendered at native size
+		return 1 / ref.scale // rendered at native size
 	}
 	if dest_height_px > 0 {
 		return ref.src_height / dest_height_px
@@ -339,7 +389,7 @@ func (ref *image_ref) clip_to_rows(img *graphics_image, top, bottom int32, clip_
 		if ref.num_rows != 0 {
 			ref.num_rows -= clipped_rows
 		}
-		ref.cell_y_offset = 0
+		ref.cell_y_offset, ref.placed.y_offset = 0, 0
 		ref.update_src_rect(img)
 		ref.start_row += int32(clipped_rows)
 	}
@@ -415,22 +465,67 @@ func (self *graphics_manager) clear(all bool) {
 		if ref.is_virtual_ref {
 			return false
 		}
-		return all || ref.start_row+int32(ref.effective_num_rows) > 0
+		return all || self.is_on_or_below_screen_top(ref)
 	}
 	self.filter_refs(filter, true, false, false)
 }
 
-// The rows lost when the screen was resized, the placements move up with the rest of the content. Matches grman_resize()
-func (self *graphics_manager) resize(old_columns, columns, num_content_lines_before, num_content_lines_after uint) {
-	if columns == old_columns && num_content_lines_before > num_content_lines_after {
-		vertical_shrink_size := int32(num_content_lines_before - num_content_lines_after)
-		for _, img := range self.images {
-			for _, ref := range img.refs {
-				if ref.is_virtual_ref || ref.is_cell_image() {
-					continue
-				}
-				ref.start_row -= vertical_shrink_size
+// The positions of the placements, to be followed when the lines of the screen are rewrapped and passed to resize().
+// Matches grman_positions_for_resize()
+func (self *graphics_manager) positions_for_resize() (ans []tracked_position) {
+	for _, img := range self.images {
+		for _, ref := range img.refs {
+			if !ref.is_virtual_ref && !ref.is_cell_image() {
+				ans = append(ans, tracked_position{row: int64(ref.start_row), column: int64(ref.start_column) + int64(ref.moved_left_by), ref: ref})
 			}
+		}
+	}
+	slices.SortFunc(ans, func(a, b tracked_position) int {
+		return cmp.Or(cmp.Compare(a.row, b.row), cmp.Compare(a.column, b.column))
+	})
+	return
+}
+
+// Move the placements to positions, which are those from positions_for_resize() after the lines were rewrapped.
+// Matches grman_resize()
+func (self *graphics_manager) resize(positions []tracked_position, old_columns, num_history_lines uint) {
+	if len(positions) == 0 {
+		return
+	}
+	for _, p := range positions {
+		ref := p.ref
+		ref.keep_in_view = ref.parent.img == 0 && (ref.moved_left_by != 0 || int64(ref.start_column)+int64(ref.effective_num_cols) <= int64(old_columns))
+		ref.start_row = int32(max(math.MinInt32, min(p.row, math.MaxInt32)))
+		ref.start_column = int32(max(math.MinInt32, min(p.column, math.MaxInt32)))
+	}
+	self.modify_refs(func(ref *image_ref, _ *graphics_image) bool {
+		// Relative placements live as long as their parents
+		if ref.is_virtual_ref || ref.parent.img != 0 {
+			return false
+		}
+		return int64(ref.start_row)+int64(ref.effective_num_rows) <= -int64(num_history_lines)
+	})
+}
+
+// Images that were not cut off at the right edge of the screen before a resize, but now are, such as those that are
+// centered or right aligned, are moved left until they fit, if there is no text next to them. They move back when the
+// screen is wide enough again. Those already moved are kept in view even if there is now text next to them. rows_are_blank returns whether num_rows rows of the screen starting at first_row, which
+// is negative for the history, have no text. Matches grman_keep_images_in_view()
+func (self *graphics_manager) keep_images_in_view(columns uint, rows_are_blank func(first_row int32, num_rows uint32) bool) {
+	for _, img := range self.images {
+		for _, ref := range img.refs {
+			if !ref.keep_in_view {
+				continue
+			}
+			ref.keep_in_view = false
+			was_moved := ref.moved_left_by != 0
+			ref.moved_left_by = 0
+			excess := int64(ref.start_column) + int64(ref.effective_num_cols) - int64(columns)
+			if excess <= 0 || ref.start_column <= 0 || (!was_moved && !rows_are_blank(ref.start_row, ref.effective_num_rows)) {
+				continue
+			}
+			ref.moved_left_by = int32(min(excess, int64(ref.start_column)))
+			ref.start_column -= ref.moved_left_by
 		}
 	}
 }
@@ -439,14 +534,42 @@ func (self *graphics_manager) resize(old_columns, columns, num_content_lines_bef
 func (self *graphics_manager) rescale(cell cell_pixel_size) {
 	for _, img := range self.images {
 		for _, ref := range img.refs {
-			if ref.is_virtual_ref || ref.is_cell_image() {
+			if ref.is_cell_image() {
 				continue
 			}
-			ref.cell_x_offset = min(ref.cell_x_offset, cell.width-1)
-			ref.cell_y_offset = min(ref.cell_y_offset, cell.height-1)
+			if ref.placed.cell == unknown_cell_pixel_size {
+				ref.placed.cell = cell
+			}
+			if ref.is_virtual_ref {
+				continue
+			}
+			// Computed from the size of the cell the image was placed with, so that errors do not accumulate
+			pc := ref.placed.cell
+			ref.cell_x_offset = min(uint32(uint64(ref.placed.x_offset)*uint64(cell.width)/uint64(pc.width)), cell.width-1)
+			ref.cell_y_offset = min(uint32(uint64(ref.placed.y_offset)*uint64(cell.height)/uint64(pc.height)), cell.height-1)
+			ref.scale = min(float32(cell.width)/float32(pc.width), float32(cell.height)/float32(pc.height))
 			ref.update_dest_rect(ref.num_cols, ref.num_rows, cell)
 		}
 	}
+}
+
+// The cell the placement starts in, following its parents. Returns false if one of them is gone, for example, because
+// it was just deleted, the placement must then be deleted as well. Matches position_of_placement()
+func (self *graphics_manager) position_of_placement(ref *image_ref) (start_row, start_column int32, ok bool) {
+	if ref.parent.img != 0 {
+		row, column, has_virtual_ancestor, _, found := self.resolve_parent_offset(ref)
+		if found || !has_virtual_ancestor {
+			return row, column, found
+		}
+		// it is not displayed as there are no placeholders for its ancestor
+	}
+	return ref.start_row, ref.start_column, true
+}
+
+// Whether the placement is not entirely in the history, or its parent is gone
+func (self *graphics_manager) is_on_or_below_screen_top(ref *image_ref) bool {
+	row, _, ok := self.position_of_placement(ref)
+	return !ok || row+int32(ref.effective_num_rows) > 0
 }
 
 // The filters used to delete placements
@@ -479,17 +602,24 @@ func id_range_filter(g *GraphicsCommand) func(*graphics_image) bool {
 	}
 }
 
+// Whether the cell, which is 1 based, is one of the num cells from start. Matches contains_cell()
+func contains_cell(cell uint32, start int32, num uint32) bool {
+	return start <= int32(cell)-1 && int32(cell)-1 < int32(uint32(start)+num)
+}
+
 // The placements that cover the column x, which is 1 based. Matches x_filter_func()
-func x_filter(x uint32) delete_filter {
+func (self *graphics_manager) x_filter(x uint32) delete_filter {
 	return noncell_filter(func(ref *image_ref) bool {
-		return ref.start_column <= int32(x)-1 && int32(x)-1 < int32(uint32(ref.start_column)+ref.effective_num_cols)
+		_, column, ok := self.position_of_placement(ref)
+		return !ok || contains_cell(x, column, ref.effective_num_cols)
 	})
 }
 
 // Matches y_filter_func()
-func y_filter(y uint32) delete_filter {
+func (self *graphics_manager) y_filter(y uint32) delete_filter {
 	return noncell_filter(func(ref *image_ref) bool {
-		return ref.start_row <= int32(y)-1 && int32(y)-1 < int32(uint32(ref.start_row)+ref.effective_num_rows)
+		row, _, ok := self.position_of_placement(ref)
+		return !ok || contains_cell(y, row, ref.effective_num_rows)
 	})
 }
 
@@ -499,16 +629,16 @@ func z_filter(z int32) delete_filter {
 }
 
 // Matches point_filter_func()
-func point_filter(x, y uint32) delete_filter {
-	xf, yf := x_filter(x), y_filter(y)
-	return func(ref *image_ref, img *graphics_image) bool {
-		return xf(ref, img) && yf(ref, img)
-	}
+func (self *graphics_manager) point_filter(x, y uint32) delete_filter {
+	return noncell_filter(func(ref *image_ref) bool {
+		row, column, ok := self.position_of_placement(ref)
+		return !ok || contains_cell(x, column, ref.effective_num_cols) && contains_cell(y, row, ref.effective_num_rows)
+	})
 }
 
 // Matches point3d_filter_func()
-func point3d_filter(x, y uint32, z int32) delete_filter {
-	pf, zf := point_filter(x, y), z_filter(z)
+func (self *graphics_manager) point3d_filter(x, y uint32, z int32) delete_filter {
+	pf, zf := self.point_filter(x, y), z_filter(z)
 	return func(ref *image_ref, img *graphics_image) bool {
 		return zf(ref, img) && pf(ref, img)
 	}
@@ -552,24 +682,24 @@ func (self *graphics_manager) handle_delete_command(g *GraphicsCommand, c *Curso
 	}
 	switch action {
 	case 'a', 'A':
-		delete_refs(noncell_filter(func(ref *image_ref) bool { return ref.start_row+int32(ref.effective_num_rows) > 0 }), upper)
+		delete_refs(noncell_filter(self.is_on_or_below_screen_top), upper)
 	case 'i', 'I':
 		delete_refs(id_filter(g), upper)
 	case 'r', 'R':
 		in_range := id_range_filter(g)
 		delete_refs(func(_ *image_ref, img *graphics_image) bool { return in_range(img) }, upper)
 	case 'p', 'P':
-		delete_refs(point_filter(g.X_offset, g.Y_offset), upper)
+		delete_refs(self.point_filter(g.X_offset, g.Y_offset), upper)
 	case 'q', 'Q':
-		delete_refs(point3d_filter(g.X_offset, g.Y_offset, g.Z_index), upper)
+		delete_refs(self.point3d_filter(g.X_offset, g.Y_offset, g.Z_index), upper)
 	case 'x', 'X':
-		delete_refs(x_filter(g.X_offset), upper)
+		delete_refs(self.x_filter(g.X_offset), upper)
 	case 'y', 'Y':
-		delete_refs(y_filter(g.Y_offset), upper)
+		delete_refs(self.y_filter(g.Y_offset), upper)
 	case 'z', 'Z':
 		delete_refs(z_filter(g.Z_index), upper)
 	case 'c', 'C':
-		delete_refs(point_filter(uint32(c.X)+1, uint32(c.Y)+1), action == 'C')
+		delete_refs(self.point_filter(uint32(c.X)+1, uint32(c.Y)+1), action == 'C')
 	case 'n', 'N':
 		if img := self.img_by_client_number(g.Image_number); img != nil {
 			img.refs = slices.DeleteFunc(img.refs, func(ref *image_ref) bool { return g.Placement_id == 0 || g.Placement_id == ref.client_id })
@@ -613,6 +743,14 @@ func (self *graphics_manager) handle_query_during_load(g *GraphicsCommand, paylo
 func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte, c *Cursor, cell cell_pixel_size) (ret string, is_dirty bool) {
 	self.command_response = ""
 	self.is_dirty = false
+	if g.Handle_verb == 'F' {
+		// More of the data of a file, which must not become part of anything
+		// else, for example, when the command that started it failed
+		ld := &self.currently_loading
+		if ld.loading_for.image_id == 0 || ld.start_command.Handle_verb != 'f' || ld.start_command.Image_handle != g.Image_handle {
+			return "", false
+		}
+	}
 	if g.Id != 0 && g.Image_number != 0 {
 		self.fail("EINVAL", "Must not specify both image id and image number")
 		return self.finish_command_response(g, false), false
@@ -628,7 +766,16 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 	case 0, 't', 'T', 'q':
 		iid := g.Id
 		q_iid := iid
-		is_query := g.Action == 'q'
+		quiet := g.Quiet
+		// the later chunks of a query have neither its action nor its id
+		is_query_chunk := g.Action == 0 && self.currently_loading.loading_for.image_id != 0 && self.currently_loading.start_command.Action == 'q'
+		if is_query_chunk {
+			q_iid = self.currently_loading.query_id
+			if quiet == 0 {
+				quiet = self.currently_loading.start_command.Quiet
+			}
+		}
+		is_query := g.Action == 'q' || is_query_chunk
 		if is_query {
 			iid = 0
 			if q_iid == 0 {
@@ -646,15 +793,21 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 		}
 		image := self.handle_add_command(g, payload, iid, is_query, 0)
 		ld := &self.currently_loading
-		if ld.loading_for.image_id == 0 {
+		// the image of a query is needed until all its chunks arrive
+		is_loading := ld.loading_for.image_id != 0
+		if !is_loading {
 			self.free_load_data()
+		} else if is_query {
+			ld.query_id = q_iid
+		} else {
+			ld.query_id = 0
 		}
 		lg := &ld.start_command
 		if g.Quiet != 0 {
 			lg.Quiet = g.Quiet
 		}
 		if is_query {
-			ret = self.finish_command_response(&GraphicsCommand{Id: q_iid, Quiet: g.Quiet}, image != nil)
+			ret = self.finish_command_response(&GraphicsCommand{Id: q_iid, Quiet: quiet}, image != nil)
 		} else {
 			ret = self.finish_command_response(lg, image != nil)
 		}
@@ -666,7 +819,7 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 		if image != nil {
 			added_image_id = image.internal_id
 		}
-		if g.Action == 'q' {
+		if is_query && !is_loading {
 			self.remove_images(add_trim_predicate, 0)
 		}
 		if self.used_storage > self.storage_limit {
@@ -679,7 +832,8 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 		}
 		var img *graphics_image
 		switch {
-		case self.currently_loading.loading_for.image_id != 0:
+		// only the chunks that continue a transmission need not name the image
+		case g.Id == 0 && g.Image_number == 0:
 			img = self.img_by_internal_id(self.currently_loading.loading_for.image_id)
 		case g.Id != 0:
 			img = self.img_by_client_id(g.Id)
@@ -690,6 +844,7 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 			self.fail("ENOENT", "Animation command refers to non-existent image with id: %d and number: %d", g.Id, g.Image_number)
 			return self.finish_command_response(g, false), false
 		}
+		self.note_access(img)
 		ag := *g
 		if action == 'f' {
 			ag.Action = action
@@ -742,6 +897,7 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 			self.fail("ENOENT", "Animation command refers to non-existent image with id: %d and number: %d", g.Id, g.Image_number)
 			return self.finish_command_response(g, false), false
 		}
+		self.note_access(img)
 		self.handle_compose_command(g, img)
 		ret = self.finish_command_response(g, true)
 	case 'r':
@@ -750,6 +906,116 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 		self.report_error("Unknown graphics command action: %c", action)
 	}
 	return ret, self.is_dirty
+}
+
+func (self *graphics_manager) img_by_handle(handle uint64) *graphics_image {
+	if handle != 0 {
+		for _, img := range self.images {
+			if img.handle == handle {
+				return img
+			}
+		}
+	}
+	return nil
+}
+
+// Handle a private command, see grman_handle_private_command() for the verbs.
+// Returns whether anything on screen changed.
+func (self *graphics_manager) handle_private_command(g *GraphicsCommand, payload []byte) bool {
+	self.command_response = ""
+	self.is_dirty = false
+	if g.Handle_verb == 'n' || g.Handle_verb == 'u' {
+		var img *graphics_image
+		if g.Id != 0 {
+			img = self.img_by_client_id(g.Id)
+		}
+		if img != nil {
+			img.handle = g.Image_handle
+			if g.Handle_verb == 'u' {
+				self.remove_image_id(img)
+			}
+		}
+		return self.is_dirty
+	}
+	if g.Handle_verb == 'b' {
+		if (g.Action == 0 || g.Action == 't') && (g.Transmission_type == 0 || g.Transmission_type == 'd') &&
+			(g.Format == graphics_format_rgb || g.Format == graphics_format_rgba) && g.Compressed == 0 && g.More == 0 && g.Data_width != 0 && g.Data_height != 0 {
+			// apart from the transmissions of programs and of other private commands
+			saved := self.currently_loading
+			self.currently_loading = graphics_load_data{}
+			var blank_id uint64
+			if blank := self.handle_add_command(g, payload, g.Id, false, saved.loading_for.image_id); blank != nil {
+				blank_id = blank.internal_id
+			}
+			self.free_load_data()
+			self.currently_loading = saved
+			if self.used_storage > self.storage_limit {
+				self.apply_storage_quota(self.storage_limit, blank_id)
+			}
+		}
+		return self.is_dirty
+	}
+	img := self.img_by_handle(g.Image_handle)
+	switch {
+	case img == nil:
+	case g.Handle_verb == 'd':
+		img.handle = 0
+	case g.Handle_verb == 's':
+		if g.Transmission_type == 0 || g.Transmission_type == 'd' {
+			self.currently_loading, self.private_loading = self.private_loading, self.currently_loading
+			self.handle_replace_frame_command(g, img, payload)
+			if self.currently_loading.loading_for.image_id == 0 {
+				self.free_load_data()
+			}
+			self.currently_loading, self.private_loading = self.private_loading, self.currently_loading
+		}
+	case g.Handle_verb != 'r' && g.Handle_verb != 'c':
+	case g.Action == 'a':
+		self.handle_animation_control_command(g, img)
+	case g.Action == 'f' && (g.Transmission_type == 0 || g.Transmission_type == 'd'):
+		is_private := g.Handle_verb == 'r'
+		if is_private {
+			self.currently_loading, self.private_loading = self.private_loading, self.currently_loading
+		}
+		ag := *g
+		ag.Handle_verb, ag.Image_handle = 0, 0
+		self.handle_animation_frame_load_command(&ag, img, payload)
+		if self.currently_loading.loading_for.image_id == 0 {
+			self.free_load_data()
+		}
+		if is_private {
+			self.currently_loading, self.private_loading = self.private_loading, self.currently_loading
+		}
+	}
+	return self.is_dirty
+}
+
+// The image becomes one that was transmitted without an id or number: no
+// command can refer to it, and it is freed once it has no placements. Matches
+// remove_image_id()
+func (self *graphics_manager) remove_image_id(img *graphics_image) {
+	// Unicode placeholders find their images by id
+	if slices.ContainsFunc(img.refs, func(ref *image_ref) bool { return ref.is_virtual_ref }) {
+		return
+	}
+	// the rest of an upload cannot refer to the image
+	if self.currently_loading.loading_for.image_id == img.internal_id {
+		self.free_load_data()
+	}
+	// those of virtual placements that are gone, which are no longer rendered
+	num := len(img.refs)
+	img.refs = slices.DeleteFunc(img.refs, (*image_ref).is_cell_image)
+	self.is_dirty = self.is_dirty || len(img.refs) != num
+	if len(img.refs) == 0 {
+		self.remove_image(img)
+		self.is_dirty = true
+		return
+	}
+	for _, ref := range img.refs {
+		ref.client_id = 0 // images without an id have no placement ids
+	}
+	delete(self.images_by_client_id, img.client_id)
+	img.client_id, img.client_number = 0, 0
 }
 
 // Remove the placements made with Unicode placeholders. Matches grman_remove_all_cell_images()

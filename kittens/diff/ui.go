@@ -84,6 +84,8 @@ type Handler struct {
 	// the screen lines of the diff after the ones displayed in the sticky
 	// header, indexed from zero.
 	scroller scrolling.Scroller
+	// Scrolls the diff continuously, see auto_scroll.go
+	auto_scroller *scrolling.AutoScroller
 	// line_starts[i] is the index of the first screen line of logical line i
 	line_starts      []int
 	num_screen_lines int
@@ -154,7 +156,7 @@ func set_terminal_colors(lp *loop.Loop) {
 	}
 }
 
-func (self *Handler) on_capabilities_received(tc loop.TerminalCapabilities) {
+func (self *Handler) on_capabilities_received(tc loop.TerminalCapabilities) error {
 	var use_dark_colors bool
 	prev := use_light_colors
 	switch conf.Color_scheme {
@@ -171,7 +173,11 @@ func (self *Handler) on_capabilities_received(tc loop.TerminalCapabilities) {
 	}
 	set_terminal_colors(self.lp)
 	self.terminal_capabilities_received = true
+	if self.diff_map != nil {
+		return self.handle_async_result(AsyncResult{rtype: DIFF, diff_map: self.diff_map})
+	}
 	self.draw_screen()
+	return nil
 }
 
 func (self *Handler) on_color_scheme_change(cp loop.ColorPreference) error {
@@ -191,6 +197,7 @@ func (self *Handler) on_color_scheme_change(cp loop.ColorPreference) error {
 func (self *Handler) initialize() {
 	self.rl = readline.New(self.lp, readline.RlInit{DontMarkPrompts: true, Prompt: "/"})
 	self.scroller = scrolling.Scroller{Id: diff_region_id, Capacity: diff_region_capacity, Paint: self.paint_row}
+	self.init_auto_scroll()
 	self.lp.OnEscapeCode = self.on_escape_code
 	self.lp.OnColorSchemeChange = self.on_color_scheme_change
 	image_collection = graphics.NewImageCollection()
@@ -337,14 +344,10 @@ func (self *Handler) handle_async_result(r AsyncResult) error {
 		self.highlight_all()
 		self.load_all_images()
 	case DIFF:
-		if !self.terminal_capabilities_received {
-			go func() {
-				self.async_results <- r
-				self.lp.WakeupMainThread()
-			}()
-			return nil
-		}
 		self.diff_map = r.diff_map
+		if !self.terminal_capabilities_received {
+			return nil // on_capabilities_received() handles it
+		}
 		self.calculate_statistics()
 		self.clear_mouse_selection()
 		err := self.render_diff()
@@ -470,12 +473,6 @@ func (self *Handler) line_for_pos(pos ScrollPos) int {
 // scroll_pos returns the position of the screen line in the first row of the scroll region
 func (self *Handler) scroll_pos() ScrollPos {
 	return self.pos_for_line(self.sticky_rows + self.scroller.FirstLine())
-}
-
-// max_scroll_pos returns the position of the screen line in the first row
-// of the scroll region when scrolled to the end
-func (self *Handler) max_scroll_pos() ScrollPos {
-	return self.pos_for_line(self.sticky_rows + self.scroller.MaxFirstLine())
 }
 
 // set_scroll_pos sets the position without scrolling, for use before drawing the screen
@@ -624,6 +621,9 @@ func (self *Handler) draw_status_line() {
 			counts = statusline_format(fmt.Sprintf("%d matches", self.current_search.Len()))
 		}
 		suffix := counts + "  " + sp
+		if s := self.auto_scroller.Status(); s != "" {
+			suffix = statusline_format(s) + "  " + suffix
+		}
 		prefix := statusline_format(":")
 		filler := strings.Repeat(" ", utils.Max(0, self.screen_size.columns-wcswidth.Stringwidth(prefix)-wcswidth.Stringwidth(suffix)))
 		self.lp.QueueWriteString(prefix + filler + suffix)
@@ -632,7 +632,9 @@ func (self *Handler) draw_status_line() {
 
 func (self *Handler) on_text(text string, a, b bool) error {
 	if self.inputting_command {
-		defer self.draw_status_line()
+		if !b { // pasted text is added only at the end of the paste
+			defer self.draw_status_line()
+		}
 		return self.rl.OnText(text, a, b)
 	}
 	if self.statusline_message != "" {
@@ -694,6 +696,9 @@ func (self *Handler) on_key_event(ev *loop.KeyEvent) error {
 		}
 		return nil
 	}
+	if self.on_auto_scroll_key(ev) {
+		return nil
+	}
 	if self.current_search != nil && ev.MatchesPressOrRepeat("esc") {
 		self.current_search = nil
 		self.draw_screen()
@@ -702,6 +707,10 @@ func (self *Handler) on_key_event(ev *loop.KeyEvent) error {
 	ac := self.shortcut_tracker.Match(ev, conf.KeyboardShortcuts)
 	if ac != nil {
 		ev.Handled = true
+		// holding the key down must not change the speed
+		if ac.Name == "auto_scroll" && ev.Type == loop.REPEAT {
+			return nil
+		}
 		return self.dispatch_action(ac.Name, ac.Args)
 	}
 	return nil
@@ -783,17 +792,16 @@ func (self *Handler) scroll_to_next_match(backwards, include_current_match bool)
 	if offset != 0 && self.logical_lines.IncrementScrollPosBy(&pos, offset) == 0 {
 		return false
 	}
-	max_pos := self.max_scroll_pos()
+	// A match can be below the last line that can be scrolled to the top.
+	// Search to the end of the diff and let the scroller limit the position.
 	for {
 		if self.current_search.Has(pos) {
-			self.scroll_to_pos(pos)
-			return true
+			return self.scroll_to_pos(pos) || include_current_match
 		}
-		if self.logical_lines.IncrementScrollPosBy(&pos, delta) == 0 || max_pos.Less(pos) {
-			break
+		if self.logical_lines.IncrementScrollPosBy(&pos, delta) == 0 {
+			return false
 		}
 	}
-	return false
 }
 
 func (self *Handler) change_context_count(val int) bool {
@@ -836,7 +844,15 @@ func parse_start_search_args(args string) (is_regex, is_backward bool) {
 }
 
 func (self *Handler) dispatch_action(name, args string) error {
+	// Moving in the diff, and typing a search, do not stop continuous scrolling
 	switch name {
+	case `auto_scroll`, `scroll_by`, `scroll_to`, `start_search`:
+	default:
+		self.stop_auto_scroll()
+	}
+	switch name {
+	case `auto_scroll`:
+		return self.start_auto_scroll(args)
 	case `quit`:
 		self.lp.Quit(0)
 	case `copy_to_clipboard`:

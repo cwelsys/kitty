@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -61,6 +62,9 @@ const (
 	oldest_daemon_state_format = 2
 )
 
+// That of the private commands in the state of screens, see WriteState()
+const restore_image_command_token = "restore"
+
 var supported_state_requirements = []string{}
 
 const (
@@ -90,15 +94,14 @@ type daemon_state struct {
 	// -1 when there is none
 	LockFd       int           `json:"lock_fd"`
 	IsRegistered bool          `json:"is_registered"`
-	Relays       []relay_state `json:"relays"`
 	Groups       []group_state `json:"groups"`
 	// The pids of programs that are ending, whose windows are gone
 	Orphans []int `json:"orphans"`
 }
 
-type relay_state struct {
-	Group  string `json:"group"`
+type rc_socket_state struct {
 	Fd     int    `json:"fd"`
+	Path   string `json:"path"`
 	Exists bool   `json:"exists"`
 }
 
@@ -106,6 +109,8 @@ type group_state struct {
 	Name    string         `json:"name"`
 	Layouts []Layout       `json:"layouts"`
 	Windows []window_state `json:"windows"`
+	// The key for KITTY_PUBLIC_KEY, which programs continue to use
+	RemoteControlKey []byte `json:"remote_control_key,omitempty"`
 }
 
 type window_state struct {
@@ -131,6 +136,8 @@ type window_state struct {
 	Broken bool   `json:"broken"`
 	// A client asked for the window to be closed
 	Killed bool `json:"killed"`
+	// The socket for remote control, if there is one
+	RemoteControl *rc_socket_state `json:"remote_control,omitempty"`
 }
 
 func create_unlinked_state_file() (*os.File, error) {
@@ -182,6 +189,7 @@ func (c *client) upgrade(args *UpgradeArgs) (any, error) {
 
 // Returns only if it fails. Must be called with the mutex held.
 func (d *daemon) replace(exe string) error {
+	rc_connections := slices.Collect(maps.Values(d.rc_connections))
 	defer d.pause()()
 	if d.stuck.num.Load() > 0 {
 		// running another executable waits for all threads
@@ -214,8 +222,15 @@ func (d *daemon) replace(exe string) error {
 	for c := range d.clients {
 		c.out.finish()
 	}
+	outputs := []*output{}
 	for c := range d.clients {
-		for !c.out.is_closed() && time.Now().Before(deadline) {
+		outputs = append(outputs, c.out)
+	}
+	for _, c := range rc_connections {
+		outputs = append(outputs, c.out) // finished by pause()
+	}
+	for _, o := range outputs {
+		for !o.is_closed() && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
 	}
@@ -281,6 +296,9 @@ func (d *daemon) pause() (resume func()) {
 	for _, s := range d.groups {
 		s.controller = nil
 	}
+	for _, c := range d.rc_connections {
+		c.lose_client(rc_error_kitty_disappeared)
+	}
 	for _, w := range windows {
 		w.pause_io()
 	}
@@ -291,10 +309,12 @@ func (d *daemon) pause() (resume func()) {
 	if d.listener.socket != nil {
 		sockets = append(sockets, d.listener.socket)
 	}
-	for _, r := range d.relays {
-		r.mu.Lock()
-		unlocks = append(unlocks, r.mu.Unlock)
-		sockets = append(sockets, r.socket)
+	for _, w := range windows {
+		if r := w.rc_socket; r != nil {
+			r.mu.Lock()
+			unlocks = append(unlocks, r.mu.Unlock)
+			sockets = append(sockets, r.socket)
+		}
 	}
 	for _, s := range sockets {
 		_ = s.SetDeadline(time.Now())
@@ -331,12 +351,12 @@ func (d *daemon) state() (ans *daemon_state, fds []int, err error) {
 	if l.lock != nil {
 		ans.LockFd = inherit(l.lock)
 	}
-	for name, r := range d.relays {
-		ans.Relays = append(ans.Relays, relay_state{Group: name, Fd: inherit(r.socket), Exists: same_file(r.path, r.info)})
-	}
 	saved := map[int]bool{}
 	for _, s := range d.groups {
 		ss := group_state{Name: s.name, Layouts: s.layouts}
+		if s.rc_keys != nil {
+			ss.RemoteControlKey = s.rc_keys.private
+		}
 		for _, w := range s.windows {
 			w.mu.Lock()
 			if !w.killed || !w.is_done() {
@@ -374,13 +394,16 @@ func (w *window) save(inherit func(syscall.Conn) int) window_state {
 		ans.Unwritten = slices.Clone(w.unwritten)
 		w.input_mutex.Unlock()
 	}
+	if r := w.rc_socket; r != nil {
+		ans.RemoteControl = &rc_socket_state{Fd: inherit(r.socket), Path: r.path, Exists: same_file(r.path, r.info)}
+	}
 	if w.stdin != nil && w.stdin.pipe != nil {
 		ans.StdinFd, ans.Stdin = inherit(w.stdin.pipe), w.stdin.data
 	}
 	if !w.broken {
 		w.use_screen(func() {
 			var b bytes.Buffer
-			b.WriteString(w.screen.WriteState())
+			b.WriteString(w.screen.WriteState(restore_image_command_token))
 			w.host.write_titles(&b)
 			b.Write(w.parser.Unfinished())
 			ans.Screen = b.Bytes()
@@ -423,7 +446,14 @@ func read_daemon_state(address Address, f *os.File) (*daemon_state, error) {
 func (d *daemon) restore(state *daemon_state) error {
 	d.upgrades = state.Upgrades
 	for _, ss := range state.Groups {
-		s := &group{name: ss.Name}
+		s := d.new_group(ss.Name)
+		if len(ss.RemoteControlKey) > 0 {
+			keys, err := rc_key_pair_from(ss.RemoteControlKey)
+			if err != nil {
+				return err
+			}
+			s.rc_keys = keys
+		}
 		uids := map[string]bool{}
 		for i := range ss.Windows {
 			w, err := d.restore_window(&ss.Windows[i])
@@ -442,6 +472,7 @@ func (d *daemon) restore(state *daemon_state) error {
 		}
 		if len(s.windows) > 0 {
 			d.groups[s.name] = s
+			d.had_windows = true
 		}
 	}
 	for _, pid := range state.Orphans {
@@ -459,7 +490,11 @@ func (d *daemon) restore_window(s *window_state) (*window, error) {
 	// nothing replies to what is restored
 	output := w.screen.Output
 	w.screen.Output = io.Discard
+	// only here, where all of it is from the daemon being replaced, apart from
+	// an unfinished escape code, which is not parsed until it ends
+	w.parser.ImageCommandToken = restore_image_command_token
 	w.parse(s.Screen)
+	w.parser.ImageCommandToken = ""
 	w.screen.Output = output
 	if w.broken && !s.Broken {
 		return nil, errors.New("The state of its screen could not be used")
@@ -508,12 +543,12 @@ func listener_from_fd(fd int, name string) (*net.UnixListener, error) {
 // use of, as otherwise all programs run from now on would inherit them
 func (state *daemon_state) close_unknown_fds() {
 	known := map[int]bool{state.SocketFd: true, state.LockFd: true}
-	for _, r := range state.Relays {
-		known[r.Fd] = true
-	}
 	for _, s := range state.Groups {
 		for _, w := range s.Windows {
 			known[w.MasterFd], known[w.StdinFd] = true, true
+			if w.RemoteControl != nil {
+				known[w.RemoteControl.Fd] = true
+			}
 		}
 	}
 	for _, fd := range state.Fds {
@@ -542,23 +577,6 @@ func (d *daemon) adopt(state *daemon_state) (err error) {
 	if d.listener, err = restore_listener(d.address, state); err != nil {
 		return err
 	}
-	for _, r := range state.Relays {
-		socket, err := listener_from_fd(r.Fd, "remote control")
-		if err != nil {
-			return err
-		}
-		if d.groups[r.Group] == nil {
-			_ = socket.Close()
-			continue
-		}
-		if relay, err := d.relay_for(r.Group, socket, r.Exists); err == nil {
-			d.relays[r.Group] = relay
-		} else {
-			// not worth ending all the programs for
-			d.log("Remote control over a socket is no longer available: %s", err)
-			_ = socket.Close()
-		}
-	}
 	for _, s := range state.Groups {
 		for _, ws := range s.Windows {
 			w, err := d.find_window(ws.Uid)
@@ -566,6 +584,12 @@ func (d *daemon) adopt(state *daemon_state) (err error) {
 				return err
 			}
 			w.master = files[ws.MasterFd] // nil if it has ended
+			if r := ws.RemoteControl; r != nil {
+				if err = w.adopt_rc_socket(r); err != nil {
+					// not worth ending all the programs for
+					d.log("Remote control over a socket is no longer available: %s", err)
+				}
+			}
 			if ws.StdinFd > -1 {
 				w.stdin = &stdin_writer{pipe: files[ws.StdinFd], data: ws.Stdin}
 			}
@@ -715,7 +739,7 @@ func run_upgrade(args []string) (rc int, err error) {
 			return 1, err
 		}
 		if a.is_remote() {
-			return 1, fmt.Errorf("The domain %s is on another computer, run this command there with the address: local:%s", a, a.Name)
+			return 1, fmt.Errorf("The domain %s is on another computer or in a container, run this command there with the address: local:%s", a, a.Name)
 		}
 		addresses = append(addresses, a)
 	}

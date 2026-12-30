@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/kovidgoyal/kitty/tools/utils"
 )
 
 func TestDesktopEntryParsing(t *testing.T) {
@@ -171,12 +173,15 @@ func TestDesktopEntryExec(t *testing.T) {
 	}
 	defer func() { _ = os.Chdir(cwd) }()
 	for q, expected := range map[string]Target{
-		"a:b.txt":                  {Path: odd},
-		"rel.txt":                  {Path: filepath.Join(tdir, "rel.txt")},
-		"file:///x%20y/z":          {Path: "/x y/z"},
-		"file://localhost/x":       {Path: "/x"},
-		"https://example.com/a":    {URL: "https://example.com/a"},
-		"mailto:someone@somewhere": {URL: "mailto:someone@somewhere"},
+		"a:b.txt":                              {Path: odd},
+		"rel.txt":                              {Path: filepath.Join(tdir, "rel.txt")},
+		"file:///x%20y/z":                      {Path: "/x y/z"},
+		"file://localhost/x":                   {Path: "/x"},
+		"file://" + utils.Hostname() + "/x":    {Path: "/x"},
+		"https://example.com/a":                {URL: "https://example.com/a"},
+		"file://localhost:80/x":                {Path: "/x"},
+		"file://" + utils.Hostname() + ":80/x": {Path: "/x"},
+		"mailto:someone@somewhere":             {URL: "mailto:someone@somewhere"},
 	} {
 		actual, err := NewTarget(q)
 		if err != nil {
@@ -186,7 +191,7 @@ func TestDesktopEntryExec(t *testing.T) {
 			t.Errorf("Incorrect target for %#v: %#v != %#v", q, expected, actual)
 		}
 	}
-	for _, q := range []string{"", "file://remote/x"} {
+	for _, q := range []string{"", "file://remote/x", "file://localhost", "file://" + utils.Hostname(), "file:x"} {
 		if _, err := NewTarget(q); err == nil {
 			t.Errorf("Creating target for %#v did not fail", q)
 		}
@@ -317,5 +322,22 @@ func TestAppDatabaseSymlinkedDir(t *testing.T) {
 	}
 	if db.AppByID("viewer.desktop") == nil {
 		t.Fatalf("Application in symlinked directory not found")
+	}
+}
+
+func TestMimeappsLongLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mimeapps.list")
+	if err := os.WriteFile(path, []byte("[Default Applications]\ntext/a="+strings.Repeat("a.desktop;", 10*1024)+"\ntext/b=b.desktop\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := parse_mimeapps_list(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(ans.defaults["text/a"]); n != 10*1024 {
+		t.Fatalf("Incorrect number of applications: %d", n)
+	}
+	if diff := cmp.Diff([]string{"b.desktop"}, ans.defaults["text/b"]); diff != "" {
+		t.Fatal(diff)
 	}
 }

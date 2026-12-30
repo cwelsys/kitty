@@ -6,23 +6,28 @@
 
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
+import tempfile
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import dataclass
 from enum import Enum, auto
-from functools import partial
+from functools import cached_property, partial
 from gettext import gettext as _
 from hashlib import sha256
-from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast
-from urllib.parse import unquote
+from itertools import count
+from typing import IO, TYPE_CHECKING, NamedTuple, TypedDict, cast
 from uuid import uuid4
 
 from .child import BaseChild, PreparedCommand, ProcessDesc
+from .colors import parse_color_scheme_variants
 from .config import atomic_save
-from .constants import cache_dir, clear_handled_signals, kitten_exe, str_version, version
+from .constants import appname, cache_dir, clear_handled_signals, config_dir, kitten_exe, str_version, version
 from .fast_data_types import (
+    COLOR_LAYER_DOMAIN,
     GLFW_FKEY_ENTER,
     GLFW_FKEY_KP_ENTER,
     GLFW_MOD_SHIFT,
@@ -30,24 +35,32 @@ from .fast_data_types import (
     ChildMonitor,
     Color,
     ColorProfile,
+    CryptoError,
+    EllipticCurveKey,
     KeyEvent,
     Screen,
     add_timer,
+    base64_decode,
     base64_encode,
     close_connection_to_domain,
     get_boss,
     get_options,
+    glfw_get_system_color_theme,
     is_modifier_key,
     monotonic,
+    patch_color_profiles,
     peer_uid,
     remove_timer,
     send_message_to_domain,
     systemd_move_pid_into_new_scope,
 )
 from .options.utils import parse_domain_address
-from .utils import color_as_int, log_error, shlex_split
+from .types import AsyncResponse, DataAccepted
+from .utils import color_as_int, log_error
 
 if TYPE_CHECKING:
+    from .boss import RCResponse
+    from .colors import ColorSchemeVariants
     from .domain_layout import Geometry
     from .tabs import TabManager
     from .window import Window
@@ -57,6 +70,7 @@ DEFAULT_GROUP = 'default'
 # The optional escape code protocols supported by this kitty that the daemon has
 # to know about, see TerminalInfo.Protocols in protocol.go
 SUPPORTED_PROTOCOLS: tuple[str, ...] = ()
+DOMAINS_CONF = 'domains.conf'
 START_TIMEOUT = 20.0  # seconds, longer than that of the kitten that starts the daemon
 MIN_RETRY_DELAY = 0.5
 MAX_RETRY_DELAY = 30.0
@@ -65,6 +79,10 @@ LAYOUT_SAVE_DELAY = 0.25  # seconds
 STATE_PARSE_TIME = 1.0  # seconds, an upper bound on how long parsing the state of the screen takes after attaching
 MAX_STATE_TRANSFER_TIME = 30.0  # seconds, how much longer it is assumed to take at most from another computer
 MAX_SCREEN_SIZE = 4096  # lines and columns, for read-only windows
+MAX_READ_ONLY_CELLS = 4 * 1024 * 1024  # in all the read-only windows of a domain
+MAX_UNANSWERED_REQUESTS = 4096
+# For windows restricted by passwords that are not known here. No password matches it.
+UNKNOWN_PASSWORDS: Mapping[str, Sequence[str]] = {'!': ()}
 FEATURE_LAYOUTS = 'layouts'
 FEATURE_READ_ONLY = 'read-only'
 # The code of errors because another kitty took control, which is also told to us with an event
@@ -88,6 +106,15 @@ Result = Mapping[str, JSONValue]
 Callback = Callable[[Result, DomainError | None], None]
 
 
+class ProgramSettings(TypedDict, total=False):
+    """The settings for programs from domains.conf and ssh.conf, see DomainProgramSettings in kittens/ssh"""
+
+    shell_integration: str
+    login_shell: str
+    cwd: str
+    env: list[dict[str, str | bool]]
+
+
 class ErrorMessage(TypedDict):
     code: str
     message: str
@@ -98,6 +125,17 @@ class Message(TypedDict, total=False):
     event: str
     error: ErrorMessage
     result: Result
+
+
+class RemoteControlCommand(TypedDict):
+    connection: int
+    uid: str
+    command: str
+
+
+class RemoteControlInfo(TypedDict):
+    private_key: str
+    controlled_since: int
 
 
 class RemoteProcess(TypedDict):
@@ -143,6 +181,33 @@ class QueuedRequest(NamedTuple):
     request_id: int
 
 
+class DecryptionKey(NamedTuple):
+    """For what a program encrypted with KITTY_PUBLIC_KEY"""
+
+    key: EllipticCurveKey
+    # In nanoseconds since the epoch. Anything encrypted earlier was for another
+    # kitty, so it is not known here if that has already used it.
+    not_before: int = 0
+
+
+@dataclass
+class RemoteControlPeer:
+    """A connection from a program to the socket the daemon has for remote control"""
+
+    peer_id: int
+    window_id: int
+    # How many commands are to be answered later
+    num_pending: int = 0
+    # Set while a command is being handled, to the later responses that were already received
+    early_responses: list[str] | None = None
+
+
+# These are negative so that they differ from the ids of the sockets of the child monitor
+remote_control_peer_ids = count(-1, -1)
+# Every character can need two in the message, see max_message_size in protocol.go
+MAX_REMOTE_CONTROL_RESPONSE = 30 * 1024 * 1024
+
+
 class DomainWindow(NamedTuple):
     """Which window of a domain to use, from a session file"""
 
@@ -160,13 +225,15 @@ def wait_status_from(exit_code: JSONValue) -> int:
     return (min(max(0, exit_code), 255) if isinstance(exit_code, int) else 0) << 8
 
 
-def terminal_info() -> TerminalInfo:
+def terminal_info(color_schemes: 'ColorSchemeVariants | None' = None) -> TerminalInfo:
     """What the daemon needs to answer queries while no kitty is attached"""
     from .terminfo import names, queryable_capability_values
     from .window import da1
 
     opts = get_options()
     cp = ColorProfile(opts)
+    if color_schemes and (spec := color_schemes.get(glfw_get_system_color_theme())):
+        patch_color_profiles(spec, None, (cp,), COLOR_LAYER_DOMAIN)
 
     def c(x: Color | None) -> int | None:
         return None if x is None else color_as_int(x)
@@ -192,16 +259,26 @@ def terminal_info() -> TerminalInfo:
 
 
 def address_of_domain(name_or_address: str) -> str:
-    return get_options().domain.get(name_or_address) or parse_domain_address(name_or_address)
+    if (address := get_options().domains_conf.aliases.get(name_or_address)) is not None:
+        return address
+    return parse_domain_address(name_or_address)
 
 
 def is_remote_domain(address: str) -> bool:
-    """Whether the domain is on another computer"""
-    return address.startswith('ssh:')
+    """Whether the domain is on another computer or in a container, which is treated as if it were one"""
+    return address.partition(':')[0] in ('ssh', 'podman', 'docker', 'distrobox', 'toolbox', 'k8s', 'incus', 'lxd', 'exec')
 
 
 def is_remote_domain_name(name_or_address: str) -> bool:
-    return bool(name_or_address) and is_remote_domain(get_options().domain.get(name_or_address, name_or_address))
+    if not name_or_address:
+        return False
+    return is_remote_domain(get_options().domains_conf.aliases.get(name_or_address, name_or_address))
+
+
+def is_remote_control_allowed_in(address: str) -> bool:
+    """Whether the user allows all windows in the domain to control kitty. Must be checked for every command, so that changes
+    of the configuration are effective immediately. Which of its names is used does not matter, as the programs are the same."""
+    return get_options().domains_conf.block_for(address).allow_remote_control
 
 
 # The domains on other computers in which programs were left running are
@@ -223,24 +300,97 @@ def forget_domain(address: str) -> None:
         os.unlink(path_for_remembering(address))
 
 
-def ssh_cmdline_for_domain(address: str) -> list[str]:
-    """How to run ssh for the computer the domain is on"""
-    url, _, options = address.partition(' ')
-    user, sep, host = url.removeprefix('ssh://').partition('/')[0].rpartition('@')
-    port = ''
-    if host.startswith('['):
-        host, _, port = host[1:].partition(']')
-        port = port.removeprefix(':')
-    else:
-        host, _, port = host.partition(':')
-    ans = ['ssh', *(shlex_split(options) if options else ())]
-    if port:
-        ans += ['-p', port]
-    return ans + ['--', f'{unquote(user)}{sep}{host}']
+# The windows allowed to use remote control with launch --allow-remote-control are
+# recorded on this computer, so that they still are when connecting to them again. What
+# the daemon says cannot be relied upon for this, as any program running as the same
+# user on its computer can change that. The daemon also chooses the uids, so they are
+# never used without the address or as the name of a file. There is a file for each
+# window, as several kitty instances can do this. When in doubt, the record is removed.
+# Also used by remote_control_grants() in list.go
+REMOTE_CONTROL_GRANT_SUFFIX = '.remote-control'
+
+
+def path_for_remote_control_grant(address: str, uid: str) -> str:
+    name = sha256(json.dumps([address, uid]).encode()).hexdigest()[:32]
+    return os.path.join(cache_dir(), 'domains', name + REMOTE_CONTROL_GRANT_SUFFIX)
+
+
+class RemoteControlGrant(NamedTuple):
+    address: str
+    uid: str
+    # What is allowed with each password, everything is allowed without one if there are none
+    passwords: dict[str, Sequence[str]]
+
+
+def parse_remote_control_grant(raw: bytes) -> RemoteControlGrant:
+    match json.loads(raw):
+        case {'address': str(address), 'uid': str(uid), 'passwords': dict(passwords)}:
+            pass
+        case _:
+            raise ValueError('the format is not correct')
+    parsed: dict[str, Sequence[str]] = {}
+    for pw, items in passwords.items():
+        # ignoring only a part of it could allow more than was intended
+        if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
+            raise ValueError('what the passwords allow is not correct')
+        parsed[pw] = tuple(items)
+    return RemoteControlGrant(address, uid, parsed)
+
+
+def read_remote_control_grant(path: str) -> RemoteControlGrant | None:
+    try:
+        with open(path, 'rb') as f:
+            return parse_remote_control_grant(f.read())
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as err:
+        log_error(f'Ignoring the unreadable file {path} with error: {err}')
+    return None
+
+
+def remote_control_grant_for(address: str, uid: str) -> RemoteControlGrant | None:
+    ans = read_remote_control_grant(path_for_remote_control_grant(address, uid))
+    return None if ans is None or (ans.address, ans.uid) != (address, uid) else ans
+
+
+def grant_remote_control(address: str, uid: str, passwords: Mapping[str, Sequence[str]] | None = None) -> bool:
+    """The passwords are not encrypted, just as in kitty.conf and session files. Only the user can read the file."""
+    grant = RemoteControlGrant(address, uid, {pw: tuple(items) for pw, items in (passwords or {}).items()})
+    if remote_control_grant_for(address, uid) == grant:
+        return True
+    path = path_for_remote_control_grant(address, uid)
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        atomic_save(json.dumps(grant._asdict()).encode(), path)
+    except OSError as err:
+        log_error(f'Failed to record that a window in the domain {address} can use remote control with error: {err}')
+        revoke_remote_control(address, uid)  # an older record could allow more
+        return False
+    return True
+
+
+def revoke_remote_control(address: str, uid: str) -> None:
+    try:
+        os.unlink(path_for_remote_control_grant(address, uid))
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        log_error(f'Failed to remove the record that a window in the domain {address} can use remote control with error: {err}')
+
+
+def windows_granted_remote_control(address: str) -> set[str]:
+    """The uids of the windows in the domain that are recorded"""
+    base = os.path.join(cache_dir(), 'domains')
+    try:
+        names = os.listdir(base)
+    except FileNotFoundError:
+        return set()
+    grants = (read_remote_control_grant(os.path.join(base, x)) for x in names if x.endswith(REMOTE_CONTROL_GRANT_SUFFIX))
+    return {g.uid for g in grants if g is not None and g.address == address}
 
 
 def names_of_domain(address: str) -> tuple[str, ...]:
-    return tuple(name for name, a in get_options().domain.items() if a == address)
+    return get_options().domains_conf.names_of(address)
 
 
 def display_name_of_domain(address: str) -> str:
@@ -258,6 +408,8 @@ class Connection:
     peer_id = 0
     # For the window in which the user logs in
     prompt_fd = -1
+    # Whether problems copying files have been shown
+    has_shown_problems = False
     # On the computer the daemon runs on, known once it has answered
     daemon_pid = 0
 
@@ -375,7 +527,7 @@ class LocalConnection(SocketConnection):
 
 
 class ConnectorConnection(SocketConnection):
-    """To a daemon on another computer, via a kitten that runs ssh"""
+    """To a daemon on another computer or in a container, via a kitten that runs ssh, podman, etc."""
 
     connector: 'subprocess.Popen[bytes] | None' = None
 
@@ -386,6 +538,7 @@ class ConnectorConnection(SocketConnection):
             cmd = [kitten_exe(), 'domain', 'connector', f'--control-fd={theirs.fileno()}', f'--prompt-fd={theirs_for_prompt.fileno()}']
             if not self.is_automatic:
                 cmd.append('--interactive')
+            cmd += [f'--domain-name={x}' for x in names_of_domain(domain.address)]
             cmd += ['--', domain.address]
             try:
                 self.connector = p = subprocess.Popen(
@@ -449,6 +602,10 @@ class Domain:
         self.warned_about_old_version = False
         # The layouts the daemon has from this kitty, by group and id
         self.sent_layouts: dict[tuple[str, str], str] = {}
+        # Those of the groups this kitty controls, see RemoteControlInfo in protocol.go
+        self.encryption_keys: dict[str, DecryptionKey] = {}
+        # The programs using remote control over a socket, by the id the daemon has for the connection
+        self.remote_control_peers: dict[int, RemoteControlPeer] = {}
 
     @property
     def peer_id(self) -> int:
@@ -538,8 +695,6 @@ class Domain:
         args = {
             'version': PROTOCOL_VERSION,
             'pid': os.getpid(),
-            # the daemon cannot connect to the sockets of this computer
-            'listen_on': '' if self.is_remote else get_boss().listening_on,
             'inline_images': self.is_remote,
             'client_id': self.client_id,
             'acknowledges_exits': True,
@@ -565,7 +720,11 @@ class Domain:
         if self.is_remote:
             self.warn_if_older(result)
             self.ended_uids.clear()
-            self.request('list', {}, self.on_list_of_programs)
+        # Another kitty can record windows that are created after the list is requested
+        granted = windows_granted_remote_control(self.address)
+        if self.is_remote or granted:
+            self.request('list', {}, partial(self.on_list_of_programs, granted))
+        if self.is_remote:
             for c in self.children:
                 c.on_connected()
         queue, self.queue = self.queue, []
@@ -588,6 +747,10 @@ class Domain:
         msg: Message = json.loads(data)
         if event := msg.get('event'):
             self.on_event(event, msg.get('result') or {})
+            if len(self.waiting) > MAX_UNANSWERED_REQUESTS:
+                # The daemon causes requests with events. One on another computer
+                # must not be able to cause all memory to be used by not answering them.
+                self.disconnect('The daemon does not respond to requests')
             return
         request_id = msg.get('id', 0)
         self.close_request_fd(request_id)
@@ -596,12 +759,37 @@ class Domain:
             callback(msg.get('result') or {}, None if e is None else DomainError(e['code'], e['message']))
         self.disconnect_if_unused()
 
+    def notify_problems(self, title: str, messages: Sequence[str]) -> None:
+        # they can be from another computer
+        shown = [''.join(c for c in m[:300] if c.isprintable()) for m in messages[:5]]
+        if len(messages) > len(shown):
+            shown.append(f'and {len(messages) - len(shown)} more')
+        for m in shown:
+            log_error(f'{title}: {self.address}: {m}')
+        get_boss().notification_manager.send_domain_problem_notification(title, self.address, '\n'.join(shown))
+
     def on_event(self, event: str, data: Result) -> None:
         if event == 'prompt':
             self.show_prompt()
             return
         if event == 'connect-failed':
             self.disconnect(cast(str, data['message']), NEEDS_USER if data.get('needs_user') else DISCONNECTED)
+            return
+        if event == 'copy-problems':
+            # The connector sends them before anything from the daemon, which
+            # must not be able to cause notifications
+            c = self.connection
+            if c is None or c.is_established or c.has_shown_problems:
+                return
+            if isinstance(messages := data.get('messages'), list):
+                c.has_shown_problems = True
+                self.notify_problems('Problems copying files to a domain', [str(x) for x in messages])
+            return
+        if event == 'remote-control':
+            self.on_remote_control_command(cast(RemoteControlCommand, data))
+            return
+        if event == 'remote-control-closed':
+            self.forget_remote_control_peer(cast(int, data['connection']))
             return
         if event == 'control-lost':
             self.sent_layouts.clear()
@@ -629,7 +817,7 @@ class Domain:
         if self.connection is not None:
             self.connection.close()
             self.connection = None
-        self.sent_layouts.clear()
+        self.forget_connection_state()
         self.queue = []
         request_fds, self.request_fds = self.request_fds, {}
         for fd in request_fds.values():
@@ -637,6 +825,12 @@ class Domain:
         waiting, self.waiting = self.waiting, {}
         for callback in waiting.values():
             callback({}, DomainError(code, reason))
+
+    def forget_connection_state(self) -> None:
+        """What is only for the connection that was just closed"""
+        self.sent_layouts.clear()
+        for x in tuple(self.remote_control_peers):
+            self.forget_remote_control_peer(x)
 
     def take_control(self, group: str) -> None:
         """Use the windows here that are used by another kitty"""
@@ -683,7 +877,7 @@ class Domain:
         # the daemon keeps running as long as it has clients
         if (c := self.connection) is not None and c.is_open and not self.children and not self.waiting and not self.users:
             self.connection = None
-            self.sent_layouts.clear()
+            self.forget_connection_state()
             c.close()
 
     def kill(self, uid: str) -> None:
@@ -708,11 +902,78 @@ class Domain:
         with self.without_user():
             self.request('kill', {'uid': uid, 'unless_controlled_elsewhere': True}, on_result)
 
+    # Remote control {{{
+    def on_control(self, group: str, result: Result) -> None:
+        """Called with the response to whatever caused this kitty to control the group"""
+        info = cast('RemoteControlInfo | None', result.get('remote_control'))
+        self.encryption_keys.pop(group, None)
+        if info is None:
+            return
+        try:
+            self.encryption_keys[group] = DecryptionKey(EllipticCurveKey(private_key=base64_decode(info['private_key'])), info['controlled_since'])
+        except (CryptoError, ValueError) as err:
+            log_error(f'Ignoring the invalid key from the daemon of the domain {self.address}: {err}')
+
+    def on_remote_control_command(self, data: RemoteControlCommand) -> None:
+        connection = data['connection']
+        boss = get_boss()
+        child = next((c for c in self.children if c.uid == data['uid'] and c.state is State.attached), None)
+        window = None if child is None else boss.window_id_map.get(child.window_id)
+        if window is None:
+            self.send_remote_control_message(connection, serialize_remote_control_response({'ok': False, 'error': 'The window was closed'}), handled=True)
+            return
+        peer = self.remote_control_peers.get(connection)
+        if peer is None:
+            peer = self.remote_control_peers[connection] = RemoteControlPeer(next(remote_control_peer_ids), window.id)
+        peer.early_responses = []
+        response: RCResponse
+        try:
+            response = boss._handle_remote_command(memoryview(data['command'].encode('utf-8', 'surrogatepass')), window, peer.peer_id)
+        except Exception as err:
+            log_error(f'Failed to handle a remote control command from the domain {self.address} with error: {err}')
+            response = {'ok': False, 'error': str(err)}
+        early_responses, peer.early_responses = peer.early_responses, None
+        pending = isinstance(response, AsyncResponse) and not isinstance(response, DataAccepted)
+        if pending:
+            peer.num_pending += 1
+        self.send_remote_control_message(connection, serialize_remote_control_response(response), handled=True, pending=pending)
+        for x in early_responses:
+            self.send_pending_remote_control_response(connection, peer, x)
+
+    def send_pending_remote_control_response(self, connection: int, peer: RemoteControlPeer, data: str) -> None:
+        if peer.early_responses is not None:
+            peer.early_responses.append(data)
+        elif peer.num_pending > 0:
+            peer.num_pending -= 1
+            self.send_remote_control_message(connection, data)
+
+    def send_remote_control_message(self, connection: int, data: str, handled: bool = False, pending: bool = False) -> None:
+        if self.is_connected:  # otherwise the daemon has already told the program
+            self.request('remote-control-response', {'connection': connection, 'data': data, 'handled': handled, 'pending': pending})
+
+    def forget_remote_control_peer(self, connection: int) -> None:
+        from .remote_control import abort_active_streams_from
+
+        if (peer := self.remote_control_peers.pop(connection, None)) is not None:
+            abort_active_streams_from(peer_id=peer.peer_id, window_id=peer.window_id)
+
+    def on_window_with_remote_control_destroyed(self, window_id: int) -> None:
+        error = serialize_remote_control_response({'ok': False, 'error': 'The window was closed'})
+        for connection, peer in tuple(self.remote_control_peers.items()):
+            if peer.window_id == window_id:
+                while peer.num_pending > 0 and peer.early_responses is None:
+                    self.send_pending_remote_control_response(connection, peer, error)
+
+    # }}}
+
     # Remembering the domain as long as there are programs in it {{{
-    def on_list_of_programs(self, result: Result, err: DomainError | None) -> None:
+    def on_list_of_programs(self, granted: set[str], result: Result, err: DomainError | None) -> None:
         if err is None:
             groups = cast(list[dict[str, list[dict[str, str]]]], result.get('groups') or [])
-            self.program_uids = {w['uid'] for s in groups for w in s['windows']} - self.ended_uids
+            uids = {w['uid'] for s in groups for w in s['windows']}
+            for uid in granted - uids:
+                revoke_remote_control(self.address, uid)
+            self.program_uids = uids - self.ended_uids
             self.update_remembered()
 
     def program_started(self, uid: str) -> None:
@@ -723,6 +984,7 @@ class Domain:
     def program_ended(self, uid: str) -> None:
         self.ended_uids.add(uid)
         self.program_uids.discard(uid)
+        revoke_remote_control(self.address, uid)
         self.update_remembered()
 
     def update_remembered(self) -> None:
@@ -751,16 +1013,167 @@ class Domain:
         self.request('set-layout', {'group': group, 'id': layout_id, 'layout': layout, 'uids': uids}, on_response)
 
 
+def serialize_remote_control_response(response: 'RCResponse') -> str:
+    from .remote_control import encode_response_for_peer
+
+    if response is None or isinstance(response, AsyncResponse):
+        return ''
+    ans = encode_response_for_peer(response).decode()
+    if len(ans) > MAX_REMOTE_CONTROL_RESPONSE:
+        ans = encode_response_for_peer({'ok': False, 'error': f'The response is too large to be sent to a domain: {len(ans)} bytes'}).decode()
+    return ans
+
+
+def limited_screen_size(size: 'WindowSize | None', num_cells_in_use: int = 0) -> tuple[int, int] | None:
+    """The lines and columns for a read-only window, None to use those that fit in it. A daemon
+    on another computer must not be able to cause all memory to be used."""
+    if size is None:
+        return None
+    lines, columns = (min(max(1, x), MAX_SCREEN_SIZE) for x in (size['lines'], size['columns']))
+    return None if lines * columns + num_cells_in_use > MAX_READ_ONLY_CELLS else (lines, columns)
+
+
 class Domains:
     def __init__(self) -> None:
         self.by_address: dict[str, Domain] = {}
         self.layout_timer = 0
+        # From domains.conf, by address. Empty while being read and for domains without any.
+        self.color_schemes: dict[str, ColorSchemeVariants] = {}
+        # Identifies the latest reading of them, by address
+        self.color_requests: dict[str, int] = {}
+        # The settings for programs from domains.conf and ssh.conf, by address
+        self.program_settings: dict[str, ProgramSettings] = {}
+        self.program_settings_requests: dict[str, int] = {}
+        # What to call once they have been read, by address
+        self.awaiting_program_settings: dict[str, list[Callable[[ProgramSettings], None]]] = {}
+
+    def with_program_settings(self, address: str, callback: Callable[['ProgramSettings'], None]) -> None:
+        """Call callback with the settings, immediately if they are already known"""
+        if (ans := self.program_settings.get(address)) is not None:
+            callback(ans)
+            return
+        waiting = self.awaiting_program_settings.setdefault(address, [])
+        waiting.append(callback)
+        if len(waiting) == 1:
+            self.read_program_settings(address)
+
+    def read_program_settings(self, address: str) -> None:
+        request = self.program_settings_requests[address] = self.program_settings_requests.get(address, 0) + 1
+
+        def done(output: bytes | None) -> None:
+            if request != self.program_settings_requests.get(address):
+                return
+            settings: ProgramSettings = {}
+            if output is not None:
+                try:
+                    settings = json.loads(output)
+                except ValueError as e:
+                    log_error(f'Invalid settings for the domain {address}: {e}')
+            self.program_settings[address] = settings
+            for callback in self.awaiting_program_settings.pop(address, ()):
+                callback(settings)
+
+        self.read_domains_conf('settings', address, done)
+
+    def colors_for(self, address: str) -> 'ColorSchemeVariants':
+        """The colors of the domain, if they are not known yet they are applied to its windows later"""
+        if (ans := self.color_schemes.get(address)) is None:
+            ans = self.color_schemes[address] = {}
+            self.read_colors(address)
+        return ans
+
+    def read_domains_conf(self, what: str, address: str, callback: Callable[[bytes | None], None]) -> None:
+        """Call callback with the output of kitten domain what, which is None if that failed and empty settings if there is nothing to read"""
+        files = [DOMAINS_CONF]
+        is_ssh = what == 'settings' and address.startswith('ssh:')
+        if is_ssh:
+            files.append('ssh.conf')
+        # must match LoadConfig() in tools/config. The options of ssh can have settings for the kitten.
+        dirs = (config_dir, f'/etc/xdg/{appname}')
+        if not (is_ssh and '--kitten' in address) and not any(os.path.exists(os.path.join(x, f)) for x in dirs for f in files):
+            callback(b'{}')
+            return
+        cmd = [kitten_exe(), 'domain', what, *(f'--domain-name={x}' for x in names_of_domain(address)), '--', address]
+        # Files rather than pipes, as these are only read after it exits, and it would
+        # block if its output did not fit in a pipe
+        out, errs = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=errs, preexec_fn=clear_handled_signals)
+        except OSError as err:
+            out.close()
+            errs.close()
+            log_error(f'Failed to run {cmd[0]} with error: {err}')
+            callback(None)
+            return
+        get_boss().monitor_pid(p.pid, partial(self.on_domains_conf_read, what, address, callback, p, out, errs))
+
+    def on_domains_conf_read(
+        self,
+        what: str,
+        address: str,
+        callback: Callable[[bytes | None], None],
+        p: 'subprocess.Popen[bytes]',
+        out: 'IO[bytes]',
+        errs: 'IO[bytes]',
+        wait_status: int,
+        err: Exception | None,
+    ) -> None:
+        p.returncode = os.waitstatus_to_exitcode(wait_status)  # it is already reaped
+        with out, errs:
+            out.seek(0)
+            errs.seek(0)
+            output, errors = out.read(), errs.read().decode('utf-8', 'replace').strip()
+        if errors:
+            log_error(errors)
+            if p.returncode != 0:
+                self.get(address).notify_problems(f'Failed to read the {what} of a domain', errors.splitlines()[-1:])
+        callback(output if p.returncode == 0 else None)
+
+    def read_colors(self, address: str) -> None:
+        # A kitten reads them, as it can load themes, which can need downloading them
+        request = self.color_requests[address] = self.color_requests.get(address, 0) + 1
+
+        def done(output: bytes | None) -> None:
+            if output is None or request != self.color_requests.get(address):
+                return
+            try:
+                colors = parse_color_scheme_variants(json.loads(output))
+            except ValueError as e:
+                log_error(f'Invalid colors for the domain {address}: {e}')
+                return
+            self.set_colors(address, colors)
+
+        self.read_domains_conf('colors', address, done)
+
+    def set_colors(self, address: str, colors: 'ColorSchemeVariants') -> None:
+        if self.color_schemes.get(address) == colors:
+            return
+        self.color_schemes[address] = colors
+        for w in get_boss().all_windows:
+            if w.color_domain == address:
+                w.apply_domain_colors()
+        self.send_terminal_info(address)
+
+    def send_terminal_info(self, address: str | None = None) -> None:
+        """Tell the daemons of the windows that are attached what the terminal is like"""
+        for domain in self.by_address.values():
+            if address is None or domain.address == address:
+                children = [c for c in domain.children if c.state is State.attached]
+                if children:
+                    t = terminal_info(self.color_schemes.get(domain.address))
+                    for c in children:
+                        domain.request('set-terminal', {'uid': c.uid, 'terminal': t})
 
     def get(self, address: str) -> Domain:
         ans = self.by_address.get(address)
         if ans is None:
             ans = self.by_address[address] = Domain(address)
         return ans
+
+    @property
+    def num_of_windows_awaiting_attach(self) -> int:
+        "The number of windows that have no child in the child monitor, but get one on attaching"
+        return sum(1 for d in self.by_address.values() for c in d.children if c.window_id and not c.is_monitored and not c.window_closed)
 
     def window_id_for_uid(self, uid: str) -> int:
         return next((c.window_id for d in self.by_address.values() for c in d.children if uid and c.uid == uid), 0)
@@ -778,6 +1191,36 @@ class Domains:
     def on_connection_closed(self, peer_id: int) -> None:
         if (d := self.for_peer(peer_id)) is not None:
             d.disconnect()
+
+    # Remote control {{{
+    def decryption_key_for(self, window: 'Window | None') -> DecryptionKey:
+        """For what is sent by the programs in the window"""
+        if window is not None and isinstance(c := window.child, DomainChild) and (key := c.domain.encryption_keys.get(c.domain_group)) is not None:
+            return key
+        return DecryptionKey(get_boss().encryption_key)
+
+    def allow_remote_control(self, window: 'Window | None') -> bool:
+        """Whether all windows in the domain of the window can use remote control. The
+        restrictions that were specified for the window itself are not removed by that."""
+        if window is None or not isinstance(c := window.child, DomainChild) or c.is_viewer or window.remote_control_passwords:
+            return False
+        return is_remote_control_allowed_in(c.domain.address)
+
+    def can_use_socket(self, window: 'Window') -> bool:
+        """Whether the programs in the window could use the socket kitty listens on. The
+        restrictions of the window apply only if they do not know about that socket."""
+        c = window.child
+        return isinstance(c, DomainChild) and not c.domain.is_remote and bool(get_boss().listening_on) and not window.remote_control_passwords
+
+    def send_remote_control_response(self, peer_id: int, response: 'RCResponse') -> None:
+        """Does nothing if the program is gone"""
+        for d in self.by_address.values():
+            for connection, peer in d.remote_control_peers.items():
+                if peer.peer_id == peer_id:
+                    d.send_pending_remote_control_response(connection, peer, serialize_remote_control_response(response))
+                    return
+
+    # }}}
 
     # Saving how the windows are arranged {{{
     def on_layout_change(self) -> None:
@@ -845,11 +1288,12 @@ class Domains:
     # }}}
 
     def on_config_reload(self) -> None:
-        children = [c for d in self.by_address.values() for c in d.children if c.state is State.attached]
-        if children:
-            t = terminal_info()
-            for c in children:
-                c.domain.request('set-terminal', {'uid': c.uid, 'terminal': t})
+        self.send_terminal_info()
+        for address in tuple(self.color_schemes):
+            self.read_colors(address)  # domains.conf can have changed
+        self.program_settings.clear()  # as can ssh.conf
+        for address in tuple(self.awaiting_program_settings):
+            self.read_program_settings(address)
 
 
 class State(Enum):
@@ -893,6 +1337,8 @@ class DomainChild(BaseChild):
     runs_default_shell: bool = False
     # Whether there is a socket for the window in the child monitor
     is_monitored: bool = False
+    # Running the program waits for the settings from domains.conf
+    is_awaiting_settings: bool = False
     # Whether the daemon has the window, even if its program has ended
     is_in_daemon: bool = False
     ended_while_disconnected: bool = False
@@ -902,6 +1348,12 @@ class DomainChild(BaseChild):
     is_detaching: bool = False
     take_control_on_attach: bool = False
     has_attached: bool = False
+    # Whether there is a record that the window can use remote control
+    is_remote_control_recorded: bool = False
+    # Whether it was created with passwords for remote control, by any kitty
+    is_remote_control_restricted: bool = False
+    # The number of cells in the screen, when it is read-only
+    num_read_only_cells: int = 0
     # Received before the first attach was answered
     exit_while_attaching: int | None = None
     # Only show what the program does, without being able to use it
@@ -918,6 +1370,12 @@ class DomainChild(BaseChild):
     connection_error: DomainError | None = None
     # For the daemon, until it is sent
     socket_fd: int = -1
+
+    @cached_property
+    def image_command_token(self) -> str:
+        """The daemon puts it in the private commands it uses to restore images,
+        the window rejects those without it, so that programs cannot use them"""
+        return secrets.token_hex(16)
 
     @classmethod
     def for_running_program(
@@ -973,7 +1431,6 @@ class DomainChild(BaseChild):
         env = self.env.copy()
         env['TERM'] = get_options().term
         env['COLORTERM'] = 'truecolor'
-        env['KITTY_PUBLIC_KEY'] = get_boss().encryption_public_key
         if self.is_clone_launch:
             env['KITTY_IS_CLONE_LAUNCH'] = self.is_clone_launch
             self.is_clone_launch = '1'  # free memory
@@ -985,13 +1442,16 @@ class DomainChild(BaseChild):
         items = tuple(k if v is DELETE_ENV_VAR else f'{k}={v}' for k, v in env.items())
         return PreparedCommand(exe='', argv=argv, env=items, cwd=self.cwd, pass_fds=(), env_with_pid=None)
 
-    @property
-    def remote_args(self) -> dict[str, JSONValue] | None:
+    def remote_args(self, settings: 'ProgramSettings') -> dict[str, JSONValue] | None:
         if not self.domain.is_remote:
             return None
+        shell_integration = settings.get('shell_integration', '')
         startup = self.startup_command_via_shell_integration
         return {
-            'shell_integration': ' '.join(get_options().shell_integration),
+            'shell_integration': shell_integration or ' '.join(get_options().shell_integration),
+            'login_shell': settings.get('login_shell', ''),
+            'default_cwd': settings.get('cwd', ''),
+            'domain_env': settings.get('env', []),
             'hold': self.hold,
             'startup_command': [] if isinstance(startup, str) else list(startup),
         }
@@ -1014,6 +1474,8 @@ class DomainChild(BaseChild):
 
     def add_to_monitor(self, monitor: ChildMonitor, window_id: int, screen: Screen) -> None:
         self.window_id = window_id
+        # before anything from the daemon is parsed
+        screen.set_image_command_token(self.image_command_token)
         if self.uid:
             return  # there is a socket for it only after attaching
         monitor.add_child(window_id, 0, self.create_socket().detach(), screen)
@@ -1058,6 +1520,16 @@ class DomainChild(BaseChild):
             self.run_program(take_control)
 
     def run_program(self, take_control: bool) -> None:
+        if self.command is None or self.window_closed or self.is_awaiting_settings:
+            return
+        if not self.domain.is_remote:  # domains.conf has settings for programs only in other domains
+            self.start_program(take_control, {})
+            return
+        self.is_awaiting_settings = True
+        get_boss().domains.with_program_settings(self.domain.address, partial(self.start_program, take_control))
+
+    def start_program(self, take_control: bool, settings: 'ProgramSettings') -> None:
+        self.is_awaiting_settings = False
         if self.command is None or self.window_closed:
             return
         if not self.is_monitored:
@@ -1078,10 +1550,13 @@ class DomainChild(BaseChild):
             'stdin': base64_encode(self.stdin, True).decode('ascii') if isinstance(self.stdin, bytes) else None,
             'size': self.window_size,
             'scrollback': opts.scrollback_lines,
+            'pager_history_size': opts.scrollback_pager_history_size,
             'close_on_child_death': opts.close_on_child_death,
-            'terminal': terminal_info(),
+            'terminal': terminal_info(get_boss().domains.colors_for(self.domain.address)),
             'take_control': take_control,
-            'remote': self.remote_args,
+            'remote': self.remote_args(settings),
+            'remote_control_restricted': (w := get_boss().window_id_map.get(self.window_id)) is not None and bool(w.remote_control_passwords),
+            'image_command_token': self.image_command_token,
         }
         self.domain.request('new-window', args, partial(self.on_started, self.size), self.take_socket_fd())
 
@@ -1105,6 +1580,7 @@ class DomainChild(BaseChild):
             return
         self.uid, self.remote_pid = cast(str, result['uid']), cast(int, result['pid'])
         self.is_in_daemon = True
+        self.domain.on_control(self.domain_group, result)
         self.domain.program_started(self.uid)
         exit_code = self.domain.early_exits.pop(self.uid, None)
         self.domain.early_exits.clear()
@@ -1115,12 +1591,38 @@ class DomainChild(BaseChild):
             self.state = State.attached
             self.acknowledge_exit(exit_code)
         elif not self.window_closed:
-            self.on_attached(size)
+            self.on_attached(size, is_new=True)
 
-    def on_attached(self, size: tuple[int, int, int, int]) -> None:
+    def update_remote_control(self, is_new: bool) -> None:
+        """Remember whether the window can use remote control, or restore that, if it was not created by this kitty"""
+        window = get_boss().window_id_map.get(self.window_id)
+        if window is None:
+            return
+        address = self.domain.address
+        if window.allow_remote_control:
+            if self.is_remote_control_recorded and not is_new and remote_control_grant_for(address, self.uid) is None:
+                # removed using kitten domain forget. The passwords are kept, as they are restrictions.
+                window.allow_remote_control = self.is_remote_control_recorded = False
+            else:
+                self.is_remote_control_recorded = grant_remote_control(address, self.uid, window.remote_control_passwords)
+        elif is_new:
+            revoke_remote_control(address, self.uid)  # the daemon used the uid of an earlier window
+        elif (grant := remote_control_grant_for(address, self.uid)) is not None and (grant.passwords or not self.is_remote_control_restricted):
+            window.remote_control_passwords = grant.passwords or None
+            window.allow_remote_control = self.is_remote_control_recorded = True
+        elif self.is_remote_control_restricted and not window.remote_control_passwords:
+            # The record was removed or is on another computer. Without this
+            # Domains.allow_remote_control() and can_use_socket() would allow everything.
+            window.remote_control_passwords = dict(UNKNOWN_PASSWORDS)
+
+    def on_attached(self, size: tuple[int, int, int, int], is_new: bool = False) -> None:
+        self.update_remote_control(is_new)
         self.state = State.attached
         self.has_attached = True
         get_boss().domains.on_layout_change()
+        if get_boss().domains.color_schemes.get(self.domain.address):
+            # they can have been read after the daemon was told about the terminal
+            self.domain.request('set-terminal', {'uid': self.uid, 'terminal': terminal_info(get_boss().domains.colors_for(self.domain.address))})
         if self.size != size:
             self.send_size()
         if not self.is_monitored:
@@ -1206,10 +1708,11 @@ class DomainChild(BaseChild):
         args = {
             'uid': self.uid,
             'size': self.window_size,
-            'terminal': terminal_info(),
+            'terminal': terminal_info(get_boss().domains.colors_for(self.domain.address)),
             'reset': True,
             'take_control': take_control and not read_only,
             'read_only': read_only,
+            'image_command_token': self.image_command_token,
         }
         self.attach_requested_at = monotonic()
         self.domain.request('attach', args, partial(self.on_attach_result, ours, self.size, read_only=read_only), self.take_socket_fd())
@@ -1230,10 +1733,12 @@ class DomainChild(BaseChild):
                 if self.has_message:
                     window.screen.reset()
                 self.run_if_gone = self.is_in_daemon = self.has_message = False
+                revoke_remote_control(self.domain.address, self.uid)
                 self.uid = ''
                 self.run_program(take_control=False)
             elif err.code == NO_SUCH_WINDOW:
                 self.is_in_daemon = False
+                revoke_remote_control(self.domain.address, self.uid)
                 self.finish('The program that was running in this window is gone.')
             elif err.code == CONTROLLED_ELSEWHERE:
                 if FEATURE_READ_ONLY in self.domain.features:
@@ -1256,6 +1761,9 @@ class DomainChild(BaseChild):
         self.has_message = self.run_if_gone = False
         self.connection_error = None
         self.remote_pid = cast(int, result['pid'])
+        self.is_remote_control_restricted = bool(result.get('remote_control_restricted'))
+        if not read_only:
+            self.domain.on_control(self.domain_group, result)
         self.state_sent_at = now = monotonic()
         self.state_parse_time = STATE_PARSE_TIME
         if self.domain.is_remote:
@@ -1265,7 +1773,13 @@ class DomainChild(BaseChild):
         if env := cast(list[str], result.get('env') or ()):
             self.final_env = dict(x.partition('=')[::2] for x in env)
         # before the state of the screen, which is for this size, is parsed
-        window.set_fixed_screen_size(self.fixed_screen_size(result) if read_only else None)
+        self.num_read_only_cells = 0
+        fixed_size = None
+        if read_only:
+            fixed_size = limited_screen_size(cast(WindowSize | None, result.get('size')), sum(c.num_read_only_cells for c in self.domain.children))
+            if fixed_size is not None:
+                self.num_read_only_cells = fixed_size[0] * fixed_size[1]
+        window.set_fixed_screen_size(fixed_size)
         get_boss().child_monitor.add_child(self.window_id, 0, ours.detach(), window.screen)
         self.is_monitored = self.has_attached = True
         if (exit_code := result.get('exit_status')) is None:
@@ -1285,13 +1799,6 @@ class DomainChild(BaseChild):
             self.wait_status = wait_status_from(exit_code)
             self.call_exit_callbacks(self.wait_status)
 
-    def fixed_screen_size(self, result: Result) -> tuple[int, int] | None:
-        size = cast(WindowSize | None, result.get('size'))
-        if size is None:
-            return None
-        # A daemon on another computer must not be able to cause all memory to be used
-        return min(max(1, size['lines']), MAX_SCREEN_SIZE), min(max(1, size['columns']), MAX_SCREEN_SIZE)
-
     def run_again(self) -> None:
         if self.window_closed or not self.can_run_again:
             return
@@ -1300,7 +1807,15 @@ class DomainChild(BaseChild):
         self.wait_status = self.process_info = None
         self.state = State.attaching
         ours = self.create_socket()
-        args = {'uid': self.uid, 'size': self.window_size, 'terminal': terminal_info(), 'reset': True, 'take_control': False}
+        terminal = terminal_info(get_boss().domains.colors_for(self.domain.address))
+        args = {
+            'uid': self.uid,
+            'size': self.window_size,
+            'terminal': terminal,
+            'reset': True,
+            'take_control': False,
+            'image_command_token': self.image_command_token,
+        }
         self.domain.request('run-again', args, partial(self.on_run_again_result, ours, self.size), self.take_socket_fd())
 
     def on_run_again_result(self, ours: socket.socket, size: tuple[int, int, int, int], result: Result, err: DomainError | None) -> None:
@@ -1418,6 +1933,7 @@ class DomainChild(BaseChild):
         if self.is_in_daemon:
             self.is_in_daemon = False
             self.state = State.finished
+            revoke_remote_control(self.domain.address, self.uid)  # even if the program cannot be ended now
             self.domain.kill(self.uid)
             self.call_exit_callbacks(signal.SIGHUP)
 
@@ -1425,6 +1941,7 @@ class DomainChild(BaseChild):
         # Without on_close_requested() being called before, this detaches from the window
         self.call_exit_callbacks(1 << 8, DomainError('detached', 'The window was closed, but not its program'))
         self.window_closed = True
+        self.domain.on_window_with_remote_control_destroyed(self.window_id)
         if self.state is State.starting and self.close_requested:
             return  # the program has to be ended once it has started
         self.domain.remove_child(self)

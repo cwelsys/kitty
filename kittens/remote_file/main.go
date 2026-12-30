@@ -53,7 +53,7 @@ func get_key_press(draw func(lp *loop.Loop, ctx *markup.Context), allowed, deflt
 	}
 	lp.OnText = func(text string, from_key_event, in_bracketed_paste bool) error {
 		text = strings.ToLower(text)
-		if allowed != "" && strings.Contains(allowed, text) {
+		if text != "" && strings.Contains(allowed, text) { // text is empty at the end of a paste
 			ans = text
 			lp.Quit(0)
 		}
@@ -135,7 +135,7 @@ func ask_action(opts *Options) (string, error) {
 // check_hostname_matches prompts the user when the remote hostname does not
 // match the hyperlink hostname; mirrors main.py ControlMaster.check_hostname_matches.
 func check_hostname_matches(master *ControlMaster, cli_hostname string) (bool, error) {
-	if master.conn.IsSSHKitten {
+	if !master.conn.uses_control_master() {
 		return true, nil
 	}
 	q := master.remote_hostname()
@@ -205,7 +205,7 @@ func get_save_path(prompt string) (result string, aborted bool, err error) {
 	}
 	lp.OnText = func(text string, from_key_event, in_bracketed_paste bool) error {
 		terr := rl.OnText(text, from_key_event, in_bracketed_paste)
-		if terr == nil {
+		if terr == nil && !in_bracketed_paste {
 			rl.Redraw()
 		}
 		return terr

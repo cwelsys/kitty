@@ -1,23 +1,40 @@
 #!/usr/bin/env python
 # License: GPL v3 Copyright: 2016, Kovid Goyal <kovid at kovidgoyal.net>
 
+import json
 import os
 import re
+import struct
+import sys
 import tempfile
 import time
 
+from kitty.constants import read_kitty_resource
 from kitty.fast_data_types import (
     SCROLL_LINE,
     VT_PARSER_BUFFER_SIZE,
     Color,
     ColorProfile,
+    monotonic,
+    strip_kitty_ansi,
     test_set_batched_non_ascii_draw,
 )
+from kitty.fonts.render import setup_for_testing
 from kitty.marks import marker_from_function, marker_from_multiple_regex, marker_from_regex, marker_from_text
 from kitty.utils import path_from_osc7_url
-from kitty.window import is_conemu_osc9_command, pagerhist
+from kitty.window import as_text, is_conemu_osc9_command, pagerhist
 
 from .base import BaseTest, draw_multicell, parse_bytes
+
+
+def frame(s):
+    return s.test_update_cell_data(11.0, 96.0, 96.0)
+
+
+def frame_with_all_lines_rendered(s):
+    s.disable_ligatures = 'always'  # causes all lines to be rendered
+    s.disable_ligatures = 'never'
+    return frame(s)
 
 
 class TestScreen(BaseTest):
@@ -661,6 +678,25 @@ class TestScreen(BaseTest):
                 parse_bytes(after, shell_marks + f'\x1b[6;{new_col}H'.encode())
                 self.ae(simulate_cursor_trail_tab_switch(before, after, move_col), (switch_moves, cursor_moves, cursor_moves))
 
+    def test_skipping_frames_when_they_are_shown_late(self):
+        from kitty.fast_data_types import simulate_frame_skips as s
+
+        def t(*items):
+            return s(b''.join(bytes([round(10 * refreshes)]) * num for refreshes, num in items))
+
+        self.ae(t((1.8, 200)), [])
+        self.ae(t(*((1.8, 1), (2.7, 3)) * 50), [])  # an occasional wait
+        # at 60Hz a frame that waits for another takes less than three refreshes
+        self.ae(t((1.8, 9), (2.7, 7), (1.8, 200), (2.7, 7), (1.8, 9)), [12, 219])
+        # skipping does not help as the frames take that long, such as at 120Hz
+        self.ae(t((2.8, 2000)), [4, 12, 28])
+        # but waiting is still detected
+        self.ae(t((2.8, 500), (3.8, 7), (2.8, 200)), [4, 12, 28, 503])
+        # frames become faster, for example, because the GPU is less busy
+        self.ae(t((2.8, 200), (1.8, 200), (2.7, 7), (1.8, 9)), [4, 12, 28, 403])
+        # waiting that started when the GPU was busy is noticed eventually
+        self.assertGreater(len(t((2.8, 5000))), 3)
+
     def test_selection_uses_rendered_scroll_state(self):
         # A selection rendered during a pause must match the frozen frame even
         # though output has moved the live view
@@ -848,6 +884,11 @@ class TestScreen(BaseTest):
         s.update_selection(3, 1)
         self.assertTrue(s.is_selection_dirty())
         check('updated selection above visible area')
+
+    def test_line_width(self):
+        s = self.create_screen(cols=5)
+        s.draw('a旦')
+        self.ae([s.line(0).width(x) for x in range(5)], [1, 2, 0, 0, 0])
 
     def test_large_numbers_of_combining_chars(self):
         # The rest of test_variation_selectors is in screen_tests.json
@@ -1252,6 +1293,67 @@ class TestScreen(BaseTest):
         with open(r, 'rb') as f:
             self.ae(f.read(), b'abcdef')
 
+    def test_redrawing_overlay_text(self):
+        with setup_for_testing():
+            s = self.create_screen(cols=6, lines=3)
+            parse_bytes(s, b'abc\x1b[?25l')
+            s.test_update_overlay_text('xy')
+            frame(s)
+            s.toggle_alt_screen()
+            self.ae(frame(s), frame_with_all_lines_rendered(s))
+            s = self.create_screen(cols=6, lines=3)
+            s.draw('a')
+            s.test_update_overlay_text('xy')
+            frame(s)
+            s.set_marker(marker_from_text('a', 3))
+            self.ae(frame(s), frame_with_all_lines_rendered(s))
+            s = self.create_screen(cols=6, lines=3)
+            parse_bytes(s, b'ab\r\ncd')
+            s.test_update_overlay_text('xy')
+            before = frame(s)
+            parse_bytes(s, b'\x1b[T')
+            q = frame(s)
+            self.assertNotEqual(before, q)
+            self.ae(q, frame_with_all_lines_rendered(s))
+
+    def test_overlay_text_is_not_translated_by_charset(self):
+        # the charset is that of the program running in the terminal
+        with setup_for_testing():
+            s = self.create_screen(cols=6, lines=3)
+            s.test_update_overlay_text('xy')
+            q = frame(s)
+            parse_bytes(s, b'\x1b(0')
+            self.ae(q, frame_with_all_lines_rendered(s))
+
+    def draw_whole_and_in_parts(self, text, cols=20, lines=5):
+        # The result must not depend on how the input is split into chunks
+        data = text.encode()
+        whole, in_parts = self.create_screen(cols, lines), self.create_screen(cols, lines)
+        parse_bytes(whole, data)
+        for i in range(len(data)):
+            parse_bytes(in_parts, data[i : i + 1])
+        self.ae([str(whole.line(y)) for y in range(lines)], [str(in_parts.line(y)) for y in range(lines)])
+        self.ae((whole.cursor.x, whole.cursor.y), (in_parts.cursor.x, in_parts.cursor.y))
+        return whole
+
+    def test_drawing_graphemes_after_unwritten_cells(self):
+        flag = '\U0001f1ee\U0001f1f3'
+        s = self.draw_whole_and_in_parts(f'\x1b[5G{flag}{flag}x')
+        self.ae((str(s.line(0)), s.cursor.x), (f'    {flag}{flag}x', 9))
+        # a flag after a prepended char is part of the same grapheme
+        s = self.draw_whole_and_in_parts(f'a\u0600{flag}x')
+        self.ae(str(s.line(0)), f'a\u0600{flag}x')
+
+    def test_text_after_dropped_prepended_char(self):
+        # there is no text for the prepended char to be stored with
+        s = self.draw_whole_and_in_parts('\x1b[5G\u0600\u05e9a')
+        self.ae((str(s.line(0)), s.cursor.x), ('    \u05e9a', 6))
+
+    def test_text_after_discarded_wide_char(self):
+        # chars that are too wide for the screen do not affect the text after them
+        for text in ('\u25cf\u1100\u1161', '\u25cf\u1100\u11a8b', '\u25cf\U0001f1ee\U0001f1f3a', 'a\u6d77\u0301b'):
+            self.draw_whole_and_in_parts(text, cols=1, lines=3)
+
     def test_wrapping_serialization(self):
         from kitty.window import as_text
 
@@ -1284,6 +1386,39 @@ class TestScreen(BaseTest):
         s = self.create_screen(cols=2, lines=2, scrollback=2, options={'scrollback_pager_history_size': 128})
         s.draw('a😀')
         self.ae(as_text(s), 'a😀')
+
+    def test_removing_marker(self):
+        def drawn_marks():
+            return {style_and_mark & 3 for _, style_and_mark in struct.iter_unpack('=II', s.test_update_cell_data(11.0, 96.0, 96.0))}
+
+        with setup_for_testing():
+            s = self.create_screen(cols=10, lines=5, scrollback=20)
+            parse_bytes(s, b'mark\r\n' * 15)
+            s.set_marker(marker_from_text('mark', 3))
+            s.scroll(6, True)
+            self.ae(drawn_marks(), {0, 3})
+            s.set_marker()
+            self.ae(drawn_marks(), {0})
+
+    def test_removing_marker_with_smooth_scroll_region(self):
+        s = self.create_screen(cols=10, lines=5)
+        parse_bytes(s, b'mark\r\nmark')
+        s.smooth_scroll_define(1, 0, 0, 10, 5, 4, True)
+        s.set_marker(marker_from_text('mark', 3))
+        s.smooth_scroll(1, 40)
+        self.ae(s.marked_cells(), [])
+        s.set_marker()
+        s.smooth_scroll(1, -40)
+        self.ae(str(s.line(1)), 'mark')
+        self.ae(s.marked_cells(), [])
+
+    def test_replacing_marker(self):
+        s = self.create_screen()
+        marker = marker_from_text('a', 3)
+        count = sys.getrefcount(marker)
+        s.set_marker(marker)
+        s.set_marker(marker_from_text('b', 3))
+        self.ae(sys.getrefcount(marker), count)
 
     def test_user_marking(self):
 
@@ -1322,6 +1457,18 @@ class TestScreen(BaseTest):
             self.assertTrue(s.scroll_to_next_mark(0, False))
             self.ae(s.scrolled_by, 10 - i - 1)
         self.ae(s.scrolled_by, 0)
+
+        s = self.create_screen(lines=5, scrollback=50)
+        for i in range(30):
+            s.draw('mark' if i in (20, 25) else str(i))
+            s.carriage_return(), s.linefeed()
+        self.ae(str(s.historybuf.line(0)), 'mark')
+        s.set_marker(marker_from_text('mark', 1))
+        s.scroll(1000, True)
+        for scrolled_by in (10, 5):  # the found line is at the bottom of the screen
+            self.assertTrue(s.scroll_to_next_mark(0, False))
+            self.ae((s.scrolled_by, str(s.visual_line(4))), (scrolled_by, 'mark'))
+        self.assertFalse(s.scroll_to_next_mark(0, False))
 
         s = self.create_screen()
         s.draw('🐈ab')
@@ -1371,6 +1518,63 @@ class TestScreen(BaseTest):
         self.ae(s.marked_cells(), cells(8, 9, 10, 11, 12, mark=2))
         s.set_marker(marker_from_multiple_regex(((1, 'x?'), (2, r'\d+'))))
         self.ae(s.marked_cells(), cells(4, 5, 6, mark=2) + cells(0, 1, 8, y=1, mark=2))
+
+    def test_stripping_kitty_ansi(self) -> None:
+        cases = json.loads(read_kitty_resource('strip_ansi_tests.json', __name__.rpartition('.')[0]))['tests']
+        # a lone surrogate, which cannot be encoded as UTF-8, so is not in the shared tests
+        cases.append(['\x1b[m\ud800', '\ud800'])
+        for text, expected in cases:
+            self.ae(strip_kitty_ansi(text), expected, repr(text))
+
+        # a wrapped line has no newlines and can be very long, this takes many seconds if quadratic in its length
+        link = '\x1b]8;;http://x\x1b\\a\x1b]8;;\x1b\\'
+        start = monotonic()
+        self.ae(strip_kitty_ansi(link * 100_000), 'a' * 100_000)
+        self.assertLess(monotonic() - start, 1)
+
+        # the pager history is stripped before being decoded
+        s = self.create_screen(cols=4, lines=2, scrollback=2, options={'scrollback_pager_history_size': 1024})
+        parse_bytes(s, '\x1b[31mabcdé\x1b[m\r\n\x1b]8;;http://x\x1b\\日本語\x1b]8;;\x1b\\\r\n1\r\n2\r\n3\r\n4'.encode())
+        ansi = s.historybuf.pagerhist_as_text()
+        self.assertIn('\x1b', ansi)
+        self.assertIn('\r', ansi)
+        self.ae(s.historybuf.pagerhist_as_text(False, True), strip_kitty_ansi(ansi))
+        self.ae(s.historybuf.pagerhist_as_text(False, False, True), ansi.replace('\r', ''))
+        self.ae(s.historybuf.pagerhist_as_text(False, True, True), strip_kitty_ansi(ansi.replace('\r', '')))
+        self.ae(s.historybuf.pagerhist_as_text(False, True, True), 'abcdé\n日本語\n')
+
+    def test_plain_text_of_pager_history(self) -> None:
+        link = '\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\'
+        for text in (
+            f'\x1b]66;w=2;a\x07 one {link} two',
+            f'\x1b]66;s=2:w=2;ab\x07 one {link} two\r\n',
+            f'\x1b[31mé\x1b[m \x1b]66;s=3;x\x07y {link}\r\nz\r\n',
+            f'{link}日本\x1b[1;4:3m😀\x1b]66;s=2;😀\x07\r\n',
+        ):
+            for wraps in (False, True):
+                s = self.create_screen(cols=40, lines=4, scrollback=4, options={'scrollback_pager_history_size': 1 << 20})
+                parse_bytes(s, text.encode() + b'\r\n')
+                before = as_text(s, add_wrap_markers=wraps).rstrip()
+                for i in range(10):
+                    parse_bytes(s, b'\r\n')
+                self.assertTrue(s.historybuf.pagerhist_as_text())
+                self.ae(before, as_text(s, add_history=True, add_wrap_markers=wraps).rstrip())
+
+    def test_text_cache_gc_pager_history(self) -> None:
+        # a multiline char whose top row is the last line of the pager history
+        s = self.create_screen(cols=10, lines=3, scrollback=4, options={'scrollback_pager_history_size': 1 << 20})
+        for i in range(30):  # texts in the cache that are no longer used
+            s.draw('a' + chr(0x300 + i) + '\u0300')
+        s.erase_in_display(2, False)
+        s.cursor_position(1, 1)
+        parse_bytes(s, b'\x1b]66;s=2:w=2;ab\x07\r\n\n')
+        while not s.historybuf.pagerhist_as_text().endswith('ab\x07\r\n'):
+            s.draw('x')
+            s.carriage_return(), s.linefeed()
+        before = as_text(s, add_history=True), as_text(s, as_ansi=True, add_history=True)
+        self.assertEqual(before[0].count('ab'), 1)
+        s.garbage_collect_text_cache()
+        self.assertEqual(before, (as_text(s, add_history=True), as_text(s, as_ansi=True, add_history=True)))
 
     def test_automatic_hyperlink_collection(self) -> None:
         s = self.create_screen()
@@ -1435,6 +1639,13 @@ class TestScreen(BaseTest):
     def test_detect_url(self):
         detect_url(self)
         detect_url(self, scale=2)
+
+    def test_hovering_hyperlink_ending_on_last_line(self):
+        s = self.create_screen(cols=5, lines=3)
+        parse_bytes(s, b'\x1b]8;;http://a\x1b\\' + b'x' * 14 + b'\x1b]8;;\x1b\\')
+        for y in range(s.lines):
+            s.detect_url(0, y)
+            self.ae(''.join(s.text_for_marked_url()), 'x' * 14)
 
     def test_detect_url_regex(self):
         # The rest of this test is detect_url_regex in screen_tests.json
@@ -1830,6 +2041,39 @@ class TestScreen(BaseTest):
         response, changed = color_control(s.color_profile, 21, 'active_tab_background=?;inactive_tab_foreground=?', lambda: drawn)
         self.ae((response, changed), ('21;active_tab_background=rgb:01/01/01;inactive_tab_foreground=rgb:02/02/02', False))
 
+    def test_domain_color_layer(self):
+        from kitty.fast_data_types import COLOR_LAYER_DOMAIN, COLOR_LAYER_GLOBAL, COLOR_LAYER_WINDOW, patch_color_profiles
+
+        cp = self.create_screen().color_profile
+
+        def patch(bg, layer, clear=False):
+            patch_color_profiles({'background': bg, 'color1': bg}, None, (cp,), layer, clear)
+
+        def check(bg):
+            self.ae((int(cp.default_bg), cp.as_color((1 << 8) | 1).rgb), (bg, bg))
+
+        patch(1, COLOR_LAYER_GLOBAL)
+        patch(2, COLOR_LAYER_DOMAIN)
+        check(2)
+        patch(3, COLOR_LAYER_GLOBAL)  # such as on reloading the config
+        check(2)
+        self.ae(cp.as_dict()['background'], 2)
+        patch(4, COLOR_LAYER_WINDOW)
+        check(4)
+        patch(5, COLOR_LAYER_DOMAIN)
+        check(4)
+        cp.reset_layer(COLOR_LAYER_WINDOW)
+        check(5)
+        cp.reset_layer(COLOR_LAYER_DOMAIN)
+        check(3)
+        patch(2, COLOR_LAYER_DOMAIN)
+        # replacing the colors of windows, as set-colors does, keeps those of the domain
+        patch(4, COLOR_LAYER_WINDOW)
+        patch(6, COLOR_LAYER_GLOBAL, clear=True)
+        check(2)
+        cp.reset_layer(COLOR_LAYER_DOMAIN)
+        check(6)
+
     def test_color_layers(self):
         from kitty.fast_data_types import COLOR_LAYER_GLOBAL, COLOR_LAYER_OVERRIDE, COLOR_LAYER_WINDOW, patch_color_profiles
 
@@ -2022,6 +2266,7 @@ class TestScreen(BaseTest):
 
         from kitty.boss import Boss
         from kitty.colors import SessionColorSchemes, ThemeColors
+        from kitty.domains import Domains
         from kitty.fast_data_types import set_boss
         from kitty.window import Watchers, Window
 
@@ -2030,8 +2275,10 @@ class TestScreen(BaseTest):
         # notifying about background changes. os_window_map is empty, so
         # Boss.default_bg_changed_for() does not touch tabs or OS windows.
         class TestWindow(Window):
-            def __init__(self, window_id, screen):
+            def __init__(self, window_id, screen, domain_address=''):
                 self.id, self.os_window_id, self.screen = window_id, 0, screen
+                self.color_domain = domain_address
+                self.child = SimpleNamespace(domain_address='')
                 self.session_color_schemes = SessionColorSchemes()
                 self.watchers = Watchers()
                 screen.callbacks.report_color_scheme_preference = self.report_color_scheme_preference
@@ -2041,16 +2288,19 @@ class TestScreen(BaseTest):
 
         plain, ssh = (TestWindow(i, self.create_screen()) for i in (1, 2))
         ssh.screen.callbacks.handle_remote_color_scheme = ssh.handle_remote_color_scheme
+        in_domain = TestWindow(3, self.create_screen(), 'local:x')
 
         class TestBoss(Boss):
             @property
             def all_windows(self):
-                return iter((plain, ssh))
+                return iter((plain, ssh, in_domain))
 
         boss = TestBoss.__new__(TestBoss)
         boss.args = SimpleNamespace(debug_rendering=False)
         boss.os_window_map = {}
         boss.window_id_map = {w.id: w for w in boss.all_windows}
+        boss.domains = Domains()
+        boss.domains.color_schemes['local:x'] = {'light': {'background': 0xEEEEEE}, 'dark': {'background': 0x222222}}
         boss.stored_background_image = ''
         boss.stored_background_image_registered = False
         set_boss(boss)
@@ -2071,7 +2321,18 @@ class TestScreen(BaseTest):
                 parse_bytes(w.screen, b'\x1b[?2031h\x1b[?996n')
                 self.ae(w.screen.callbacks.wtcbuf, b'\x1b[?997;2n')
                 w.screen.callbacks.clear()
+            self.ae(int(in_domain.screen.color_profile.default_bg), 0xEEEEEE)
             boss.on_system_color_scheme_change('dark', False)
+            self.ae(int(in_domain.screen.color_profile.default_bg), 0x222222)
+            # overlays take the domain colors of the window they are over
+            over = TestWindow(4, self.create_screen(), 'local:x')
+            over.show_domain_colors_of(plain)
+            self.ae((over.color_domain, int(over.screen.color_profile.default_bg)), ('', int(plain.screen.color_profile.default_bg)))
+            with patch('kitty.window.get_boss', return_value=boss):
+                over.show_domain_colors_of(in_domain)
+                self.ae(over.color_domain, 'local:x')
+                over.forget_inherited_domain_colors()
+                self.ae(over.color_domain, '')
             self.ae(plain.screen.callbacks.wtcbuf, b'\x1b[?997;1n')
             self.ae(ssh.screen.callbacks.wtcbuf, b'')
             parse_bytes(ssh.screen, b'\x1b[?996n')

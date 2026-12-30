@@ -21,7 +21,7 @@ var _ = fmt.Print
 // description in kitty_tests/parser_tests.json. For now only the input of the
 // steps and the events it causes are run, the rest is for Screen.
 
-var shared_test_files = []string{"parser_tests.json", "screen_tests.json", "multicell_tests.json", "linebuf_tests.json", "graphics_tests.json", "smooth_scroll_tests.json", "glyph_tests.json", "bidi_tests.json"}
+var shared_test_files = []string{"parser_tests.json", "screen_tests.json", "multicell_tests.json", "linebuf_tests.json", "graphics_tests.json", "smooth_scroll_tests.json", "glyph_tests.json", "bidi_tests.json", "framing_tests.json"}
 
 var test_keys = []string{"name", "screen", "line", "historybuf", "steps", "combinations"}
 
@@ -29,7 +29,7 @@ var step_keys = []string{
 	"comment", "screen", "line", "historybuf", "ops", "raises", "result", "input", "events", "lines", "chars",
 	"url_start_at", "ansi", "visual_lines", "cmd_output", "cmd_output_ansi", "cmd_output_ansi_placements", "cmd_output_range", "as_text", "continued", "hyperlink_ids",
 	"selections", "widths", "state", "linebuf", "history", "cursor", "cells", "style_table", "cpu_cells", "wcswidth", "written",
-	"written_params", "current_colors", "callbacks", "clear_callbacks", "multiline_chars", "graphics", "payload", "response_code",
+	"written_params", "current_colors", "callbacks", "clear_callbacks", "multiline_chars", "graphics", "payload", "file", "file_name", "file_removed", "file_metadata", "shm", "token", "response_code",
 	"images", "numbered_images", "layer_count", "layers", "layers_scrolled_by", "drawn_layers", "smooth_scroll_regions",
 	"smooth_scroll_region_count", "smooth_scroll_overflow", "bidi_records", "bound_glyphs", "glyph_usage",
 	"written_template",
@@ -320,6 +320,7 @@ func (r *recorder) SetKeyEncodingFlags(flags uint, how uint) {
 func (r *recorder) PushKeyEncodingFlags(flags uint)  { r.add("screen_push_key_encoding_flags", flags) }
 func (r *recorder) PopKeyEncodingFlags(count uint)   { r.add("screen_pop_key_encoding_flags", count) }
 func (r *recorder) SetMargins(top uint, bottom uint) { r.add("screen_set_margins", top, bottom) }
+func (r *recorder) MarkTabCells(count, tab uint)     { r.add("screen_mark_tab_cells", count, tab) }
 func (r *recorder) DECSACE(n uint)                   { r.add("screen_decsace", n) }
 func (r *recorder) SetBidiDirection(direction uint, flags uint) {
 	r.add("screen_set_bidi_direction", direction, flags)
@@ -468,7 +469,13 @@ func (r *recorder) HandleMultiCellCommand(cmd *MultiCellCommand, payload []byte)
 }
 
 func (r *recorder) HandleGraphicsCommand(cmd *GraphicsCommand, payload []byte) {
-	r.add_command("graphics_command", cmd, payload)
+	if cmd.Handle_verb != 0 {
+		r.add("image_handle", string(rune(cmd.Handle_verb)), cmd.Image_handle)
+	}
+	// reported above, as C does, and not as fields of the command
+	fields := *cmd
+	fields.Handle_verb, fields.Image_handle = 0, 0
+	r.add_command("graphics_command", &fields, payload)
 }
 
 // The fields of glyph_command_as_dict(), all that were parsed
@@ -522,7 +529,9 @@ var kitty_dcs_events = map[KittyDCSKind]string{
 	KittyDCSCmd: "handle_remote_cmd", KittyDCSOverlayReady: "handle_overlay_ready", KittyDCSKittenResult: "handle_kitten_result",
 	KittyDCSPrint: "handle_remote_print", KittyDCSEcho: "handle_remote_echo", KittyDCSSSH: "handle_remote_ssh",
 	KittyDCSAsk: "handle_remote_askpass", KittyDCSClone: "handle_remote_clone", KittyDCSEdit: "handle_remote_edit",
+	KittyDCSEdit2:       "handle_remote_edit2",
 	KittyDCSColorScheme: "handle_remote_color_scheme", KittyDCSRestoreCursorAppearance: "handle_restore_cursor_appearance",
+	KittyDCSDomain: "handle_domain_event",
 }
 
 func (r *recorder) HandleKittyDCS(kind KittyDCSKind, data []byte) {
@@ -562,7 +571,7 @@ func run_shared_test(t *testing.T, test shared_test, chunk_size int, stats *shar
 	for i, step := range test.steps {
 		if p == nil || step["screen"] != nil {
 			r = &recorder{}
-			p = NewParser(r)
+			p = new_test_parser(r)
 		}
 		input, has_input := step["input"]
 		if !has_input {

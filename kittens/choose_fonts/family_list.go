@@ -41,7 +41,7 @@ func (self *FamilyList) Next(delta int, allow_wrapping bool) bool {
 		return false
 	}
 	idx := self.current_idx + delta
-	if !allow_wrapping && (idx < 0 || idx > l()) {
+	if !allow_wrapping && (idx < 0 || idx >= l()) {
 		return false
 	}
 	for idx < 0 {
@@ -141,7 +141,7 @@ func (self *FamilyList) Lines(num_rows int) []Line {
 	if num_rows < 1 {
 		return nil
 	}
-	ans := make([]Line, 0, len(self.display_strings))
+	ans := make([]Line, 0, min(num_rows, len(self.display_strings)))
 	before_num := utils.Min(self.current_idx, num_rows-1)
 	start := self.current_idx - before_num
 	for i := start; i < utils.Min(start+num_rows, len(self.display_strings)); i++ {

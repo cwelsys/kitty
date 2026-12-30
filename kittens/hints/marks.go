@@ -200,19 +200,30 @@ func linenum_group_processor(gd map[string]string) {
 	gd[`path`] = utils.Expanduser(gd[`path`])
 }
 
+// Whether ch is part of a word that an IPv6 address cannot touch. Scripts that
+// are written without spaces between words are excluded, as addresses are
+// directly adjacent to text in them.
+func is_identifier_char(ch rune) bool {
+	if unicode.In(ch, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar) || ch == 'ー' {
+		return false
+	}
+	return ch == '_' || unicode.IsLetter(ch) || unicode.IsNumber(ch) || unicode.IsMark(ch)
+}
+
+// Whether the match text[s:e] is the continuation of a preceding word. An
+// address can follow an underscore, as in host_fe80::1, requiring a digit
+// avoids matching identifiers such as my_d::
+func continues_word(text string, s, e int) bool {
+	before, _ := utf8.DecodeLastRuneInString(text[:s])
+	if !is_identifier_char(before) {
+		return false
+	}
+	return before != '_' || !strings.ContainsAny(text[s:e], "0123456789")
+}
+
 var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 	return map[string]PostProcessorFunc{
 		"url": func(text string, s, e int) (int, int) {
-			if s > 4 && text[s-5:s] == "link:" { // asciidoc URLs
-				url := text[s:e]
-				idx := strings.LastIndex(url, "[")
-				if idx > -1 {
-					e -= len(url) - idx
-				}
-			}
-			for e > 1 && is_punctuation(char_before(text, e)) { // remove trailing punctuation
-				e--
-			}
 			// truncate url at closing bracket/quote, looking only in the URL
 			// so that it is never extended into the text after it
 			if s > 0 && e <= len(text) {
@@ -224,9 +235,8 @@ var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 					}
 				}
 			}
-			// reStructuredText URLs
-			if e > 3 && text[e-2:e] == "`_" {
-				e -= 2
+			for e > 1 && is_punctuation(char_before(text, e)) { // remove trailing punctuation
+				e--
 			}
 			return s, e
 		},
@@ -234,7 +244,19 @@ var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 		"brackets": matching_remover("(", "{", "[", "<"),
 		"quotes":   matching_remover("'", `"`, "“", "‘"),
 		"ip": func(text string, s, e int) (int, int) {
+			// the pattern can match the end of a label as the first group of an
+			// address, for example the 6: in inet6:fe80::1, so retry after it
+			if continues_word(text, s, e) {
+				if i := strings.IndexByte(text[s:e], ':'); i > -1 {
+					s += i + 1
+				}
+			}
 			if _, err := netip.ParseAddr(text[s:e]); err != nil {
+				return -1, -1
+			}
+			after, _ := utf8.DecodeRuneInString(text[e:])
+			// IPv6 matches that touch a word are not addresses, for example the d:: in std::vector
+			if strings.Contains(text[s:e], ":") && (continues_word(text, s, e) || is_identifier_char(after)) {
 				return -1, -1
 			}
 			return s, e
@@ -326,7 +348,7 @@ func url_excluded_characters_as_ranges_for_regex(extra_excluded string) string {
 	slices.SortFunc(ranges, func(a, b cr) int { return int(a.start - b.start) })
 	var prev rune = -1
 	for _, cr := range ranges {
-		if cr.start-1 > prev+1 {
+		if cr.start-1 >= prev+1 {
 			ans.WriteString(regexp.QuoteMeta(string(prev + 1)))
 			ans.WriteRune('-')
 			ans.WriteString(regexp.QuoteMeta(string(cr.start - 1)))
@@ -372,6 +394,8 @@ func url_excluded_characters_as_ranges_for_regex(extra_excluded string) string {
 	w(0xEFFFF)
 	w(0xFFFFE)
 	w(0xFFFFF)
+	w(0x10FFFE)
+	w(0x10FFFF)
 
 	if strings.Contains(extra_excluded, "-") {
 		extra_excluded = strings.ReplaceAll(extra_excluded, "-", "")
@@ -382,6 +406,19 @@ func url_excluded_characters_as_ranges_for_regex(extra_excluded string) string {
 	ans.WriteString(extra_excluded)
 	return ans.String()
 
+}
+
+// The pattern matching URLs. Square brackets are matched only around an IPv6
+// address used as the host, elsewhere they end the URL.
+func url_pattern(prefixes, excluded_characters string) string {
+	url_char := `[^` + url_excluded_characters_as_ranges_for_regex(excluded_characters) + `]`
+	rest := url_char + `{3,}`
+	if !strings.ContainsAny(excluded_characters, `[]`) {
+		userinfo_char := `[^` + url_excluded_characters_as_ranges_for_regex(excluded_characters+`/?#`) + `]`
+		ipv6_host := `\[[0-9a-fA-F.]*:[0-9a-fA-F:.]*(?:%[0-9a-zA-Z_.~-]+)?\]`
+		rest = fmt.Sprintf(`(?:(?:%s*@)?%s%s*|%s)`, userinfo_char, ipv6_host, url_char, rest)
+	}
+	return fmt.Sprintf(`(?:%s)://%s`, prefixes, rest)
 }
 
 func functions_for(opts *Options) (pattern string, post_processors []PostProcessorFunc, group_processors []GroupProcessorFunc, err error) {
@@ -411,7 +448,7 @@ func functions_for(opts *Options) (pattern string, post_processors []PostProcess
 			}
 		}
 		prefixes := strings.Join(utils.Map(regexp.QuoteMeta, url_prefixes.AsSlice()), "|")
-		pattern = fmt.Sprintf(`(?:%s)://[^%s]{3,}`, prefixes, url_excluded_characters_as_ranges_for_regex(url_excluded_characters))
+		pattern = url_pattern(prefixes, url_excluded_characters)
 		post_processors = append(post_processors, PostProcessorMap()["url"])
 	case "path":
 		pattern = path_regex()
@@ -424,8 +461,8 @@ func functions_for(opts *Options) (pattern string, post_processors []PostProcess
 		pattern = (
 		// IPv4 with no validation
 		`((?:\d{1,3}\.){3}\d{1,3}` + "|" +
-			// IPv6 with no validation
-			`(?:[a-fA-F0-9]{0,4}:){2,7}[a-fA-F0-9]{0,4})`)
+			// IPv6 with no validation, optionally ending in an IPv4 address
+			`(?:[a-fA-F0-9]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[a-fA-F0-9]{0,4}))`)
 		post_processors = append(post_processors, PostProcessorMap()["ip"])
 	default:
 		pattern = opts.Regex
@@ -668,7 +705,7 @@ func mark_words(text string, opts *Options) (ans []Mark) {
 
 	for {
 		ch, size := utf8.DecodeRuneInString(left)
-		if ch == utf8.RuneError {
+		if size == 0 { // end of text, invalid bytes are treated like any other non-word character
 			break
 		}
 		if allowed_chars[ch] || is_word_char(ch, current_run.chars) {
@@ -684,6 +721,30 @@ func mark_words(text string, opts *Options) (ans []Mark) {
 		pos += size
 	}
 	commit_run()
+	return
+}
+
+// The value of --customize-processing sent by a kitty that was started before it was upgraded, it is still running
+// the old Boss.choose_entry() but runs the new kitten
+const legacy_choose_entry_processor = "::import::kitty.choose_entry"
+
+// Mark the entries in the text created by Boss.choose_entry(). The lines after the title are the entries, only those
+// that start with a colon can be chosen, but all of them are counted, so that the numbers of the entries are stable.
+func mark_choose_entry(text string) (ans []Mark) {
+	idx, start := 0, 0
+	found_start_line := false
+	for raw := range strings.SplitSeq(text, "\n") {
+		line := strings.ReplaceAll(raw, "\x00", "")
+		if line == " " {
+			found_start_line = true
+		} else if strings.HasPrefix(line, ": ") {
+			ans = append(ans, Mark{Index: idx, Start: start, End: start + len(raw), Text: line, Groupdict: map[string]any{"index": idx}})
+			idx++
+		} else if found_start_line && raw != "" {
+			idx++
+		}
+		start += len(raw) + 1
+	}
 	return
 }
 
@@ -750,7 +811,10 @@ func find_marks(text string, opts *Options, cli_args ...string) (sanitized_text 
 		return nil
 	}
 
-	if opts.CustomizeProcessing != "" {
+	if opts.CustomizeProcessing == kitty.HintsChooseEntryProcessor || opts.CustomizeProcessing == legacy_choose_entry_processor {
+		// not a Python processor, as starting the Python interpreter takes longer than everything else in this kitten
+		ans = mark_choose_entry(sanitized_text)
+	} else if opts.CustomizeProcessing != "" {
 		cmd := exec.Command(utils.KittyExe(), append([]string{"+runpy", "from kittens.hints.main import custom_marking; custom_marking()"}, cli_args...)...)
 		cmd.Stdin = strings.NewReader(sanitized_text)
 		stdout, stderr := bytes.Buffer{}, bytes.Buffer{}

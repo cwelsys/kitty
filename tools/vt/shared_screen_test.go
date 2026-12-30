@@ -9,13 +9,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/kovidgoyal/go-shm/v3"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/kovidgoyal/kitty/tools/utils/machine_id"
 	"github.com/kovidgoyal/kitty/tools/utils/style"
 	"github.com/kovidgoyal/kitty/tools/wcswidth"
 
@@ -356,6 +362,13 @@ type screen_test_step struct {
 	// The keys and payload of a graphics command, which are an alternative to the input
 	Graphics *string `json:"graphics"`
 	Payload  *string `json:"payload"`
+	// The contents of a file, whose name is then the payload
+	File          *string `json:"file"`
+	File_name     *string `json:"file_name"`
+	File_removed  *bool   `json:"file_removed"`
+	File_metadata *string `json:"file_metadata"`
+	Shm           *string `json:"shm"`
+	Token         *string `json:"token"`
 	// The code of the response to a graphics command, null if there is none
 	Response_code json.RawMessage `json:"response_code"`
 	// The images by their client id or number, see check_image()
@@ -558,6 +571,8 @@ func (st *screen_test_state) run_op(op test_op) any {
 		if err := s.Resize(count(0, 1), count(1, 1)); err != nil {
 			t.Fatal(err)
 		}
+	case "rescale_images":
+		s.SetCellSize(count(0, 1), count(1, 1))
 	case "set_last_visited_prompt":
 		return s.SetLastVisitedPrompt(count(0, 0))
 	case "scroll_to_prompt":
@@ -716,7 +731,7 @@ func (st *screen_test_state) new_screen(spec screen_spec) {
 	}
 	st.configure_colors(spec.Colors)
 	st.s.historybuf.SetPagerHistorySize(pagerhist_size)
-	st.p = NewParser(st.host)
+	st.p = new_test_parser(st.host)
 }
 
 // The value of the pointer, or the default if it is nil
@@ -823,12 +838,40 @@ func run_shared_screen_test(t *testing.T, test shared_test) {
 		}
 		s := st.s
 		var result any
+		file_path := ""
 		for _, op := range step.Ops {
 			result = st.run_op(op)
 			st.check_used_cells("after op")
 		}
 		if step.Result != nil && !json_equal(t, result, step.Result) {
 			t.Errorf("%s: result is %v expected %s", msg, result, step.Result)
+		}
+		if step.File != nil {
+			if step.Payload != nil {
+				t.Fatalf("%s: file and payload are alternatives", msg)
+			}
+			file_path = filepath.Join(t.TempDir(), deref_or(step.File_name, "image"))
+			contents, payload := unescape_bytes(t, *step.File), file_path
+			if step.Token != nil {
+				contents, payload = token_contents(contents, *step.Token), token_payload(t, file_path, *step.Token)
+			}
+			if err := os.WriteFile(file_path, contents, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if step.File_metadata != nil {
+				payload = with_file_metadata(t, file_path, *step.File_metadata)
+			}
+			step.Payload = &payload
+		}
+		shm_name := ""
+		if step.Shm != nil {
+			if step.Payload != nil {
+				t.Fatalf("%s: shm, file and payload are alternatives", msg)
+			}
+			token := deref_or(step.Token, "")
+			shm_name = new_json_shm(t, token_contents(unescape_bytes(t, *step.Shm), token))
+			payload := token_payload(t, shm_name, token)
+			step.Payload = &payload
 		}
 		if step.Graphics != nil || step.Payload != nil {
 			if step.Graphics == nil || step.Input != nil {
@@ -847,9 +890,103 @@ func run_shared_screen_test(t *testing.T, test shared_test) {
 			st.p.Parse(unescape_bytes(t, *step.Input))
 			st.check_used_cells("after input")
 		}
+		if step.File_removed != nil && file_path != "" && file_exists(file_path) == *step.File_removed {
+			t.Errorf("%s: the file was removed: %v expected %v", msg, !file_exists(file_path), *step.File_removed)
+		}
+		if step.File_removed != nil && shm_name != "" {
+			if r, err := shm.OpenReader(shm_name); (err != nil) != *step.File_removed {
+				t.Errorf("%s: opening the shared memory object failed with: %v expected removal: %v", msg, err, *step.File_removed)
+			} else if err == nil {
+				_ = r.Close()
+			}
+		}
 		st.check(step)
 		_ = s
 	}
+}
+
+// The contents of a file or shared memory object for t=T or t=S, the header followed by data. Matches
+// token_contents() in kitty_tests/base.py
+func token_contents(data []byte, wrong string) []byte {
+	marker := "tty-graphics-protocol" + strings.Repeat("\x00", 48-len("tty-graphics-protocol"))
+	token := string(test_token_bytes())
+	switch wrong {
+	case "marker":
+		marker = strings.ToUpper(marker)
+	case "short":
+		return []byte(marker + token[:len(token)-1])
+	}
+	return []byte(marker + token + string(data))
+}
+
+func test_token_bytes() []byte {
+	token := make([]byte, 16)
+	for i := range token {
+		token[i] = 0xa0 + byte(i)
+	}
+	return token
+}
+
+// The payload of t=T or t=S for the file or shared memory object name. Matches token_payload() in kitty_tests/base.py
+func token_payload(t *testing.T, name, wrong string) string {
+	t.Helper()
+	hex_token := hex.EncodeToString(test_token_bytes())
+	switch wrong {
+	case "wrong":
+		hex_token = hex_token[:len(hex_token)-1] + "0"
+	case "uppercase":
+		hex_token = strings.ToUpper(hex_token)
+	case "none":
+		return name
+	case "nul":
+		name += "\x00junk"
+	case "ok", "marker", "short":
+	default:
+		t.Fatalf("Unknown token: %s", wrong)
+	}
+	return hex_token + ":" + name
+}
+
+func new_json_shm(t *testing.T, contents []byte) string {
+	t.Helper()
+	m, err := shm.CreateTemp("kitty-json-*", uint64(len(contents)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := m.Name()
+	copy(m.Slice(), contents)
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = shm.ShmUnlink(name) })
+	return name
+}
+
+// The payload of t=F for the file at path, with the field named wrong changed
+func with_file_metadata(t *testing.T, path, wrong string) string {
+	t.Helper()
+	var s unix.Stat_t
+	if err := unix.Stat(path, &s); err != nil {
+		t.Fatal(err)
+	}
+	system_id, err := machine_id.SystemId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch wrong {
+	case "system_id":
+		system_id, wrong = strings.Repeat("0", len(system_id)), "ok"
+	case "no_system_id":
+		system_id, wrong = "", "ok"
+	}
+	fields := map[string]int64{"size": s.Size, "mtime": unix.TimespecToNsec(s.Mtim), "ctime": unix.TimespecToNsec(s.Ctim), "file_id": int64(s.Ino)}
+	if wrong != "ok" {
+		if _, found := fields[wrong]; !found {
+			t.Fatalf("Unknown file metadata field: %s", wrong)
+		}
+		fields[wrong]++
+	}
+	return fmt.Sprintf("%d:%d:%d:%d:%s:%s", fields["size"], fields["mtime"], fields["ctime"], uint64(fields["file_id"]), system_id, path)
 }
 
 // The dynamic colors, by the names of the options of kitty, in the colors of the spec of tests and the checks of colors

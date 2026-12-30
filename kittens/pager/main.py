@@ -35,6 +35,16 @@ touchpads that scroll by pixels scroll by the lines the pixels cover instead.
 )
 
 opt(
+    'auto_scroll_speed',
+    '1',
+    option_type='positive_float',
+    long_text="""
+The speed, in lines per second, at which continuous scrolling starts, limited to
+the range from 0.25 to 30. It can be changed while scrolling.
+""",
+)
+
+opt(
     'pygments_style',
     'default',
     long_text="""
@@ -422,16 +432,26 @@ map('Scroll down', 'scroll_down enter scroll_by 1')
 map('Scroll down', 'scroll_down --allow-fallback=shifted,ascii ctrl+n scroll_by 1')
 map('Scroll down', 'scroll_down --allow-fallback=shifted,ascii ctrl+e scroll_by 1')
 map('Scroll down', 'scroll_down --allow-fallback=shifted,ascii e scroll_by 1')
-map('Scroll down', 'scroll_down --allow-fallback=shifted,ascii ctrl+j scroll_by 1')
 map('Scroll down', 'scroll_down --allow-fallback=shifted,ascii shift+j scroll_by 1')
 
 map('Scroll up', 'scroll_up --allow-fallback=shifted,ascii k scroll_by -1')
 map('Scroll up', 'scroll_up up scroll_by -1')
 map('Scroll up', 'scroll_up --allow-fallback=shifted,ascii ctrl+p scroll_by -1')
 map('Scroll up', 'scroll_up --allow-fallback=shifted,ascii ctrl+y scroll_by -1')
-map('Scroll up', 'scroll_up --allow-fallback=shifted,ascii ctrl+k scroll_by -1')
 map('Scroll up', 'scroll_up --allow-fallback=shifted,ascii shift+k scroll_by -1')
 
+map(
+    'Scroll down continuously',
+    'auto_scroll_down --allow-fallback=shifted,ascii ctrl+j auto_scroll down',
+    long_text="""
+Scroll the text continuously, without any further input. Pressing the key again
+speeds up, the key for the opposite direction slows down, pausing at the slowest
+speed. While scrolling, :kbd:`space` pauses and resumes and :kbd:`esc` stops.
+The keys that scroll, and the mouse wheel, move as usual, without stopping.
+The initial speed is set by :opt:`auto_scroll_speed`.
+""",
+)
+map('Scroll up continuously', 'auto_scroll_up --allow-fallback=shifted,ascii ctrl+k auto_scroll up')
 map('Scroll to top', 'scroll_top home scroll_to start')
 map('Scroll to top', 'scroll_top --allow-fallback=shifted,ascii g scroll_to start')
 map('Scroll to top', 'scroll_top < scroll_to start')
@@ -923,7 +943,8 @@ too large and has no escape codes of its own. With :code:`auto`, the language
 of a file is detected from its name and contents, and text that is read from
 STDIN is not highlighted. The config files of kitty and its kittens, such as
 :file:`kitty.conf` and :file:`.conf` files in a :file:`kitty` config directory,
-are highlighted as such, the name of their language being :code:`kitty`, as
+are highlighted as such, the name of their language being :code:`kitty`,
+except for :file:`domains.conf`, whose language is :code:`kitty-domains`, as
 are session files, whose language is :code:`session`. With :code:`never`,
 nothing is highlighted. Otherwise,
 it is the language to highlight all of the text in, which is then highlighted

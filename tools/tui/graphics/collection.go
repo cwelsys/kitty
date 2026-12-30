@@ -26,20 +26,29 @@ type rendering struct {
 	image_id uint32
 }
 
+// The temporary files and shared memory objects of an image, one per frame
 type temp_resource struct {
-	path string
-	mmap shm.MMap
+	paths []string
+	mmaps []shm.MMap
 }
 
 func (self *temp_resource) remove() {
-	if self.path != "" {
-		os.Remove(self.path)
-		self.path = ""
+	for _, path := range self.paths {
+		os.Remove(path)
 	}
-	if self.mmap != nil {
-		_ = self.mmap.Unlink()
-		self.mmap = nil
+	for _, m := range self.mmaps {
+		_ = m.Unlink()
 	}
+	self.paths, self.mmaps = nil, nil
+}
+
+func resource_for(temp_file_map map[uint32]*temp_resource, image_id uint32) *temp_resource {
+	ans := temp_file_map[image_id]
+	if ans == nil {
+		ans = &temp_resource{}
+		temp_file_map[image_id] = ans
+	}
+	return ans
 }
 
 type Image struct {
@@ -60,10 +69,14 @@ func NewImage() *Image {
 }
 
 type ImageCollection struct {
-	Shm_supported, Files_supported      atomic.Bool
-	detection_file_id, detection_shm_id uint32
-	temp_file_map                       map[uint32]*temp_resource
-	running_in_tmux                     bool
+	Shm_supported, Files_supported atomic.Bool
+	// Whether the terminal supports t=S and t=T
+	Verified_shm_supported, Verified_temp_files_supported atomic.Bool
+	detection_file_id, detection_shm_id                   uint32
+	detection_verified_file_id, detection_verified_shm_id uint32
+	temp_file_map                                         map[uint32]*temp_resource
+	running_in_tmux                                       bool
+	zstd                                                  ZstdSupport
 
 	mutex            sync.Mutex
 	image_id_counter uint32
@@ -188,29 +201,49 @@ func (self *ImageCollection) Initialize(lp *loop.Loop) {
 		self.running_in_tmux = true
 	}
 	if !self.running_in_tmux {
-		g := func(t GRT_t, payload string) uint32 {
-			self.image_id_counter++
-			g1 := self.new_graphics_command()
-			g1.SetTransmission(t).SetAction(GRT_action_query).SetImageId(self.image_id_counter).SetDataWidth(1).SetDataHeight(1).SetFormat(
-				GRT_format_rgb).SetDataSize(uint64(len(payload)))
-			_ = g1.WriteWithPayloadToLoop(lp, utils.UnsafeStringToBytes(payload))
-			return self.image_id_counter
-		}
-		tf, err := images.CreateTempInRAM()
-		if err == nil {
-			if _, err = tf.Write([]byte{1, 2, 3}); err == nil {
-				self.detection_file_id = g(GRT_transmission_tempfile, tf.Name())
-				self.temp_file_map[self.detection_file_id] = &temp_resource{path: tf.Name()}
+		// each query needs its own file and object, as the terminal removes them
+		for _, verified := range []bool{false, true} {
+			tf, err := images.CreateTempInRAM()
+			if err != nil {
+				continue
 			}
+			self.image_id_counter++
+			gc := self.new_graphics_command()
+			payload, err := gc.WriteTemporaryFile(tf, []byte{1, 2, 3}, verified)
 			tf.Close()
+			if err != nil {
+				os.Remove(tf.Name())
+				continue
+			}
+			gc.SetAction(GRT_action_query).SetImageId(self.image_id_counter).SetDataWidth(1).SetDataHeight(1).SetFormat(GRT_format_rgb)
+			_ = gc.WriteWithPayloadToLoop(lp, payload)
+			if verified {
+				self.detection_verified_file_id = self.image_id_counter
+			} else {
+				self.detection_file_id = self.image_id_counter
+			}
+			self.temp_file_map[self.image_id_counter] = &temp_resource{paths: []string{tf.Name()}}
 		}
-		sf, err := shm.CreateTemp("icat-", 3)
-		if err == nil {
-			copy(sf.Slice(), []byte{1, 2, 3})
+		for _, verified := range []bool{false, true} {
+			self.image_id_counter++
+			gc := self.new_graphics_command()
+			sf, data, payload, err := gc.CreateSharedMemory("icat-*", 3, verified)
+			if err != nil {
+				continue
+			}
+			copy(data, []byte{1, 2, 3})
 			sf.Close()
-			self.detection_shm_id = g(GRT_transmission_sharedmem, sf.Name())
-			self.temp_file_map[self.detection_shm_id] = &temp_resource{mmap: sf}
+			gc.SetAction(GRT_action_query).SetImageId(self.image_id_counter).SetDataWidth(1).SetDataHeight(1).SetFormat(GRT_format_rgb)
+			_ = gc.WriteWithPayloadToLoop(lp, payload)
+			if verified {
+				self.detection_verified_shm_id = self.image_id_counter
+			} else {
+				self.detection_shm_id = self.image_id_counter
+			}
+			self.temp_file_map[self.image_id_counter] = &temp_resource{mmaps: []shm.MMap{sf}}
 		}
+		_ = self.zstd.WriteQueriesToLoop(lp, *self.new_graphics_command(), self.image_id_counter+1)
+		self.image_id_counter += NumOfZstdQueries
 	}
 }
 
@@ -249,28 +282,28 @@ func (self *ImageCollection) mark_img_as_needing_transmission(id uint32) bool {
 // Handle graphics response. Returns false if an image needs re-transmission because
 // the terminal replied with ENOENT for a placement
 func (self *ImageCollection) HandleGraphicsCommand(gc *GraphicsCommand) bool {
-	switch gc.ImageId() {
-	case self.detection_file_id:
-		if gc.ResponseMessage() == "OK" {
-			self.Files_supported.Store(true)
-		} else {
-			if tr := self.temp_file_map[gc.ImageId()]; tr != nil {
-				tr.remove()
-			}
-		}
-		delete(self.temp_file_map, gc.ImageId())
-		self.detection_file_id = 0
+	if self.zstd.HandleResponse(gc) {
 		return true
-	case self.detection_shm_id:
+	}
+	for _, d := range []struct {
+		id        *uint32
+		supported *atomic.Bool
+	}{
+		{&self.detection_file_id, &self.Files_supported},
+		{&self.detection_shm_id, &self.Shm_supported},
+		{&self.detection_verified_file_id, &self.Verified_temp_files_supported},
+		{&self.detection_verified_shm_id, &self.Verified_shm_supported},
+	} {
+		if *d.id == 0 || gc.ImageId() != *d.id {
+			continue
+		}
 		if gc.ResponseMessage() == "OK" {
-			self.Shm_supported.Store(true)
-		} else {
-			if tr := self.temp_file_map[gc.ImageId()]; tr != nil {
-				tr.remove()
-			}
+			d.supported.Store(true)
+		} else if tr := self.temp_file_map[gc.ImageId()]; tr != nil {
+			tr.remove()
 		}
 		delete(self.temp_file_map, gc.ImageId())
-		self.detection_shm_id = 0
+		*d.id = 0
 		return true
 	}
 	if is_transmission_response := gc.PlacementId() == 0; is_transmission_response {
@@ -332,7 +365,7 @@ func (self *ImageCollection) new_graphics_command() *GraphicsCommand {
 	return &gc
 }
 
-func transmit_by_escape_code(lp *loop.Loop, image_id uint32, temp_file_map map[uint32]*temp_resource, frame *images.ImageFrame, gc *GraphicsCommand) {
+func transmit_by_escape_code(lp *loop.Loop, image_id uint32, temp_file_map map[uint32]*temp_resource, frame *images.ImageFrame, gc *GraphicsCommand, _ bool) {
 	atomic := lp.IsAtomicUpdateActive()
 	lp.EndAtomicUpdate()
 	gc.SetTransmission(GRT_transmission_direct)
@@ -343,34 +376,37 @@ func transmit_by_escape_code(lp *loop.Loop, image_id uint32, temp_file_map map[u
 	}
 }
 
-func transmit_by_shm(lp *loop.Loop, image_id uint32, temp_file_map map[uint32]*temp_resource, frame *images.ImageFrame, gc *GraphicsCommand) {
-	mmap, err := frame.DataAsSHM("kdiff-img-*")
+func transmit_by_shm(lp *loop.Loop, image_id uint32, temp_file_map map[uint32]*temp_resource, frame *images.ImageFrame, gc *GraphicsCommand, verified bool) {
+	_, _, _, data := frame.Data()
+	mmap, dest, payload, err := gc.CreateSharedMemory("kdiff-img-*", uint64(len(data)), verified)
 	if err != nil {
-		transmit_by_escape_code(lp, image_id, temp_file_map, frame, gc)
+		gc.SetDataSize(0)
+		transmit_by_escape_code(lp, image_id, temp_file_map, frame, gc, verified)
 		return
 	}
+	copy(dest, data)
 	mmap.Close()
-	temp_file_map[image_id] = &temp_resource{mmap: mmap}
-	gc.SetTransmission(GRT_transmission_sharedmem)
-	_ = gc.WriteWithPayloadToLoop(lp, utils.UnsafeStringToBytes(mmap.Name()))
+	r := resource_for(temp_file_map, image_id)
+	r.mmaps = append(r.mmaps, mmap)
+	_ = gc.WriteWithPayloadToLoop(lp, payload)
 }
 
-func transmit_by_file(lp *loop.Loop, image_id uint32, temp_file_map map[uint32]*temp_resource, frame *images.ImageFrame, gc *GraphicsCommand) {
+func transmit_by_file(lp *loop.Loop, image_id uint32, temp_file_map map[uint32]*temp_resource, frame *images.ImageFrame, gc *GraphicsCommand, verified bool) {
 	f, err := images.CreateTempInRAM()
 	if err != nil {
-		transmit_by_escape_code(lp, image_id, temp_file_map, frame, gc)
+		transmit_by_escape_code(lp, image_id, temp_file_map, frame, gc, verified)
 		return
 	}
 	defer f.Close()
-	temp_file_map[image_id] = &temp_resource{path: f.Name()}
+	r := resource_for(temp_file_map, image_id)
+	r.paths = append(r.paths, f.Name())
 	_, _, _, data := frame.Data()
-	_, err = f.Write(data)
+	payload, err := gc.WriteTemporaryFile(f, data, verified)
 	if err != nil {
-		transmit_by_escape_code(lp, image_id, temp_file_map, frame, gc)
+		transmit_by_escape_code(lp, image_id, temp_file_map, frame, gc, verified)
 		return
 	}
-	gc.SetTransmission(GRT_transmission_tempfile)
-	_ = gc.WriteWithPayloadToLoop(lp, utils.UnsafeStringToBytes(f.Name()))
+	_ = gc.WriteWithPayloadToLoop(lp, payload)
 }
 
 func (self *ImageCollection) transmit_rendering(lp *loop.Loop, r *rendering) {
@@ -379,11 +415,12 @@ func (self *ImageCollection) transmit_rendering(lp *loop.Loop, r *rendering) {
 		r.image_id = self.image_id_counter
 	}
 	is_animated := len(r.img.Frames) > 0
-	transmit := transmit_by_escape_code
-	if self.Shm_supported.Load() {
-		transmit = transmit_by_shm
-	} else if self.Files_supported.Load() {
-		transmit = transmit_by_file
+	transmit, verified := transmit_by_escape_code, false
+	verified_shm, verified_files := self.Verified_shm_supported.Load(), self.Verified_temp_files_supported.Load()
+	if verified_shm || self.Shm_supported.Load() {
+		transmit, verified = transmit_by_shm, verified_shm
+	} else if verified_files || self.Files_supported.Load() {
+		transmit, verified = transmit_by_file, verified_files
 	}
 
 	frame_control_cmd := self.new_graphics_command()
@@ -391,6 +428,7 @@ func (self *ImageCollection) transmit_rendering(lp *loop.Loop, r *rendering) {
 	for frame_num, frame := range r.img.Frames {
 		gc := self.new_graphics_command()
 		gc.SetImageId(r.image_id)
+		gc.UseZstd = self.zstd.Supported()
 		gc.SetDataWidth(uint64(frame.Width)).SetDataHeight(uint64(frame.Height))
 		if frame.Is_opaque {
 			gc.SetFormat(GRT_format_rgb)
@@ -410,7 +448,7 @@ func (self *ImageCollection) transmit_rendering(lp *loop.Loop, r *rendering) {
 			}
 			gc.SetLeftEdge(uint64(frame.Left)).SetTopEdge(uint64(frame.Top))
 		}
-		transmit(lp, r.image_id, self.temp_file_map, frame, gc)
+		transmit(lp, r.image_id, self.temp_file_map, frame, gc, verified)
 		if is_animated {
 			switch frame_num {
 			case 0:

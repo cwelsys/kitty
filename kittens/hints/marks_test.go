@@ -81,9 +81,32 @@ func TestHintMarking(t *testing.T) {
 	r("(https://a.com/f(x(1))(2)/y) z", "https://a.com/f(x(1))(2)/y")
 	r("(https://a.com/a_(b)c) d", "https://a.com/a_(b)c")
 	r("[https://a.com/x]", "https://a.com/x")
+	for _, x := range []string{
+		"http://[::1]", "http://[::1]:80/x", "http://u:p@[2001:db8::1]/x", "http://[fe80::1%25eth0]/", "http://[::ffff:1.2.3.4]",
+	} {
+		r(x, x)
+		r("["+x+"]", x)
+		r("("+x+").", x)
+		r("link:"+x+"[txt]", x)
+	}
+	r("http://a.com[1]", "http://a.com")
+	r("http://a.com/x@[::1]", "http://a.com/x@")
+	r("http://[::1]/a[0]", "http://[::1]/a")
+	r("http://[...] x")
+	opts.UrlExcludedCharacters = "["
+	r("http://[::1]/x")
+	opts.UrlExcludedCharacters = ""
 	r(`"`+u+`" (x)`, u)
+	r("<li>"+u+"x</li>", u+"x")
+	r("see `"+u+"x`, ok", u+"x")
+	r(`url=`+u+`x"next`, u+"x")
+	r("url="+u+"x>next", u+"x")
+	r(u+"x\U0010fffe", u+"x")
+	r(u+"x\U0010ffff", u+"x")
 	r("(https://a.com/f(x) and later)", "https://a.com/f(x)")
 	r("(https://a.com/x and more)", "https://a.com/x")
+	r("(https://a.com/x.) y", "https://a.com/x")
+	r("(https://a.com/f(x)?).", "https://a.com/f(x)")
 	opts.UrlPrefixes = "git+ssh,ssh,web.demo"
 	r("git+ssh://example.org", "git+ssh://example.org")
 	r("web.demo://example.org", "web.demo://example.org")
@@ -156,7 +179,18 @@ func TestHintMarking(t *testing.T) {
 	r(`2600:1901:0:b2bd::`, `2600:1901:0:b2bd::`) // ifconfig.me
 	r(`::1`, `::1`)
 	r(`255.255.255.256`)
+	r(`::ffff:192.168.1.1 64:ff9b::192.0.2.1.`, `::ffff:192.168.1.1`, `64:ff9b::192.0.2.1`)
+	r(`::ffff:999.1.1.1`)
 	r(`:1`)
+	r(`std::vector`)
+	r(`Foo::bar and std::cout`)
+	r(`addr ::1, fe80::1%lo0`, `::1`, `fe80::1`)
+	r(`inet6:fe80::1 src:2001:db8::1`, `fe80::1`, `2001:db8::1`)
+	r(`[IPv6:2001:db8::1] IPv6:::1`, `2001:db8::1`, `::1`)
+	r(`host_fe80::1`, `fe80::1`)
+	r(`my_d:: Vec::<u8>`)
+	r(`Ünï::Add Straße::Bar e` + "\u0301" + `::Add ::é`)
+	r(`地址fe80::1です サーバー::1`, `fe80::1`, `::1`)
 
 	reset()
 	opts.Type = "line"
@@ -198,6 +232,8 @@ func TestHintMarking(t *testing.T) {
 	// the bidi controls kitty writes around the text of a paragraph are not part of it
 	r("\x1b[m\x1b[8h\x1b[?2501h\x1b[2 kone two\x1b[8l\x1b[?2501l\x1b[0 k\n\x1b[mx", `one`, `two`, `x`)
 	r("fōtiz час a\u0310b ", `fōtiz`, `час`, "a\u0310b")
+	r("one caf\ufffd two", `one`, `caf`, `two`)
+	r("one caf\xff two", `one`, `caf`, `two`)
 
 	reset()
 	tdir := t.TempDir()
@@ -220,6 +256,50 @@ def mark(text, args, Mark, extra_cli_args, *a):
 	opts.Regex = "b"
 	os.WriteFile(simple, []byte(""), 0o600)
 	r("a b", `b`)
+}
+
+func TestHintChooseEntry(t *testing.T) {
+	type entry struct {
+		Text  string
+		Index int
+	}
+	// the text is what Boss.choose_entry() creates
+	for _, x := range []struct {
+		text     string
+		expected []entry
+	}{
+		{"title\r\n \r\n: one\r\n: two", []entry{{": one", 0}, {": two", 1}}},
+		// entries that cannot be chosen are counted
+		{"title\r\n \r\n: one\r\nCurrent tab: x\r\n: 漢字 😍", []entry{{": one", 0}, {": 漢字 😍", 2}}},
+		{"title\r\nsubtitle\r\n \r\nCurrent tab: x\r\n: two", []entry{{": two", 1}}},
+		// longer than the width of the window
+		{"title\r\n \r\n: " + strings.Repeat("a", 50) + "\r\n: two", []entry{{": " + strings.Repeat("a", 50), 0}, {": two", 1}}},
+	} {
+		text, marks, index_map, err := find_marks(convert_text(x.text, 20), &Options{Ascending: true, CustomizeProcessing: kitty.HintsChooseEntryProcessor})
+		if err != nil {
+			t.Fatalf("%#v failed with error: %s", x.text, err)
+		}
+		actual := utils.Map(func(m Mark) entry { return entry{m.Text, m.Groupdict["index"].(int)} }, marks)
+		if diff := cmp.Diff(x.expected, actual); diff != "" {
+			t.Fatalf("%#v failed:\n%s", x.text, diff)
+		}
+		for _, m := range marks {
+			if diff := cmp.Diff(m.Text, strings.ReplaceAll(text[m.Start:m.End], "\x00", "")); diff != "" {
+				t.Fatalf("Mark start (%d) and end (%d) dont point to correct offset in text for %#v\n%s", m.Start, m.End, x.text, diff)
+			}
+			if index_map[m.Index].Text != m.Text {
+				t.Fatalf("Incorrect index map for %#v", x.text)
+			}
+		}
+	}
+	// sent by a kitty that was started before it was upgraded
+	if _, marks, _, err := find_marks(convert_text("title\r\n \r\n: one", 20), &Options{CustomizeProcessing: legacy_choose_entry_processor}); err != nil || len(marks) != 1 {
+		t.Fatalf("The old processor value failed with marks: %#v and error: %v", marks, err)
+	}
+	var e *ErrNoMatches
+	if _, _, _, err := find_marks(convert_text("title\r\n \r\nCurrent tab: x", 20), &Options{CustomizeProcessing: kitty.HintsChooseEntryProcessor}); !errors.As(err, &e) {
+		t.Fatalf("Did not get a no matches error when there is nothing to choose: %v", err)
+	}
 }
 
 func TestHintURLPrefixesFromConfig(t *testing.T) {

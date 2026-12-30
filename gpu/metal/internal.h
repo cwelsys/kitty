@@ -12,10 +12,11 @@
 // does automatically:
 //
 // * Commands are encoded into the current command buffer, created when first
-//   needed. It is committed when a surface is presented, or when the CPU
-//   needs the results, such as when reading back pixels. At most
-//   NUM_IN_FLIGHT command buffers are in flight, creating a new one waits
-//   for the oldest to complete, which throttles the CPU.
+//   needed. It is committed when a surface is presented, when the CPU needs
+//   the results, such as when reading back pixels, or when it has many
+//   uploads, see allocate_staging(). At most NUM_IN_FLIGHT command buffers
+//   are in flight, creating a new one waits for the oldest to complete, which
+//   throttles the CPU.
 // * Every command buffer has a serial number, the completed handler of the
 //   command buffer records when it has completed. It runs on a thread owned
 //   by Metal, so it only touches atomics and the in flight semaphore.
@@ -55,6 +56,7 @@
 
 #define _GNU_SOURCE // for strdup() with glibc, has no effect on Darwin
 #include "../api.h"
+#include "../lag.h"
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -98,6 +100,14 @@
 #define MAX_STAGING_CHUNKS 16
 // The size of the staging buffers that small uploads are sub-allocated from
 #define STAGING_CHUNK_SIZE (4u * 1024u * 1024u)
+// Staging buffers not used by this many of the latest command buffers are
+// released. More than NUM_IN_FLIGHT, so that those used by an animation are kept.
+#define STAGING_CHUNK_MAX_AGE 16u
+// The maximum number of uploads encoded into a command buffer before it is
+// committed, as it keeps their textures alive
+#define MAX_UPLOADS_PER_COMMAND_BUFFER 1024u
+// The maximum total size of those uploads, except for a single larger upload
+#define MAX_UPLOAD_BYTES_PER_COMMAND_BUFFER ((size_t)MAX_STAGING_CHUNKS * STAGING_CHUNK_SIZE)
 // The limits of the Mac2 and Apple7 GPU families, see the Metal feature set tables
 #define MAX_TEXTURE_SIZE 16384u
 #define MAX_TEXTURE_LAYERS 2048u
@@ -210,6 +220,17 @@ typedef struct RenderImage {
 // }}}
 
 // Surfaces {{{
+// An object because Metal can update it, from its own thread, after the surface is destroyed
+@interface PresentationLag : NSObject {
+    FrameLag lag;
+    _Atomic CFTimeInterval skip_requested_at;
+  @public
+    _Atomic CFTimeInterval gpu_time;
+}
+- (void)frameCommittedAt:(CFTimeInterval)committed shownAt:(CFTimeInterval)shown;
+- (bool)takeSkip;
+@end
+
 typedef struct Surface {
     NSView *view;
     CAMetalLayer *layer;
@@ -220,6 +241,10 @@ typedef struct Surface {
     // the surface was last presented, along with its view for encoding to sRGB
     id<CAMetalDrawable> drawable;
     id<MTLTexture> drawable_srgb_view;
+    // Acquires the next drawable in another thread, started when one is presented
+    NSInvocationOperation *next_drawable;
+    CFTimeInterval presented_at;
+    PresentationLag *lag;
     struct Surface *prev, *next;
 } Surface;
 // }}}
@@ -257,6 +282,7 @@ typedef struct Driver {
     id<MTLBlitCommandEncoder> blit; // the active blit encoder, nil if none
     StagingChunk staging[MAX_STAGING_CHUNKS];
     size_t num_staging;
+    size_t num_uploads, staging_used; // staging allocations and their total size since the last commit
 
     // Shared objects
     id<MTLBuffer> quad_indices;
@@ -423,6 +449,8 @@ void surface_destroy(void *driver, gpu_surface_t surface);
 bool make_surface_current(void *driver, gpu_surface_t surface);
 gpu_surface_t get_current_surface(void *driver);
 void surface_resize(void *driver, gpu_surface_t surface, uint32_t width, uint32_t height);
+bool surface_is_ready(void *driver, gpu_surface_t surface, bool *skip_refresh);
+double surface_gpu_time(void *driver, gpu_surface_t surface);
 bool surface_present(void *driver, gpu_surface_t surface);
 void surface_set_swap_interval(void *driver, gpu_surface_t surface, int interval);
 void surface_native_changed(void *driver, gpu_surface_t surface);

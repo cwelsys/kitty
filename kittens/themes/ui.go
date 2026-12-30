@@ -428,6 +428,8 @@ func center_string(x string, width int) string {
 	return strings.Repeat(" ", utils.Max(0, spaces)) + x + strings.Repeat(" ", utils.Max(0, width-(spaces+l)))
 }
 
+var whitespace_pat = regexp.MustCompile(`\s+`)
+
 func (self *handler) draw_theme_demo() {
 	ssz, err := self.lp.ScreenSize()
 	if err != nil {
@@ -446,7 +448,6 @@ func (self *handler) draw_theme_demo() {
 	y := 0
 	colors := strings.Split(`black red green yellow blue magenta cyan white`, ` `)
 	trunc := sz/8 - 1
-	pat := regexp.MustCompile(`\s+`)
 
 	next_line := func() {
 		self.lp.QueueWriteString("\r")
@@ -456,7 +457,7 @@ func (self *handler) draw_theme_demo() {
 	}
 
 	write_para := func(text string) {
-		text = pat.ReplaceAllLiteralString(text, " ")
+		text = whitespace_pat.ReplaceAllLiteralString(text, " ")
 		for text != "" {
 			t, sp := wcswidth.TruncateToVisualLengthWithWidth(text, sz)
 			self.lp.QueueWriteString(t)
@@ -525,34 +526,34 @@ func (self *handler) on_accepting_key_event(ev *loop.KeyEvent) error {
 		return nil
 	}
 	if ac := self.shortcut_tracker.Match(ev, self.keyboard_shortcuts); ac != nil {
+		theme := self.themes_list.CurrentTheme()
+		var err error
 		switch ac.Name {
 		case "quit":
 			self.lp.Quit(0)
+			return nil
 		case "abort":
 			self.state = BROWSING
 			self.draw_screen()
+			return nil
 		case "place_theme":
-			self.themes_list.CurrentTheme().SaveInDir(utils.ConfigDir())
-			self.update_recent()
-			self.lp.Quit(0)
+			err = theme.SaveInDir(utils.ConfigDir())
 		case "modify_conf":
-			self.themes_list.CurrentTheme().SaveInConf(utils.ConfigDir(), self.opts.ReloadIn, self.opts.ConfigFileName)
-			self.update_recent()
-			self.lp.Quit(0)
+			err = theme.SaveInConf(utils.ConfigDir(), self.opts.ReloadIn, self.opts.ConfigFileName)
 		case "dark_scheme":
-			self.themes_list.CurrentTheme().SaveInFile(utils.ConfigDir(), kitty.DarkThemeFileName)
-			self.update_recent()
-			self.lp.Quit(0)
+			err = theme.SaveInFile(utils.ConfigDir(), kitty.DarkThemeFileName)
 		case "light_scheme":
-			self.themes_list.CurrentTheme().SaveInFile(utils.ConfigDir(), kitty.LightThemeFileName)
-			self.update_recent()
-			self.lp.Quit(0)
+			err = theme.SaveInFile(utils.ConfigDir(), kitty.LightThemeFileName)
 		case "no_preference":
-			self.themes_list.CurrentTheme().SaveInFile(utils.ConfigDir(), kitty.NoPreferenceThemeFileName)
-			self.update_recent()
-			self.lp.Quit(0)
+			err = theme.SaveInFile(utils.ConfigDir(), kitty.NoPreferenceThemeFileName)
+		default:
+			return nil
 		}
-		return nil
+		if err != nil {
+			return err
+		}
+		self.update_recent()
+		self.lp.Quit(0)
 	}
 	return nil
 }
@@ -624,7 +625,7 @@ func (self *handler) update_search() {
 func (self *handler) on_text(text string, a, b bool) error {
 	if self.state == SEARCHING {
 		err := self.rl.OnText(text, a, b)
-		if err != nil {
+		if err != nil || b { // the text is added only at the end of the paste
 			return err
 		}
 		self.update_search()

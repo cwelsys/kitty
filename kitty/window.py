@@ -3,6 +3,7 @@
 
 import json
 import os
+import posixpath
 import re
 import sys
 import weakref
@@ -41,8 +42,8 @@ from .constants import (
     unserialize_launch_flag,
     wakeup_io_loop,
 )
-from .domains import ssh_cmdline_for_domain
 from .fast_data_types import (
+    COLOR_LAYER_DOMAIN,
     CURSOR_BEAM,
     CURSOR_BLOCK,
     CURSOR_UNDERLINE,
@@ -90,6 +91,7 @@ from .fast_data_types import (
     monotonic,
     mouse_selection,
     move_cursor_to_mouse_if_in_prompt,
+    patch_color_profiles,
     pointer_name_to_css_name,
     pt_to_px,
     remove_timer,
@@ -124,7 +126,6 @@ from .utils import (
     escape_for_display_to_user,
     is_same_executable,
     key_val_matcher,
-    kitty_ansi_sanitizer_pat,
     known_shell_names,
     log_error,
     open_cmd,
@@ -158,6 +159,7 @@ if TYPE_CHECKING:
 
     from .fast_data_types import MousePosition
     from .file_transmission import FileTransmission
+    from .launch import EditHandshake
     from .notifications import OnlyWhen
 
 
@@ -553,11 +555,7 @@ def ignored_when_read_only[**P](func: Callable[Concatenate['Window', P], None]) 
 
 
 def pagerhist(screen: Screen, as_ansi: bool = False, add_wrap_markers: bool = True, upto_output_start: bool = False) -> str:
-    pht = screen.historybuf.pagerhist_as_text(upto_output_start)
-    if pht and (not as_ansi or not add_wrap_markers):
-        sanitizer = text_sanitizer(as_ansi, add_wrap_markers)
-        pht = sanitizer(pht)
-    return pht
+    return screen.historybuf.pagerhist_as_text(upto_output_start, not as_ansi, not add_wrap_markers)
 
 
 def as_text(
@@ -679,24 +677,6 @@ def load_paste_filter() -> Callable[[str], str]:
             return text
 
     return func
-
-
-def text_sanitizer(as_ansi: bool, add_wrap_markers: bool) -> Callable[[str], str]:
-    pat = kitty_ansi_sanitizer_pat()
-    ansi, wrap_markers = not as_ansi, not add_wrap_markers
-
-    def remove_wrap_markers(line: str) -> str:
-        return line.replace('\r', '')
-
-    def remove_sgr(line: str) -> str:
-        return str(pat.sub('', line))
-
-    def remove_both(line: str) -> str:
-        return str(pat.sub('', line.replace('\r', '')))
-
-    if ansi:
-        return remove_both if wrap_markers else remove_sgr
-    return remove_wrap_markers
 
 
 def cmd_output(
@@ -1121,11 +1101,17 @@ class Window:
         self.started_at = monotonic()
         self.created_at = time_ns()
         self.current_remote_data: list[str] = []
+        self.edit_handshake: 'EditHandshake | None' = None
+        self.old_edit_protocol_reported = False
         self.current_mouse_event_button = 0
         self.current_clipboard_read_ask: bool | None = None
         self.last_cmd_output_start_time = 0.0
         self.last_cmd_end_notification: tuple[int, 'OnlyWhen'] | None = None
         self.open_url_handler: 'OpenUrlHandler' = None
+        # The window whose text this one shows, such as a history pager, and the
+        # domain on another computer that window is in, see window_for_files()
+        self.text_source_window_id = 0
+        self.text_source_domain = ''
         self.last_cmd_cmdline = ''
         self.last_cmd_exit_status = 0
         self.actions_on_close: list[Callable[['Window'], None]] = []
@@ -1192,6 +1178,11 @@ class Window:
         if copy_colors_from is not None:
             self.screen.copy_colors_from(copy_colors_from.screen)
             self.session_color_schemes.copy_from(copy_colors_from.session_color_schemes)
+        # The domain whose colors are shown, that of the window colors are copied from, for example,
+        # for overlays, unless this window is in a domain
+        self.color_domain = child.domain_address or (copy_colors_from.color_domain if copy_colors_from is not None else '')
+        if self.color_domain:
+            self.apply_domain_colors(notify_on_bg_change=False)
         self.remote_control_passwords = remote_control_passwords
         self.allow_remote_control = allow_remote_control
         self.scroll_animation = ScrollAnimation()
@@ -1765,7 +1756,24 @@ class Window:
             if get_boss().child_monitor.needs_write(self.id, data) is not True and not self.child.is_disconnected:
                 log_error(f'Failed to write to child {self.id} as it does not exist')
 
+    def write_reply_to_child(self, data: str) -> bool:
+        """
+        For replies that can be larger than the write buffer limit. Must not be
+        used for replies that any output can cause. Returns False if the reply
+        should be sent again later, as the program has not read earlier ones.
+        """
+        if self.child.is_read_only or self.child.is_disconnected:
+            return True
+        return get_boss().child_monitor.needs_write_reply(self.id, data.encode('utf-8'))
+
+    def match_state_changed(self) -> None:
+        # The --when-focus-on condition of a pending shortcut can depend on it.
+        # Deferred as this window may still be under construction.
+        if get_options().multi_key_hint_delay >= 0:
+            get_boss().mappings.defer_key_hint_sync()
+
     def title_updated(self) -> None:
+        self.match_state_changed()
         update_window_title(self.os_window_id, self.tab_id, self.id, self.title)
         t = self.tabref()
         if t is not None:
@@ -1846,6 +1854,7 @@ class Window:
         mark_os_window_dirty(self.os_window_id)
         if self.child.domain_address:
             get_boss().domains.on_layout_change()
+        self.match_state_changed()
 
     # screen callbacks {{{
 
@@ -1983,26 +1992,13 @@ class Window:
         if hyperlink_id:
             if not opts.allow_hyperlinks:
                 return
-            from urllib.parse import unquote, urlparse, urlunparse
-
-            try:
-                purl = urlparse(url)
-            except Exception:
+            if self.handle_remote_file_url(url, is_remote):
                 return
-            if not purl.scheme or purl.scheme == 'file':
-                if is_remote is None and purl.netloc:
-                    from .utils import get_hostname
+            from urllib.parse import urlparse, urlunparse
 
-                    remote_hostname = purl.netloc.partition(':')[0]
-                    is_remote = bool(remote_hostname) and remote_hostname not in (get_hostname(), 'localhost')
-                if is_remote:
-                    # No hostname or localhost means the machine the program
-                    # runs on, which is not known
-                    netloc = '' if purl.netloc.partition(':')[0] in ('', 'localhost') else purl.netloc
-                    self.handle_remote_file(netloc, unquote(purl.path))
-                    return
-                if purl.netloc:
-                    url = urlunparse(purl._replace(netloc=''))
+            purl = urlparse(url)
+            if purl.netloc and purl.scheme in ('', 'file'):
+                url = urlunparse(purl._replace(netloc=''))
             if opts.allow_hyperlinks & 0b10:
                 from kittens.tui.operations import styled
 
@@ -2023,7 +2019,86 @@ class Window:
                     title=_('Hyperlink activated'),
                 )
                 return
+        elif url[:5].lower() == 'file:' and self.handle_remote_file_url(url, is_remote):
+            # A URL in the text, unlike a hyperlink, is only a file if it says so
+            return
         boss.open_url(url, cwd=cwd)
+
+    def set_text_source(self, window: 'Window') -> None:
+        """This window shows text from window, links in it refer to files where window is"""
+        if window.text_source_window_id:
+            self.text_source_window_id, self.text_source_domain = window.text_source_window_id, window.text_source_domain
+        else:
+            self.text_source_window_id, self.text_source_domain = window.id, window.child.remote_domain
+
+    def window_for_files(self) -> 'Window | None':
+        """
+        The window that files named in the text of this window belong to. None if
+        they are on another computer and the window connected to it is closed.
+        """
+        # A program run in a domain, showing text of a window on this computer
+        if not self.text_source_window_id or (self.child.remote_domain and not self.text_source_domain):
+            return self
+        source = get_boss().window_id_map.get(self.text_source_window_id)
+        if source is not None:
+            return source
+        return None if self.text_source_domain else self
+
+    def handle_remote_file_url(self, url: str, is_remote: bool | None = None) -> bool:
+        """
+        If url refers to a file on another computer, ask the user what to do with
+        it. Returns True if the URL must not be opened on this computer.
+        """
+        from urllib.parse import unquote, urlsplit
+
+        try:
+            purl = urlsplit(url)
+        except ValueError as e:
+            log_error(f'Not opening the invalid URL: {url!r} with error: {e}')
+            return True
+        if purl.scheme not in ('', 'file'):
+            return False
+        window = self.window_for_files()
+        if window is None:
+            get_boss().show_error('Could not handle remote file', 'The window the file was named in has been closed')
+            return True
+        if window is not self:
+            # is_remote is about the program in this window, not the one that output the text
+            return window.handle_remote_file_url(url)
+        if self.child.remote_domain:
+            # containers can have the same hostname as this computer
+            is_remote = True
+        elif is_remote is None and purl.netloc:
+            from .utils import is_local_netloc
+
+            is_remote = not is_local_netloc(purl.netloc)
+        if not is_remote:
+            return False
+        # No hostname or localhost means the machine the program runs on, which is not known
+        from .utils import host_of_netloc, is_loopback_name
+
+        netloc = '' if is_loopback_name(host_of_netloc(purl.netloc)) else purl.netloc
+        self.handle_remote_file(netloc, unquote(purl.path))
+        return True
+
+    def handle_remote_path(self, path: str) -> bool:
+        """
+        If path, found in the text of this window, is of a file in a domain on
+        another computer, ask the user what to do with it. Returns True if it
+        must not be opened on this computer.
+        """
+        window = self.window_for_files()
+        if window is not None and not window.child.remote_domain:
+            return False
+        error = 'The window the file was named in has been closed'
+        if window is not None:
+            cwd = path_from_osc7_url(window.screen.last_reported_cwd) if window.screen.last_reported_cwd else ''
+            if not path.startswith('~') and (cwd or posixpath.isabs(path)):
+                window.handle_remote_file('', posixpath.join(cwd, path))
+                return True
+            error = f'The full path of {path} on the other computer is not known'
+        get_boss().show_error('Could not handle remote file', error)
+        return True
 
     def hyperlink_open_confirmed(self, url: str, cwd: str | None, q: str) -> None:
         if q == 'o':
@@ -2032,7 +2107,7 @@ class Window:
             set_clipboard_string(url)
 
     def handle_remote_file(self, netloc: str, remote_path: str) -> None:
-        from kittens.remote_file.main import is_ssh_kitten_sentinel
+        from kittens.remote_file.main import is_domain_sentinel, is_ssh_kitten_sentinel
         from kittens.ssh.utils import get_connection_data
 
         from .utils import SSHConnectionData
@@ -2043,7 +2118,7 @@ class Window:
             if any(os.path.basename((p['cmdline'] or [''])[0]) == 'ssh' for p in self.child.foreground_processes):
                 get_boss().show_error('Could not handle remote file', 'Files on a computer connected to from inside a domain cannot be opened')
                 return
-            conn_data = get_connection_data(ssh_cmdline_for_domain(self.child.remote_domain), extra_args=('kitten',))
+            conn_data = [is_domain_sentinel, self.child.remote_domain]
         elif self.ssh_kitten_cmdline():
             ssh_cmdline = sorted(self.child.foreground_processes, key=lambda p: p['pid'])[-1]['cmdline'] or ['']
             if 'ControlPath=' in ' '.join(ssh_cmdline):
@@ -2065,7 +2140,12 @@ class Window:
             return False
 
     def focus_changed(self, focused: bool) -> None:
-        if self.destroyed or self.ignore_focus_changes or self.is_focused == focused:
+        if self.destroyed or self.ignore_focus_changes:
+            return
+        # An OS window can regain focus after this window already became active.
+        if get_options().multi_key_hint_delay >= 0:
+            get_boss().mappings.sync_key_hints()
+        if self.is_focused == focused:
             return
         self.is_focused = focused
         call_watchers(weakref.ref(self), 'on_focus_change', {'focused': focused})
@@ -2381,6 +2461,32 @@ class Window:
             self.on_background_maybe_changed(bg_before)
         self.refresh()
 
+    def forget_inherited_domain_colors(self) -> None:
+        """For windows that are not part of the window their colors were copied from"""
+        if self.color_domain != self.child.domain_address:
+            self.color_domain = self.child.domain_address
+            self.apply_domain_colors()
+
+    def show_domain_colors_of(self, under: 'Window') -> None:
+        """For overlays that copied their colors from a window other than the one they are over"""
+        address = self.child.domain_address or under.color_domain
+        if self.color_domain != address:
+            self.color_domain = address
+            self.apply_domain_colors()
+
+    def apply_domain_colors(self, scheme: ColorSchemes | None = None, *, notify_on_bg_change: bool = True) -> None:
+        """Set the colors of color_domain, from domains.conf"""
+        bg_before = self.background_state() if notify_on_bg_change else None
+        cp = self.screen.color_profile
+        cp.reset_layer(COLOR_LAYER_DOMAIN)
+        if self.color_domain:
+            variants = get_boss().domains.colors_for(self.color_domain)
+            if variants and (spec := variants.get(glfw_get_system_color_theme() if scheme is None else scheme)):
+                patch_color_profiles(spec, None, (cp,), COLOR_LAYER_DOMAIN)
+        if bg_before is not None:
+            self.on_background_maybe_changed(bg_before)
+            self.refresh()
+
     def background_state(self) -> tuple[Color, bool]:
         # The current background color and whether the configured background is
         # dark, for use with on_background_maybe_changed()
@@ -2567,18 +2673,40 @@ class Window:
         msg = str(msgb, 'utf-8', 'replace')
         num, rest = msg.split(':', 1)
         max_size = get_options().clipboard_max_size * 1024 * 1024
-        if num == '0' or sum(map(len, self.current_remote_data)) > max_size:
+        if num == '0' or (max_size > 0 and sum(map(len, self.current_remote_data)) > max_size):
             self.current_remote_data = []
         self.current_remote_data.append(rest)
         return ''
 
     @ignored_when_read_only
     def handle_remote_edit(self, msg: memoryview) -> None:
-        cdata = self.append_remote_data(msg)
-        if cdata:
-            from .launch import remote_edit
+        # The protocol of edit-in-kitty before 1.0.0. Its replies would submit
+        # whatever is typed at a shell prompt and any output can contain its
+        # requests, so nothing is sent. Only the first part of a request is
+        # reported, ignoring requests to abort.
+        if msg[:2] != b'0:' or msg[2:16] == b'abort_signaled':
+            return
+        # only once, as the message takes keyboard focus and any output can cause it
+        if self.old_edit_protocol_reported:
+            return
+        self.old_edit_protocol_reported = True
+        get_boss().show_error(
+            _('edit-in-kitty is too old'),
+            _(
+                'The edit-in-kitty running in this window is too old to be used with this version of kitty.'
+                ' Update kitty on the computer it is running on, or if only the kitten is installed there,'
+                ' run: kitten update-self\n\nAfter closing this message, press Esc to stop edit-in-kitty.'
+            ),
+            window=self,
+        )
 
-            remote_edit(cdata, self)
+    @ignored_when_read_only
+    def handle_remote_edit2(self, msg: memoryview) -> None:
+        from .launch import EditHandshake
+
+        if self.edit_handshake is None:
+            self.edit_handshake = EditHandshake()
+        self.edit_handshake.handle(str(msg, 'utf-8', 'replace'), self)
 
     @ignored_when_read_only
     def handle_remote_clone(self, msg: memoryview) -> None:
@@ -2610,6 +2738,10 @@ class Window:
         from .shm import SharedMemory
 
         name = str(msgb, 'utf-8')
+        # the name comes from the output, do not touch unrelated objects
+        if not name.lstrip('/').startswith('askpass-'):
+            log_error(f'Ignoring ask request with invalid shared memory name: {name!r}')
+            return
         try:
             shm = SharedMemory(name=name)
         except OSError as err:
@@ -2619,8 +2751,8 @@ class Window:
             # The askpass client polls its own mapping for the answer, so
             # unlinking the name here does not affect it and prevents anyone
             # else from opening this object while we are using it.
-            shm.unlink()
             shm.verify_owner_and_mode()
+            shm.unlink()
             shm.seek(1)
             data = json.loads(shm.read_data_with_size())
             q = str(data['type'])
@@ -2669,6 +2801,13 @@ class Window:
             log_error(f'Ignoring ask request with unknown type: {q}')
 
     @ignored_when_read_only
+    def handle_domain_event(self, msg: memoryview) -> None:
+        # Sent by the daemon of a domain. The only event is state-end, which
+        # follows all of the state of the screen, including the data of its
+        # images, which can have output of the program in between. Nothing is
+        # done with it yet. As programs can send it too, it must not be trusted.
+        pass
+
     def handle_remote_print(self, msg: memoryview) -> None:
         text = process_remote_print(msg)
         print(text, end='', flush=True)
@@ -3296,7 +3435,8 @@ class Window:
         ans: list[str] = []
         if cwd:
             ans.append(f'--cwd={cwd}')
-        if self.allow_remote_control:
+        # In a domain passwords can be restrictions without allowing anything, they are ignored without this
+        if self.allow_remote_control or self.remote_control_passwords:
             ans.append('--allow-remote-control')
         if self.remote_control_passwords:
             import shlex
@@ -3607,7 +3747,7 @@ class Window:
         if text:
             if args:
                 open_cmd(args, text, cwd=cwd)
-            else:
+            elif text[:5].lower() != 'file:' or not self.handle_remote_file_url(text):
                 open_url(text, cwd=cwd)
 
     @ac('cp', 'Clear the current selection')

@@ -12,6 +12,7 @@ import shutil
 import signal
 import struct
 import sys
+import tempfile
 import termios
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -43,6 +44,7 @@ from kitty.fast_data_types import (
     monotonic,
     set_options,
 )
+from kitty.machine_id import system_id
 from kitty.options.parse import merge_result_dicts
 from kitty.options.types import Options, defaults
 from kitty.options.utils import mouse_wheel_buttons
@@ -93,6 +95,8 @@ class Callbacks:
         # The color callbacks need the screen's color profile, so always create
         # screens via this method to ensure it is set.
         s = Screen(self, lines, columns, scrollback, cell_width, cell_height, window_id, self)
+        # of the private image commands in the tests
+        s.set_image_command_token('tk')
         self.color_profile = s.color_profile
         return s
 
@@ -370,6 +374,11 @@ def cnv(x: object) -> object:
     return x
 
 
+def remove_shm(name: str) -> None:
+    with suppress(FileNotFoundError):
+        fast_data_types.shm_unlink(name)
+
+
 def unescape_bytes(x: object) -> bytes:
     if not isinstance(x, str):
         raise TypeError(f'Expected an escaped byte string, got: {x!r}')
@@ -409,6 +418,12 @@ class SharedTestStep(TypedDict, total=False):
     input: str
     graphics: str
     payload: str
+    file: str
+    file_name: str
+    file_removed: bool
+    file_metadata: str
+    shm: str
+    token: str
     events: list[object]
     lines: dict[str, str]
     chars: dict[str, str]
@@ -881,6 +896,34 @@ class BaseTest(TestCase):
                     if cy + n < scale:
                         self.ae(y + n, s.lines, f'{where} has its bottom rows removed')
 
+    def token_contents(self, data: bytes, wrong: str) -> bytes:
+        "The contents of a file or shared memory object for t=T or t=S, the header followed by data"
+        marker, token = b'tty-graphics-protocol'.ljust(48, b'\0'), bytes(range(0xA0, 0xB0))
+        match wrong:
+            case 'marker':
+                return marker.upper() + token + data
+            case 'short':
+                return marker + token[:-1]
+        return marker + token + data
+
+    def token_payload(self, name: str, wrong: str) -> str:
+        "The payload of t=T or t=S for the file or shared memory object name"
+        hex_token = bytes(range(0xA0, 0xB0)).hex()
+        match wrong:
+            case 'wrong':
+                hex_token = hex_token[:-1] + '0'
+            case 'uppercase':
+                hex_token = hex_token.upper()
+            case 'none':
+                return name
+            case 'nul':
+                name += '\0junk'
+            case 'ok' | 'marker' | 'short':
+                pass
+            case _:
+                raise ValueError(f'Unknown token: {wrong}')
+        return f'{hex_token}:{name}'
+
     def run_shared_buffer_test(self, test: SharedTest) -> None:
         # A test of a line or history buffer, see the description in kitty_tests/parser_tests.json
         self.set_options()
@@ -1029,8 +1072,44 @@ class BaseTest(TestCase):
                 for x in name.split('.'):
                     func = getattr(func, x)
                 result = cast(Callable[..., object], func)(*args)
+                if name == 'rescale_images':
+                    cell_size = args[0], args[1]
             if 'result' in step:
                 self.ae(step['result'], as_json(result), msg)
+            if 'file' in step:
+                if 'payload' in step:
+                    raise KeyError(f'{msg}: file and payload are alternatives')
+                # the payload is the name of a file with these contents
+                tdir = tempfile.TemporaryDirectory()
+                self.addCleanup(tdir.cleanup)
+                path = os.path.join(tdir.name, step.get('file_name', 'image'))
+                contents = unescape_bytes(step['file'])
+                payload = path
+                if token := step.get('token'):
+                    contents = self.token_contents(contents, token)
+                    payload = self.token_payload(path, token)
+                with open(path, 'wb') as f:
+                    f.write(contents)
+                step = {**step, 'payload': payload}
+                if wrong := step.get('file_metadata'):
+                    st = os.stat(path)
+                    metadata = {'size': st.st_size, 'mtime': st.st_mtime_ns, 'ctime': st.st_ctime_ns, 'file_id': st.st_ino}
+                    sid = system_id()
+                    if wrong == 'system_id':
+                        sid = '0' * len(sid)
+                    elif wrong == 'no_system_id':
+                        sid = ''
+                    elif wrong != 'ok':
+                        metadata[wrong] += 1
+                    step['payload'] = ':'.join(map(str, (*metadata.values(), sid, path)))
+            shm_name = ''
+            if 'shm' in step:
+                if 'payload' in step or 'file' in step:
+                    raise KeyError(f'{msg}: shm, file and payload are alternatives')
+                shm_name = f'/kitty-json-{os.getpid()}'
+                fast_data_types.shm_write(shm_name, self.token_contents(unescape_bytes(step['shm']), step['token']))
+                self.addCleanup(remove_shm, shm_name)
+                step = {**step, 'payload': self.token_payload(shm_name, step['token'])}
             if 'graphics' in step or 'payload' in step:
                 if 'input' in step or 'graphics' not in step:
                     raise KeyError(f'{msg}: payload and input need a graphics command, and are alternatives')
@@ -1137,6 +1216,16 @@ class BaseTest(TestCase):
                 self.assertTrue(w.startswith(pb) and w.endswith(sb) and len(w) >= len(pb) + len(sb), f'{msg} written: {w!r}')
                 middle = w[len(pb) : len(w) - len(sb)]
                 self.ae(sorted(str(x).encode() for x in params), sorted(middle.split(b';')) if middle else [], msg)
+            if 'file_removed' in step:
+                if shm_name:
+                    removed = False
+                    try:
+                        fast_data_types.shm_unlink(shm_name)
+                    except FileNotFoundError:
+                        removed = True
+                else:
+                    removed = not os.path.exists(path)
+                self.ae(step['file_removed'], removed, f'{msg} file_removed')
             if 'response_code' in step:
                 response = c.wtcbuf.decode('ascii')
                 self.ae(step['response_code'], response.partition(';')[2].partition('\x1b')[0].partition(':')[0] if response else None, msg)

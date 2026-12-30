@@ -227,6 +227,8 @@ type connection_data struct {
 	dont_create_shm    bool
 	// There is no tty on the remote host, the data is sent to the STDIN of the bootstrap script
 	read_from_stdin bool
+	// If not nil, files that cannot be copied are skipped, after calling it
+	on_copy_error func(error)
 
 	shm_name         string
 	script_type      string
@@ -326,11 +328,8 @@ func make_tarfile(cd *connection_data, get_local_env func(string) (string, bool)
 		}
 		return
 	}
-	for _, ci := range cd.host_opts.Copy {
-		err = ci.get_file_data(add, seen)
-		if err != nil {
-			return nil, err
-		}
+	if err = add_copy_files(cd.host_opts.Copy, add, seen, cd.on_copy_error); err != nil {
+		return nil, err
 	}
 	type fe struct {
 		arcname string
@@ -670,6 +669,28 @@ func load_color_schemes(names ...string) (ans map[string]map[string]string, err 
 	return
 }
 
+// The colors of the color schemes for each of the system color schemes, those
+// that have no color scheme of their own use fallback
+func color_scheme_payload(fallback, dark, light, no_preference string) (map[string]map[string]any, error) {
+	variants := map[string]string{"dark": dark, "light": light, "no_preference": no_preference}
+	for k, name := range variants {
+		if name == "" {
+			variants[k] = fallback
+		}
+	}
+	settings, err := load_color_schemes(slices.Collect(maps.Values(variants))...)
+	if err != nil {
+		return nil, err
+	}
+	payload := make(map[string]map[string]any, len(variants))
+	for k, name := range variants {
+		if name != "" {
+			payload[k] = themes.ColorSettingsAsSpec(settings[name])
+		}
+	}
+	return payload, nil
+}
+
 // The escape codes to change colors for the remote session, the colors are
 // first pushed onto the color stack so that they can be restored afterwards.
 // If no color schemes for specific system color schemes are configured, the
@@ -678,12 +699,7 @@ func load_color_schemes(names ...string) (ans map[string]map[string]string, err 
 // between them when the system color scheme changes. This requires kitty to
 // receive the push colors escape code, which does not happen with tmux.
 func change_colors(host_opts *Config) (ans string, err error) {
-	variants := map[string]string{
-		"dark": host_opts.Color_scheme_dark, "light": host_opts.Color_scheme_light, "no_preference": host_opts.Color_scheme_no_preference}
-	has_variants := false
-	for _, name := range variants {
-		has_variants = has_variants || name != ""
-	}
+	has_variants := host_opts.Color_scheme_dark != "" || host_opts.Color_scheme_light != "" || host_opts.Color_scheme_no_preference != ""
 	if !has_variants || tui.TmuxSocketAddress() != "" {
 		if host_opts.Color_scheme == "" {
 			return
@@ -694,20 +710,9 @@ func change_colors(host_opts *Config) (ans string, err error) {
 		}
 		return "\033[#P" + themes.ColorSettingsAsEscapeCodes(settings[host_opts.Color_scheme]), nil
 	}
-	for k, name := range variants {
-		if name == "" {
-			variants[k] = host_opts.Color_scheme
-		}
-	}
-	settings, err := load_color_schemes(slices.Collect(maps.Values(variants))...)
+	payload, err := color_scheme_payload(host_opts.Color_scheme, host_opts.Color_scheme_dark, host_opts.Color_scheme_light, host_opts.Color_scheme_no_preference)
 	if err != nil {
 		return "", err
-	}
-	payload := make(map[string]map[string]any, len(variants))
-	for k, name := range variants {
-		if name != "" {
-			payload[k] = themes.ColorSettingsAsSpec(settings[name])
-		}
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {

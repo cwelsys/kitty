@@ -385,6 +385,50 @@ The terminal emulator will decompress it before rendering. You can specify
 compression for any format. The terminal emulator will decompress before
 interpreting the pixel data.
 
+When sending compressed data directly in the escape codes, it must not be more
+than 1024 bytes larger than the pixels. Send the pixels uncompressed when
+compressing them does not make them smaller.
+
+.. rubric:: Zstandard compression
+
+.. versionadded:: 1.0.0
+
+Two other types of compression use :rfc:`Zstandard <8878>`, which is much
+faster than deflate and compresses better:
+
+``o=s``
+    The payload is Zstandard compressed pixels, for the ``f=8``, ``f=16``,
+    ``f=24`` and ``f=32`` formats.
+
+``o=p``
+    The payload is Zstandard compressed pixels to which the planar filter,
+    described below, was applied, for the ``f=24`` and ``f=32`` formats. It
+    typically makes photographs about half the size that ``o=s`` does. For some
+    flat images ``o=s`` is smaller.
+
+The decompressed data must be exactly the size of the pixels of the rectangle
+being transmitted, given by the ``s`` and ``v`` keys. Neither can be used with PNG
+data (``f=100``). Invalid data is reported with an ``EINVAL`` error, except for
+data read from files and shared memory, for which the usual generic error is
+used. The window size of the Zstandard frames should not exceed 8 MB.
+
+To find out whether a terminal supports these, send a
+:ref:`query <querying>` with a small image compressed in this way.
+
+The planar filter is applied to ``w * h`` pixels of ``n`` channels (three or
+four) as follows:
+
+#. The green channel is subtracted from the red and blue channels of every pixel,
+   modulo 256.
+#. The pixels are split into ``n`` planes of ``w * h`` bytes each, in the order
+   red minus green, green, blue minus green and, if present, alpha.
+#. In every plane, from every byte, the byte ``w`` positions before it, that is,
+   the one of the pixel above, is subtracted, modulo 256. The first row is not
+   changed.
+
+The result has the same size as the pixels. The terminal reverses these steps
+after decompressing.
+
 
 The transmission medium
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -397,12 +441,26 @@ Value of `t`          Meaning
 ==================    ============
 ``d``                 Direct (the data is transmitted within the escape code itself)
 ``f``                 A simple file (regular files only, not named pipes, device files, etc.)
+``F``                 A *verified file*, like ``f`` but the payload also has the metadata of the file, see
+                      :ref:`graphics_verified_files`.
 ``t``                 A temporary file, the terminal emulator will delete the file after reading the pixel data. For security reasons
-                      the terminal emulator should only delete the file if it
-                      is in a known temporary directory, such as :file:`/tmp`,
-                      :file:`/dev/shm`, :file:`TMPDIR env var if present` and any platform
-                      specific temporary directories and the file has the
-                      string :code:`tty-graphics-protocol` in its full file path.
+                      the terminal emulator **must** refuse to read the file,
+                      without opening it, unless it is in a known temporary
+                      directory, such as :file:`/tmp`, :file:`/dev/shm`,
+                      :file:`TMPDIR env var if present` and any platform
+                      specific temporary directories, and has the string
+                      :code:`tty-graphics-protocol` in its full file path. Both
+                      conditions apply to the path after resolving symlinks, and
+                      must hold for the file that is actually read, even if the
+                      path is changed while it is being opened, for example, by
+                      not following symlinks when opening the resolved path.
+                      Similarly, deleting it must not be able to delete a file
+                      outside these directories.
+                      If the path sent by the program is a symlink, the terminal
+                      emulator **must not** delete its target, though it may
+                      delete the symlink.
+``T``                 A *verified temporary file*, like ``t`` but the file and the payload have a token, see
+                      :ref:`graphics_verified_tokens`.
 ``s``                 A *shared memory object*, which on POSIX systems is a
                       `POSIX shared memory object <https://pubs.opengroup.org/onlinepubs/9699919799/functions/shm_open.html>`_
                       and on Windows is a
@@ -421,6 +479,8 @@ Value of `t`          Meaning
                       The terminal emulator must read the data from the memory
                       object and then unlink and close it on POSIX and just
                       close it on Windows.
+``S``                 A *verified shared memory object*, like ``s`` but the object and the payload have a token, see
+                      :ref:`graphics_verified_tokens`.
 ==================    ============
 
 When opening files, the terminal emulator must follow symlinks. In case of
@@ -440,33 +500,238 @@ allow such a program to use the responses to these commands to learn anything
 about files it cannot read itself. In particular, all failures to read an
 image file, be it because the file does not exist, is not readable, is not a
 regular file, lies in a sensitive location or is smaller than the client
-claimed, must be reported with a single, identical, error response. kitty
-answers with ``EBADF:Failed to read image file`` for all of these and writes
-the actual reason to its log, which only the local user can see.
+claimed, must be reported with a single, identical, error response. The same
+applies to errors that depend on the contents of the file, such as failing to
+decompress or decode it, or an animation frame in a PNG file being larger than
+its image. kitty answers with ``EBADF:Failed to read image file`` for all of
+these and writes the actual reason to its log, which only the local user can
+see.
+
+.. _graphics_verified_files:
+
+Verified files
+^^^^^^^^^^^^^^^^
+
+.. versionadded:: 1.0.0
+   The ``t=F`` transmission medium
+
+With ``t=f``, whether loading succeeds tells a program that the file exists and
+is at least as large as the image, even for files the program cannot access
+itself, for example because it runs on another computer or in a sandbox. With
+``t=F`` the program has to prove that it can already find out the metadata of
+the file, and that it is running on the same computer as the terminal, by sending
+the metadata and a :ref:`system id <graphics_system_id>`. The payload is the
+:rfc:`base64 <4648>` encoding of::
+
+    size:mtime:ctime:file_id:system_id:path
+
+``path`` comes last and can contain colons. ``system_id`` is described
+:ref:`below <graphics_system_id>`. The other fields are those of the
+file that ``path`` refers to, after following symlinks. They are integers in
+decimal, without leading zeros, a leading ``+``, or any other characters.
+The times are in nanoseconds since the Unix epoch and can be negative.
+
+===========  ===================================  ================================================
+Field        POSIX (:code:`stat()`)               Windows (:code:`GetFileInformationByHandleEx()`)
+===========  ===================================  ================================================
+``size``     ``st_size``                          ``EndOfFile`` from ``FileStandardInfo``
+``mtime``    ``st_mtim``                          ``LastWriteTime`` from ``FileBasicInfo``
+``ctime``    ``st_ctim``                          ``ChangeTime`` from ``FileBasicInfo``
+``file_id``  ``st_ino``                           ``FileId`` from ``FileIdInfo``, as an unsigned little-endian 128-bit integer
+===========  ===================================  ================================================
+
+On Windows, the times are converted from ``FILETIME`` as
+``(filetime - 116444736000000000) * 100``. Note that the Windows ``ChangeTime``
+is *not* the creation time, which some libraries report as ``ctime`` on Windows.
+
+For example, in a POSIX shell on Linux with GNU coreutils and OpenSSL, for a file
+modified and changed after 1970::
+
+    system_id=$(printf '%s:%s' "$(cat /etc/machine-id)" "$(cat /proc/sys/kernel/random/boot_id)" |
+        openssl dgst -sha256 -hmac tty-graphics-protocol-machine-id | sed 's/.* //')
+    metadata=$(stat -L -c '%s:%.9Y:%.9Z:%i' -- "$path" | tr -d .)
+    payload=$(printf '%s:%s:%s' "$metadata" "$system_id" "$path" | base64 | tr -d '\n')
+    printf '\033_Ga=T,f=100,t=F;%s\033\\' "$payload"
+
+The terminal emulator **must** first compare the system id with its own, in a time
+that does not depend on how much of it matches, and refuse the request if they
+differ or if it does not have one, without doing anything at all with the file.
+It **must** then compare all four metadata fields exactly, with no rounding
+or tolerance, both before opening the file, so that a program that does not know
+them cannot cause it to be opened, and with those of the file it has opened,
+before reading any of its data. It **must** also refuse to read the file if its own value of ``ctime`` or
+``file_id`` is zero, meaning that they are not available. Any mismatch is
+reported with the same error as any other failure to read the file, see below.
+
+A program that cannot get one of these fields or the system id, or whose request fails, for
+example because the file changed in between, because it is running on another
+computer or in a container with its own machine id, or because it sees different
+metadata than the terminal does, such as on some network and virtual file
+systems, should send the data with ``t=d`` instead. To find out whether a
+terminal supports this medium, send a :ref:`query <querying>` that uses it.
+
+Terminal emulators may refuse to read files with ``t=f``, and programs should
+use ``t=F`` in preference to it.
+
+Note that this only proves that the program knows the metadata of the file and
+is running on the same computer, which is weaker than proving that it can read
+the file. For example, another user on the same computer can often do the former
+but not the latter.
+
+
+.. _graphics_system_id:
+
+The system id
+++++++++++++++++
+
+The metadata of a file is not always a secret. All computers that are set up by
+copying the same disk image, such as those of cloud providers, embedded systems
+and operating systems with a read-only system volume, can have files with
+identical metadata, which anyone with a copy of the image knows. The system id
+prevents programs on other computers from using that to find out what system the
+terminal is running on.
+
+It is the :rfc:`HMAC <2104>` with :rfc:`SHA-256 <6234>` as the digest algorithm,
+encoded as 64 lower case hexadecimal digits, with the key being the ASCII bytes
+``tty-graphics-protocol-machine-id`` and the message being::
+
+    machine_id:boot_id
+
+``machine_id`` is the unhashed :ref:`machine id <machine_id>` that is also used by
+the drag and drop protocol. The key is different, so that a hash sent for that
+protocol cannot be used here. ``boot_id`` changes at least every time the
+system boots, so that computers whose image includes a machine id also have
+different system ids, and system ids that become known are only useful for a
+limited time. It is:
+
+.. tab-set::
+
+   .. tab-item:: Linux
+
+      The contents of the :file:`/proc/sys/kernel/random/boot_id` file with
+      trailing whitespace removed
+
+   .. tab-item:: macOS
+
+      The value of the ``kern.bootsessionuuid`` sysctl, a string, unmodified
+
+   .. tab-item:: FreeBSD
+
+      The value of the ``kern.boot_id`` sysctl, 16 bytes, as 32 lower case
+      hexadecimal digits
+
+   .. tab-item:: Windows
+
+      Windows has no documented random identifier for a boot, so the terminal
+      emulator provides one, see below
+
+   .. tab-item:: Other
+
+      There is none. The message is only ``machine_id``, without the colon.
+
+If the machine id is missing, empty or the string ``uninitialized``, or if the boot
+id cannot be read on a platform that has one, there is no system id. Programs
+**must not** use ``t=F`` then and terminal emulators **must** refuse it, as the
+hash of a missing value is known to everyone.
+
+On Windows, the terminal emulator **must**, before running any programs, create a
+named shared memory object of 33 bytes, with :code:`CreateFileMappingW()`, called
+:file:`Local\tty-graphics-protocol-boot-id`, that only the current user can
+access, and keep it open until it exits. If it did not already exist, the
+terminal emulator writes 32 bytes from a cryptographically secure random number
+generator to it, followed by, only once those are written, a last byte with the value
+one. If it did exist, it was created by another terminal emulator and is used
+unmodified. ``boot_id`` is the first 32 bytes as 64 lower case hexadecimal digits.
+While the last byte is not one, or if the object cannot be opened, there is no
+boot id. Programs only open the object for reading, they **must not** create it. As
+such objects are specific to a login session, programs in other sessions, for
+example, those run via a SSH server on the same computer, have to use ``t=d``.
+Since the object can be replaced once all terminal emulators have exited, a
+program that outlives the terminal it was started in must read it again.
+
+
+.. _graphics_verified_tokens:
+
+Verified temporary files and shared memory
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. versionadded:: 1.0.0
+   The ``t=T`` and ``t=S`` transmission media
+
+With ``t=t`` and ``t=s``, a program that knows or can guess the name of a
+temporary file or shared memory object can have the terminal delete it, and can
+find out that it exists. With ``t=T`` and ``t=S`` the program has to prove that
+it has access to the contents. Unlike ``t=F``, no metadata is used, as programs
+create these themselves, and not all platforms have metadata for shared memory
+objects, on macOS for example, :code:`fstat()` reports neither times nor an
+inode number for them.
+
+The file or object **must** start with a header of 64 bytes:
+
+=========  ================================================================
+Bytes      Contents
+=========  ================================================================
+``0-20``   The ASCII characters ``tty-graphics-protocol``
+``21-47``  NUL bytes
+``48-63``  A token, which **must** be generated by a cryptographically secure
+           random number generator for every file or object
+=========  ================================================================
+
+The data follows the header. The marker ensures that files and objects that were
+not created for transmitting to a terminal are never read.
+
+The payload is the :rfc:`base64 <4648>` encoding of::
+
+    token:name
+
+where ``token`` is the token as 32 lower case hexadecimal digits and ``name`` is
+the path of the file, as for ``t=t``, or the name of the object, as for ``t=s``.
+The keys ``S`` and ``O`` work as for those, except that the offset is from the
+end of the header, so that a program that does not set ``O`` gets the data that
+starts right after the header. Programs should set ``S``, as shared memory
+objects can be larger than requested, on some platforms.
+
+The terminal emulator **must** check the format of the payload before opening
+anything. It **must** then compare the header of the file or object with the
+expected one, before reading anything else from it, in a time that does not
+depend on how much of it matches. If the header does not match, it **must not**
+delete or unlink it, and reports the same error as for any other failure to read
+it, see above, so that the program cannot find out whether it exists. Once the
+header has matched, it deletes the file, or unlinks (on POSIX) and closes the
+object, even if loading then fails. A program whose request fails should remove
+the file or object itself. All the other requirements of ``t=t`` apply to
+``t=T``.
+
+To find out whether a terminal supports these media, send a
+:ref:`query <querying>` that uses them. Programs should use ``t=T`` in preference
+to ``t=t`` and ``t=S`` in preference to ``t=s``, falling back to them for
+terminals that do not support the verified media.
+
 
 Local client
 ^^^^^^^^^^^^^^
 
 First let us consider the local client techniques (files and shared memory). Some examples::
 
-    <ESC>_Gf=100,t=f;<encoded /path/to/file.png><ESC>\
+    <ESC>_Gf=100,t=F;<encoded size:mtime:ctime:file_id:system_id:/path/to/file.png><ESC>\
 
 Here we tell the terminal emulator to read PNG data from the specified file of
 the specified size::
 
-    <ESC>_Gs=10,v=2,t=s,o=z;<encoded /some-shared-memory-name><ESC>\
+    <ESC>_Gs=10,v=2,t=S,o=z,S=30;<encoded token:/some-shared-memory-name><ESC>\
 
-Here we tell the terminal emulator to read compressed image data from
-the specified shared memory object.
+Here we tell the terminal emulator to read ``30`` bytes of compressed image data
+from the specified shared memory object, after its
+:ref:`header <graphics_verified_tokens>`.
 
 The client can also specify a size and offset to tell the terminal emulator
 to only read a part of the specified file. This is done using the ``S`` and ``O``
 keys respectively. For example::
 
-    <ESC>_Gs=10,v=2,t=s,S=80,O=10;<encoded /some-shared-memory-name><ESC>\
+    <ESC>_Gs=10,v=2,t=S,S=80,O=10;<encoded token:/some-shared-memory-name><ESC>\
 
 This tells the terminal emulator to read ``80`` bytes starting from the offset ``10``
-inside the specified shared memory buffer.
+after the header of the specified shared memory object.
 
 
 .. _graphics_remote_client:
@@ -510,7 +775,7 @@ with the terminal emulator, it can send an id with the control data, using the `
 If it does so, the terminal emulator will reply after trying to load the image, saying
 whether loading was successful or not. For example::
 
-    <ESC>_Gi=31,s=10,v=2,t=s;<encoded /some-shared-memory-name><ESC>\
+    <ESC>_Gi=31,s=10,v=2,t=S;<encoded token:/some-shared-memory-name><ESC>\
 
 to which the terminal emulator will reply (after trying to load the data)::
 
@@ -951,7 +1216,9 @@ images without necessarily freeing up the stored image data, so that the images 
 re-displayed without needing to resend the data. The uppercase variants will delete
 the image data as well, provided that the image is not referenced elsewhere, such as in the
 scrollback buffer. The values of the ``x`` and ``y`` keys are the same as cursor positions (i.e.
-``x=1, y=1`` is the top left cell).
+``x=1, y=1`` is the top left cell). For :ref:`relative placements
+<relative_image_placement>` the cells used are those where they are displayed, not
+the position of the cursor when they were created.
 
 =================    ============
 Value of ``d``       Meaning
@@ -1318,7 +1585,8 @@ Key      Value                 Default    Description
 -----------------------------------------------------------
 ``f``    Positive integer.     ``32``     The format in which the image data is sent ``(8, 16, 24, 32, 100)``.
 ``t``    Single character.     ``d``      The transmission medium used.
-         ``(d, f, t, s)``.
+         ``(d, f, F, t, T,
+         s, S)``.
 ``s``    Positive integer.     ``0``      The width of the image being sent.
 ``v``    Positive integer.     ``0``      The height of the image being sent.
 ``S``    Positive integer.     ``0``      The size of data to read from a file.
@@ -1330,7 +1598,7 @@ Key      Value                 Default    Description
 ``p``    Positive integer.
          ``(0 - 4294967295)``  ``0``      The placement id
 ``o``    Single character.     ``null``   The type of data compression.
-         ``only z``
+         ``only z, s, p``
 ``m``    zero or one           ``0``      Whether there is more chunked data available.
 ``N``    bitmask               ``0``      Usage hints from the client to the terminal about the intended use of
                                           the image.
@@ -1432,3 +1700,95 @@ text. When page margins are defined and the index commands are used, only
 images that are entirely within the page area (between the margins) must be
 scrolled. When scrolling them would cause them to extend outside the page area,
 they must be clipped.
+
+
+.. _graphics_resize:
+
+Resizing the screen and changing the size of cells
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 1.0.0
+   Previously, what happened to images was unspecified
+
+There are no keys to control this, terminals should behave as described here for
+all placements. Programs that redraw their images when they are notified of a
+change in size do not need to care about any of this, as images they delete and
+place again end up where they are placed.
+
+When the number of rows or columns in the screen changes, and the terminal
+re-wraps lines of text to fit the new size, a placement moves with the cell
+that its top left corner is in, both on the screen and in the scrollback
+buffer:
+
+* If that cell is part of the text of a line, including blank cells before the
+  end of the text, the top left corner is in the same cell of the text after it
+  is re-wrapped.
+
+* If that cell is after the end of the text in its row, the corner stays at the
+  same distance, in cells, from the end of the text, in the row that the text
+  now ends in. A blank row is a row whose text ends at its first column, so
+  the corner stays in the same column of the blank row.
+
+* If that cell is in a row below all the text on the screen, the corner stays in the
+  same column, at the same distance, in rows, from the last row with text.
+
+Only the position of a placement changes, not the number of cells it is
+displayed in. In particular, the parts of an image are never re-wrapped, use
+:ref:`Unicode placeholders <graphics_unicode_placeholders>` for that. As text to
+the right of an image, or drawn over it, is re-wrapped, it can end up
+elsewhere in relation to the image. To avoid that, place images in rows of
+their own.
+
+An image can end up extending past the right edge of the screen. The part of it
+that is past the edge is not displayed, but is not lost, it is displayed again if
+the screen is made wide enough. If an image that was not cut off at the right
+edge before the resize would be after it, and there is no text, other than spaces, in any of the
+rows it covers, the terminal should instead display it moved left, by as many
+columns as needed for it to fit, but not past the first column. For example, an
+image centered on a blank row remains visible when the screen is made narrower.
+The image must return to its position when the screen is wide enough for it
+again. Until then, it is kept in view even if text is added next to it.
+
+When lines are removed from the scrollback buffer, because it is full, placements
+that are entirely in removed lines are deleted, just as when scrolling.
+
+If the terminal does not re-wrap the lines of a screen, but cuts them off, as is
+usual for the alternate screen, the placements on that screen must not
+move. Placements outside the new size of the screen are not deleted.
+
+When the size of a cell in pixels changes, for example, because the font size
+was changed, placements remain in the same cells:
+
+* A placement whose size was specified using both the ``c`` and ``r`` keys is
+  displayed in the same number of cells as before. If only one of them was
+  specified, that dimension remains the same in cells, and the other one is
+  computed from it to preserve the aspect ratio of the image, as when the
+  placement was created.
+
+* Any other placement was displayed at the size of its source rectangle in
+  pixels. It is scaled, preserving its aspect ratio, by the smaller of the
+  ratios of the new to the old cell width and of the new to the old cell
+  height, so that it never covers more cells than it did before.
+
+* The offsets within the first cell, specified with the ``X`` and ``Y`` keys, are
+  scaled by the ratios of the cell widths and heights, respectively.
+
+In all these cases, the old cell size is the size at the time that the placement
+was created, so that rounding errors do not accumulate, and restoring the
+original cell size restores the original display. Placements created after the
+change use the new cell size, that is, without ``c`` and ``r`` they are displayed
+at their size in pixels.
+
+:ref:`Relative placements <relative_image_placement>` always remain at the
+same offset, in cells, from their parent, so they move only when the parent
+does, and are not moved individually to keep them in view.
+
+Images displayed using :ref:`graphics_unicode_placeholders` are re-wrapped along
+with the placeholder characters. When that separates a placeholder character from
+the one to the left of it, from which it :ref:`inherits <graphics_unicode_placeholders>`
+the row, column or most significant byte of the image id, the terminal must
+preserve the inherited values, so that every placeholder character continues to
+display the same part of the image. The size, in cells, of a virtual placement
+that does not specify it, is computed with the size of a cell when the virtual
+placement was created, as that is the size the placeholder characters were
+written for.

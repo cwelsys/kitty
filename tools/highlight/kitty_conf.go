@@ -21,6 +21,13 @@ import (
 // language, it has no grammar.
 var kitty_conf_language = &grammars.LangEntry{Name: "kitty"}
 
+// domains.conf has the syntax of the other config files, except for its alias,
+// domain and copy lines, see kittens/ssh/domain_config.go
+var kitty_domains_language = &grammars.LangEntry{Name: "kitty-domains"}
+
+// Whether the file, which must be a kitty config file, is domains.conf
+func is_kitty_domains_conf(path string) bool { return filepath.Base(path) == "domains.conf" }
+
 // Whether the file is a config file of kitty or of one of its kittens, from
 // its name, or from it being a .conf file in a kitty config directory
 func is_kitty_conf(path string) bool {
@@ -131,6 +138,41 @@ func (self *conf_line) action() {
 	self.values()
 }
 
+// The length of the word at the start of text, which is quoted as in a shell.
+// A word with an unterminated quote ends at the first space.
+func shell_word_length(text string) int {
+	var quote byte
+	for i := 0; i < len(text); i++ {
+		switch ch := text[i]; {
+		case ch == '\\' && quote != '\'':
+			i++
+		case quote != 0:
+			if ch == quote {
+				quote = 0
+			}
+		case ch == '"' || ch == '\'':
+			quote = ch
+		case ch == ' ' || ch == '\t':
+			return i
+		}
+	}
+	if quote != 0 {
+		if idx := strings.IndexAny(text, " \t"); idx > -1 {
+			return idx
+		}
+	}
+	return len(text)
+}
+
+// Consume the next word of the line, which can be quoted and have spaces in it,
+// giving it the type
+func (self *conf_line) shell_word(tt TokenType) {
+	rest := strings.TrimLeft(self.line[self.pos:], " \t")
+	start := len(self.line) - len(rest)
+	self.pos = start + shell_word_length(rest)
+	self.emit(start, self.pos, tt)
+}
+
 // The options of map, which come before the key
 func (self *conf_line) map_options() {
 	for strings.HasPrefix(self.peek(), "--") {
@@ -138,26 +180,59 @@ func (self *conf_line) map_options() {
 		// the fields of KeyMapOptions in kitty/options/utils.py
 		switch strings.ReplaceAll(name, "-", "_") {
 		case "when_focus_on", "new_mode", "mode", "on_unknown", "on_action", "timeout", "allow_fallback":
-			self.word(Name)
+			self.shell_word(Name)
 		default:
 			self.word(Error)
 			continue
 		}
-		if has_value {
+		if !has_value {
+			self.shell_word(LiteralString)
+		}
+	}
+}
+
+// The arguments of copy in domains.conf, which are those of the ssh kitten
+func (self *conf_line) copy_args() {
+	for w := self.peek(); w != ""; w = self.peek() {
+		if !strings.HasPrefix(w, "--") {
+			self.shell_word(LiteralString)
 			continue
 		}
-		// the value, which can be quoted and have spaces in it
-		rest := strings.TrimLeft(self.line[self.pos:], " \t")
-		if rest != "" && (rest[0] == '"' || rest[0] == '\'') {
-			if idx := strings.IndexByte(rest[1:], rest[0]); idx > -1 {
-				start := len(self.line) - len(rest)
-				self.pos = start + idx + 2
-				self.emit(start, self.pos, LiteralString)
-				continue
+		name, _, has_value := strings.Cut(w[2:], "=")
+		switch strings.ReplaceAll(name, "_", "-") {
+		case "glob":
+			self.shell_word(Name)
+		case "dest", "exclude", "symlink-strategy":
+			self.shell_word(Name)
+			if !has_value {
+				self.shell_word(LiteralString)
 			}
+		default:
+			self.word(Error)
 		}
-		self.word(LiteralString)
 	}
+}
+
+// Tokenize a line that differs in domains.conf, returning false for the others
+func (self *conf_line) tokenize_domains_line() bool {
+	switch self.peek() {
+	case "alias":
+		self.word(KeywordDeclaration)
+		self.word(NameLabel)     // the name
+		self.word(NameNamespace) // the address
+		self.rest(LiteralString) // the options for ssh
+	case "domain":
+		self.word(KeywordDeclaration)
+		for self.peek() != "" {
+			self.word(NameNamespace) // the patterns
+		}
+	case "copy":
+		self.word(NameVariable)
+		self.copy_args()
+	default:
+		return false
+	}
+	return true
 }
 
 func (self *conf_line) tokenize() {
@@ -185,11 +260,6 @@ func (self *conf_line) tokenize() {
 		self.word(KeywordDeclaration)
 		self.word(LiteralString) // the code points
 		self.rest(Literal)       // the font
-	case "domain":
-		self.word(KeywordDeclaration)
-		self.word(NameLabel)     // the name
-		self.word(NameNamespace) // the address
-		self.rest(LiteralString) // the options for ssh
 	default:
 		self.word(NameVariable)
 		self.values()
@@ -198,13 +268,24 @@ func (self *conf_line) tokenize() {
 
 // The tokens covering all of the text of a config file
 func tokenize_kitty_conf(text string) []token {
+	return tokenize_conf_lines(text, false)
+}
+
+// The tokens covering all of the text of domains.conf
+func tokenize_kitty_domains_conf(text string) []token {
+	return tokenize_conf_lines(text, true)
+}
+
+func tokenize_conf_lines(text string, is_domains_conf bool) []token {
 	tokens := token_list{tokens: make([]token, 0, len(text)/8)}
 	var line strings.Builder
 	var segments []line_segment
 	flush := func() {
 		if len(segments) > 0 {
 			l := conf_line{line: line.String(), segments: segments, tokens: &tokens}
-			l.tokenize()
+			if !is_domains_conf || !l.tokenize_domains_line() {
+				l.tokenize()
+			}
 			line.Reset()
 			segments = segments[:0]
 		}

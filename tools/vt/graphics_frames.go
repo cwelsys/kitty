@@ -181,6 +181,9 @@ func (img *graphics_image) change_gap(f *graphics_frame, gap int32) {
 	img.animation_duration += uint64(f.gap)
 }
 
+// The most frames that are followed from a frame to those it is drawn over
+const max_frame_chain_length = 33
+
 // The pixels of a frame that is not drawn over another. Matches get_coalesced_frame_data_standalone()
 func (img *graphics_image) get_coalesced_frame_data_standalone(f *graphics_frame, frame_data []byte) coalesced_frame_data {
 	ans := coalesced_frame_data{transient: f.transient}
@@ -216,7 +219,7 @@ func (img *graphics_image) get_coalesced_frame_data_standalone(f *graphics_frame
 // The pixels of a frame, with the frames it is drawn over applied. The buf is nil if there are none.
 // Matches get_coalesced_frame_data_impl()
 func (self *graphics_manager) get_coalesced_frame_data_impl(img *graphics_image, f *graphics_frame, count uint) coalesced_frame_data {
-	if count > 32 {
+	if count >= max_frame_chain_length {
 		return coalesced_frame_data{} // prevent infinite recursion
 	}
 	frame_data, found := self.read_from_cache(image_and_frame{img.internal_id, f.id})
@@ -234,14 +237,19 @@ func (self *graphics_manager) get_coalesced_frame_data_impl(img *graphics_image,
 	if base_data.buf == nil {
 		return coalesced_frame_data{}
 	}
+	img.draw_over(&base_data, f, frame_data)
+	return base_data
+}
+
+// Draw the data of the frame f over the pixels of the frame it is drawn over
+func (img *graphics_image) draw_over(base *coalesced_frame_data, f *graphics_frame, frame_data []byte) {
 	d := compose_data{
-		over_px_sz: px_size(f.is_opaque), under_px_sz: px_size(base_data.is_opaque), over_width: f.width, over_height: f.height,
+		over_px_sz: px_size(f.is_opaque), under_px_sz: px_size(base.is_opaque), over_width: f.width, over_height: f.height,
 		over_offset_x: f.x, over_offset_y: f.y, under_width: img.width, under_height: img.height,
 		needs_blending: f.alpha_blend && !f.is_opaque,
 	}
-	compose(d, base_data.buf, frame_data)
-	base_data.transient = base_data.transient || f.transient
-	return base_data
+	compose(d, base.buf, frame_data)
+	base.transient = base.transient || f.transient
 }
 
 // The data of the frame f with the frames it is drawn over applied, with the cache of the image used. Matches get_coalesced_frame_data()
@@ -257,7 +265,7 @@ func (self *graphics_manager) update_current_frame(img *graphics_image, data *co
 		if f == nil {
 			return
 		}
-		if cfd := self.get_coalesced_frame_data(img, f); cfd.buf == nil {
+		if !self.has_frame_data(img, f) {
 			return
 		}
 	}
@@ -293,7 +301,7 @@ func (img *graphics_image) frame_chain_is_transient(frame *graphics_frame) bool 
 		if frame.base_frame_id == 0 {
 			break
 		}
-		if num++; num > 32 {
+		if num++; num >= max_frame_chain_length {
 			break
 		}
 		frame = img.frame_for_id(frame.base_frame_id)
@@ -313,7 +321,7 @@ func (self *graphics_manager) handle_animation_frame_load_command(g *GraphicsCom
 		tt = 'd'
 	}
 	ld := &self.currently_loading
-	is_chunked_continuation := tt == 'd' && ld.loading_for.image_id == img.internal_id
+	is_chunked_continuation := tt == 'd' && g.Handle_verb != 'f' && ld.loading_for.image_id == img.internal_id
 	if is_chunked_continuation {
 		g, tt, data_fmt = self.init_chunked_load(g) // g is now the command that started the chunked load
 	}
@@ -346,6 +354,11 @@ func (self *graphics_manager) handle_animation_frame_load_command(g *GraphicsCom
 	bytes_per_pixel := uint64(px_size(ld.is_opaque))
 	if ld.data_sz < bytes_per_pixel*uint64(ld.width)*uint64(ld.height) {
 		return self.abort_load("ENODATA", "Insufficient image data %d < %d", ld.data_sz, bytes_per_pixel*uint64(g.Data_width)*uint64(g.Data_height))
+	}
+	// the size of a PNG image comes from its data, which must not be told to the client when it was read from a file
+	if data_fmt == graphics_format_png && hides_data_errors(g) && (ld.width > img.width || ld.height > img.height) {
+		self.policy.log_error("PNG frame of size %dx%d is larger than the image: %dx%d", ld.width, ld.height, img.width, img.height)
+		return self.abort_load(image_file_error_code, "%s", image_file_error_msg)
 	}
 	if ld.width > img.width {
 		return self.abort_load("EINVAL", "Frame width %d larger than image width: %d", ld.width, img.width)
@@ -384,6 +397,8 @@ func (self *graphics_manager) handle_animation_frame_load_command(g *GraphicsCom
 			if other_frame.base_frame_id != 0 && img.reference_chain_too_large(other_frame) {
 				// since there is a long reference chain to render this frame, make
 				// it a fully coalesced key frame, for performance
+				// more frames can be added over the same ones
+				self.keep_decoded(img, other_frame)
 				cfd := self.get_coalesced_frame_data(img, other_frame)
 				if cfd.buf == nil {
 					return self.abort_load("EINVAL", "Failed to get data from frame referenced by frame: %d", frame_number)
@@ -448,6 +463,77 @@ func (self *graphics_manager) handle_animation_frame_load_command(g *GraphicsCom
 	return img
 }
 
+// Replace the data of the frame r, and where it is drawn, as if it had been
+// added with these keys. Matches handle_replace_frame_command()
+func (self *graphics_manager) handle_replace_frame_command(g *GraphicsCommand, img *graphics_image, payload []byte) {
+	data_fmt := g.Format
+	if data_fmt == 0 {
+		data_fmt = graphics_format_rgba
+	}
+	tt := byte('d')
+	ld := &self.currently_loading
+	is_chunked_continuation := ld.loading_for.image_id == img.internal_id
+	if is_chunked_continuation {
+		g, tt, data_fmt = self.init_chunked_load(g)
+	}
+	if img.indexed_px_sz != 0 || data_fmt == graphics_format_indexed || data_fmt == graphics_format_indexed_alpha {
+		return
+	}
+	if !is_chunked_continuation {
+		ld.loading_for = image_and_frame{}
+		if g.Data_width > max_image_dimension || g.Data_height > max_image_dimension || img.frame_for_number(g.frame_number()) == nil {
+			return
+		}
+		if self.initialize_load_data(g, img, tt, data_fmt, g.frame_number()-1) == nil {
+			return
+		}
+	}
+	if img = self.load_image_data(img, g, tt, data_fmt, payload); img == nil || !ld.loading_completed_successfully {
+		return
+	}
+	ld.loading_for = image_and_frame{}
+	if img = self.process_image_data(img, g, data_fmt); img == nil || !ld.loading_completed_successfully {
+		return
+	}
+	if ld.data_sz < uint64(px_size(ld.is_opaque))*uint64(ld.width)*uint64(ld.height) || ld.width > img.width || ld.height > img.height {
+		return
+	}
+	frame := img.frame_for_number(g.frame_number())
+	if frame == nil {
+		return
+	}
+	var base_id uint32
+	if number := g.other_frame_number(); number != 0 {
+		base := img.frame_for_number(number)
+		if base == nil || base == frame {
+			return
+		}
+		base_id = base.id
+	}
+	// the first frame is the whole image
+	if frame == &img.root_frame && (base_id != 0 || ld.width != img.width || ld.height != img.height) {
+		return
+	}
+	frame.width, frame.height, frame.x, frame.y = ld.width, ld.height, g.X_offset, g.Y_offset
+	frame.is_4byte_aligned, frame.is_opaque = ld.is_4byte_aligned, ld.is_opaque
+	frame.alpha_blend = g.blend_mode() != 1 && !ld.is_opaque
+	frame.bgcolor = g.bgcolor()
+	frame.base_frame_id = base_id
+	self.add_load_data_to_cache(image_and_frame{img.internal_id, frame.id})
+	// show it, if the current frame is drawn with it
+	for f, depth := img.current_frame(), 0; f != nil && depth < max_frame_chain_length; depth++ {
+		if f.id == frame.id {
+			self.update_current_frame(img, nil)
+			self.is_dirty = true
+			break
+		}
+		if f.base_frame_id == 0 {
+			break
+		}
+		f = img.frame_for_id(f.base_frame_id)
+	}
+}
+
 // Make the frames that are drawn over the frame with the id base_id stand on their own. Matches promote_dependents_to_keyframes()
 func (self *graphics_manager) promote_dependents_to_keyframes(img *graphics_image, base_id uint32) bool {
 	for i := range img.extra_frames {
@@ -455,6 +541,8 @@ func (self *graphics_manager) promote_dependents_to_keyframes(img *graphics_imag
 		if f.base_frame_id != base_id {
 			continue
 		}
+		// every dependent frame needs the pixels of the one it is drawn over
+		self.decode_frame_chain(img, img.frame_for_id(base_id))
 		cfd := self.get_coalesced_frame_data(img, f)
 		if cfd.buf == nil {
 			return false
@@ -516,6 +604,7 @@ func (self *graphics_manager) handle_delete_frame_command(g *GraphicsCommand) *g
 		self.report_error("Animation command refers to non-existent image with id: %d and number: %d", g.Id, g.Image_number)
 		return nil
 	}
+	self.note_access(img)
 	frame_number := min(uint32(len(img.extra_frames))+1, g.frame_number())
 	if frame_number == 0 {
 		frame_number = 1
@@ -657,6 +746,8 @@ func (self *graphics_manager) handle_compose_command(g *GraphicsCommand, img *gr
 			return
 		}
 	}
+	// programs compose from the same frame many times
+	self.keep_decoded(img, src_frame)
 	src_data := self.get_coalesced_frame_data(img, src_frame)
 	if src_data.buf == nil {
 		self.fail("EINVAL", "Failed to get data for src frame: %d", g.frame_number()-1)

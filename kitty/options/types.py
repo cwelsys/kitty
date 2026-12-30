@@ -6,6 +6,8 @@ import collections.abc  # noqa: F401, RUF100
 from array import array
 from kitty.constants import is_macos
 import kitty.constants
+from kitty.domains_conf import DomainsConf
+import kitty.domains_conf
 from kitty.fast_data_types import Color, SingleKey
 import kitty.fast_data_types
 from kitty.fonts import FontSpec
@@ -359,7 +361,6 @@ option_names = (
     'detect_urls',
     'dim_opacity',
     'disable_ligatures',
-    'domain',
     'drag_threshold',
     'draw_minimal_borders',
     'draw_window_borders_for_single_window',
@@ -423,7 +424,9 @@ option_names = (
     'momentum_scroll',
     'mouse_hide_wait',
     'mouse_map',
+    'multi_key_hint_delay',
     'narrow_symbols',
+    'new_windows_inherit',
     'notify_on_cmd_finish',
     'open_url_with',
     'padding_fill_strategy',
@@ -669,6 +672,8 @@ class Options:
     mark3_foreground: Color = Color(0, 0, 0)
     momentum_scroll: float = 0.96
     mouse_hide_wait: MouseHideWait = MouseHideWait(hide_wait=0.0, show_wait=0.0, show_threshold=40, scroll_show=True) if is_macos else MouseHideWait(hide_wait=3.0, show_wait=0.0, show_threshold=40, scroll_show=True)
+    multi_key_hint_delay: int = -1
+    new_windows_inherit: frozenset[str] = frozenset({})
     notify_on_cmd_finish: NotifyOnCmdFinish = NotifyOnCmdFinish(when='never', duration=5.0, action='notify', cmdline=(), clear_on=('focus', 'next'))
     open_url_with: list[str] = ['default']
     padding_fill_strategy: choices_for_padding_fill_strategy = 'background'
@@ -798,7 +803,6 @@ class Options:
     window_title_template: str = '{fmt.fg.red}{bell_symbol}{activity_symbol}{fmt.fg.window}{progress_percent}{title}'
     action_alias: dict[str, str] = {}
     detect_url_regex: dict[str, str] = {}
-    domain: dict[str, str] = {}
     env: dict[str, str] = {}
     exe_search_path: dict[str, str] = {}
     filter_notification: dict[str, str] = {}
@@ -856,6 +860,7 @@ class Options:
     config_paths: tuple[str, ...] = ()
     all_config_paths: tuple[str, ...] = ()
     config_overrides: tuple[str, ...] = ()
+    domains_conf: DomainsConf = DomainsConf()
 
     def __init__(self, options_dict: dict[str, typing.Any] | None = None) -> None:
         self.color_table = array(self.color_table.typecode, self.color_table)
@@ -933,7 +938,6 @@ defaults = Options()
 
 defaults.action_alias = {}
 defaults.detect_url_regex = {}
-defaults.domain = {}
 defaults.env = {}
 defaults.exe_search_path = {}
 defaults.filter_notification = {}

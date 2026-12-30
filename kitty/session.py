@@ -235,7 +235,7 @@ class Session:
             return
         if len(args) > 2:
             raise ValueError(f'Invalid domain: {val!r}, must be a domain optionally followed by the name of a group in it, quoted if they contain spaces')
-        t.domain = opts.domain.get(args[0]) or parse_domain_address(args[0])
+        t.domain = opts.domains_conf.aliases.get(args[0]) or parse_domain_address(args[0])
         t.domain_group = args[1] if len(args) > 1 else ''
 
     def add_default_windows(self, opts: Options) -> None:
@@ -517,6 +517,7 @@ seen_session_paths: dict[str, str] = {}
 
 
 def create_session(boss: BossType, path: str) -> tuple[str, bool]:
+    boss.ensure_room_for_child()
     session_name = ''
     created_new_os_window = False
     for i, s in enumerate(create_sessions(get_options(), default_session=path)):

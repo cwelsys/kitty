@@ -133,6 +133,7 @@ type Handler interface {
 	SetMargins(top uint, bottom uint)
 	// CSI * x
 	DECSACE(n uint)
+	MarkTabCells(count, tab uint)
 	// CSI SP k
 	SetBidiDirection(direction uint, flags uint)
 	// CSI SP q
@@ -240,8 +241,10 @@ const (
 	KittyDCSAsk                     KittyDCSKind = "ask"
 	KittyDCSClone                   KittyDCSKind = "clone"
 	KittyDCSEdit                    KittyDCSKind = "edit"
+	KittyDCSEdit2                   KittyDCSKind = "edit2"
 	KittyDCSColorScheme             KittyDCSKind = "color-scheme"
 	KittyDCSRestoreCursorAppearance KittyDCSKind = "restore-cursor-appearance"
+	KittyDCSDomain                  KittyDCSKind = "domain"
 )
 
 // The position of a SmoothScrollCommand when it is not specified
@@ -309,6 +312,7 @@ func (NoopHandler) SetKeyEncodingFlags(flags uint, how uint)                    
 func (NoopHandler) PushKeyEncodingFlags(flags uint)                              {}
 func (NoopHandler) PopKeyEncodingFlags(count uint)                               {}
 func (NoopHandler) SetMargins(top uint, bottom uint)                             {}
+func (NoopHandler) MarkTabCells(count, tab uint)                                 {}
 func (NoopHandler) DECSACE(n uint)                                               {}
 func (NoopHandler) SetBidiDirection(direction uint, flags uint)                  {}
 func (NoopHandler) SetCursorShape(shape uint, end_modifier byte)                 {}

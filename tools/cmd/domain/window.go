@@ -41,9 +41,11 @@ const (
 
 // The socket of the client that a window is attached to
 type attachment struct {
-	client  *client
-	out     *output
-	inliner *image_inliner
+	client *client
+	// The client knows that it is attached, guarded by the mutex of the daemon
+	is_announced bool
+	out          *output
+	inliner      *image_inliner
 	// Set if the client cannot read the files of programs
 	needs_image_data bool
 	// See TerminalInfo.Protocols. Those of this client, which for a viewer can
@@ -58,6 +60,12 @@ type attachment struct {
 	is_behind bool
 	// Whether the last thing sent before that was the start of an escape code
 	in_escape_code bool
+	// The data of images that is yet to be sent, nil if there is none
+	deferred *vt.DeferredImageData
+	// While there is, the output that is not sent yet, the start of an escape
+	// code or character, and how much was sent since the last piece of data
+	held                    []byte
+	output_since_image_data int
 }
 
 // A program running in a pty with a Screen that parses all its output, so that
@@ -72,6 +80,8 @@ type window struct {
 	args                     NewWindowArgs
 	pid                      int
 	master                   *os.File
+	// Guarded by the mutex of the daemon, nil if there is none
+	rc_socket *rc_socket
 	// Closed when exit_status is set
 	child_exited chan struct{}
 	exit_status  int
@@ -116,6 +126,8 @@ type window struct {
 	image_files []*image_file
 	// Set when a client asked for the window to be closed
 	killed bool
+	// The client that was attached at that time, if it is not the one that asked
+	tell_when_killed *client
 	// When to stop reading output after the program exited, see CloseOnChildDeath
 	drain_until time.Time
 	// The last information about processes that was sent to the attached client
@@ -125,6 +137,8 @@ type window struct {
 	last_process_info_at   time.Time
 	// Set when the program has ended, the window is then kept to show its final state
 	ended bool
+	// Set when the window is removed from the daemon
+	removed bool
 	// Failures to load images that were logged
 	num_image_errors int
 }
@@ -146,7 +160,7 @@ func (r reply_writer) Write(p []byte) (int, error) {
 }
 
 // These refer to the kitty that ran the program, which it can outlive
-var kitty_env_vars = []string{"KITTY_PID", "KITTY_WINDOW_ID", listen_on_env_var}
+var kitty_env_vars = []string{"KITTY_PID", "KITTY_WINDOW_ID", listen_on_env_var, public_key_env_var}
 
 const max_logged_image_errors = 20
 
@@ -155,7 +169,11 @@ const listen_on_env_var = "KITTY_LISTEN_ON"
 // Also clears the scrollback
 const reset_screen = "\x1bc\x1b[3J"
 
-func (d *daemon) new_window(uid string, args *NewWindowArgs, conn *net.UnixConn, c *client) (w *window, err error) {
+// Tells kitty that all of the state of the screen has arrived, including the
+// data of its images, which can have output of the program in between
+const state_end = "\x1bP@kitty-domain|state-end\x1b\\"
+
+func (d *daemon) new_window(uid string, s *group, args *NewWindowArgs, conn *net.UnixConn, c *client) (w *window, err error) {
 	if len(args.Argv) == 0 {
 		return nil, protocol_error(err_bad_request, "No program to run was specified")
 	}
@@ -165,12 +183,12 @@ func (d *daemon) new_window(uid string, args *NewWindowArgs, conn *net.UnixConn,
 	if w, err = d.new_window_with_screen(uid, args, &args.Terminal, args.Size); err != nil {
 		return nil, err
 	}
-	w.had_stdin = args.Stdin != nil
+	w.group, w.had_stdin = s, args.Stdin != nil
 	if err = w.start_program(); err != nil {
 		w.screen.Close()
 		return nil, err
 	}
-	w.attached = w.new_attachment(c, conn, &args.Terminal)
+	w.attached = w.new_attachment(c, conn, &args.Terminal, args.ImageCommandToken)
 	return w, nil
 }
 
@@ -183,13 +201,14 @@ func (d *daemon) new_window_with_screen(uid string, args *NewWindowArgs, termina
 	if w.screen, err = vt.NewScreen(uint(size.Columns), uint(size.Lines), args.Scrollback); err != nil {
 		return nil, err
 	}
+	w.screen.SetScrollbackPagerHistorySize(args.PagerHistorySize)
 	w.stuck.parent = &d.stuck
 	w.host = &screen_host{Screen: w.screen, terminal: TerminalInfo{DA1: "?62;c"}}
 	w.host.set_terminal(terminal)
 	w.set_cell_size()
 	w.screen.Output = reply_writer{w}
 	// The client also reads the files and shared memory objects used to
-	// transmit images and removes them, after the screen has read them, see parse_first()
+	// transmit images and removes them, after the screen has read them, see handle_output()
 	p := &w.screen.ImageFilePolicy
 	p.LogError = func(msg string) {
 		// programs must not be able to fill up the disk
@@ -201,8 +220,8 @@ func (d *daemon) new_window_with_screen(uid string, args *NewWindowArgs, termina
 	}
 	p.ReadData = w.image_data_for_screen
 	p.DeleteTempFile = func(path string) {
-		if w.removes_image_files() && vt.IsPathInTempDir(path) {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if w.removes_image_files() {
+			if err := vt.DeleteTempImageFile(path); err != nil {
 				p.LogError(err.Error())
 			}
 		}
@@ -219,23 +238,23 @@ func (d *daemon) new_window_with_screen(uid string, args *NewWindowArgs, termina
 	return w, nil
 }
 
-func (w *window) new_attachment(c *client, conn *net.UnixConn, t *TerminalInfo) *attachment {
-	return &attachment{client: c, out: new_output(conn), inliner: w.new_inliner(c.inline_images), needs_image_data: c.inline_images, protocols: t.Protocols}
+func (w *window) new_attachment(c *client, conn *net.UnixConn, t *TerminalInfo, token string) *attachment {
+	return &attachment{client: c, out: new_output(conn), inliner: w.new_inliner(c.inline_images, token), needs_image_data: c.inline_images, protocols: t.Protocols}
 }
 
 // Viewers always get the data of images, as the files are removed by the
 // client that controls the window, or when there is none, by the daemon.
-func (w *window) new_viewer(c *client, conn *net.UnixConn, t *TerminalInfo) *attachment {
-	return &attachment{client: c, out: new_output(conn), inliner: w.new_inliner(true), needs_image_data: true, is_viewer: true, protocols: t.Protocols}
+func (w *window) new_viewer(c *client, conn *net.UnixConn, t *TerminalInfo, token string) *attachment {
+	return &attachment{client: c, out: new_output(conn), inliner: w.new_inliner(true, token), needs_image_data: true, is_viewer: true, protocols: t.Protocols}
 }
 
-func (w *window) new_inliner(needs_image_data bool) *image_inliner {
+func (w *window) new_inliner(needs_image_data bool, token string) *image_inliner {
 	if needs_image_data {
-		return &image_inliner{read: w.image_data_for_client}
+		return &image_inliner{token: token, read: w.image_data_for_client}
 	}
 	// The client must not try to read a file that is on a drive that does not
 	// respond, as all its windows would have to wait for that
-	return &image_inliner{keep: func(transmission_type byte, name string) bool {
+	return &image_inliner{token: token, keep: func(transmission_type byte, name string) bool {
 		return !slices.ContainsFunc(w.image_files, func(f *image_file) bool {
 			return f.is_stuck && f.transmission_type == transmission_type && f.name == name
 		})
@@ -247,17 +266,21 @@ func (w *window) removes_image_files() bool { return w.attached == nil || w.atta
 
 func (w *window) start_program() (err error) {
 	args := &w.args
-	use_relay := false
 	env := slices.DeleteFunc(slices.Clone(args.Env), func(x string) bool {
-		k, v, _ := strings.Cut(x, "=")
-		use_relay = use_relay || (k == listen_on_env_var && v != "")
+		k, _, _ := strings.Cut(x, "=")
 		return slices.Contains(kitty_env_vars, k)
 	})
 	env = append(env, "KITTY_DOMAIN="+w.d.address.String(), "KITTY_DOMAIN_WINDOW="+w.uid, fmt.Sprintf("KITTY_DOMAIN_PID=%d", os.Getpid()))
-	if use_relay {
-		if address := w.d.relay_address(args.Group); address != "" {
-			env = append(env, listen_on_env_var+"="+address)
-		}
+	if keys := w.group.rc_keys; keys != nil {
+		env = append(env, public_key_env_var+"="+keys.public)
+	}
+	if address := w.create_rc_socket(); address != "" {
+		env = append(env, listen_on_env_var+"="+address)
+		defer func() {
+			if err != nil {
+				w.close_rc_socket()
+			}
+		}()
 	}
 	exe, err := look_path(args.Argv[0], env, args.Cwd)
 	if err != nil {
@@ -568,10 +591,12 @@ func (w *window) hangup() {
 	}
 }
 
-// Whether the screen must parse the output before the client gets it. The
-// client removes the files and shared memory of images after reading them.
-func (w *window) parse_first(data []byte) bool {
-	return !w.parser.InGroundState() || simdstring.IndexBytePair(data, 0x1b, '_') >= 0
+// Whether no graphics command can start or continue in data, so that the
+// clients can get it, unchanged, before the screen parses it
+func (w *window) has_no_graphics_commands(data []byte) bool {
+	// IndexByte is much faster, for output without escape codes
+	return w.parser.InGroundState() && (bytes.IndexByte(data, 0x1b) < 0 ||
+		data[len(data)-1] != 0x1b && simdstring.IndexBytePair(data, 0x1b, '_') < 0)
 }
 
 // Returns the attachment the output was sent to, if any
@@ -583,41 +608,61 @@ func (w *window) handle_output(data []byte, image_files []*image_file) (a *attac
 	for _, f := range image_files {
 		w.log_image_errors(f)
 	}
-	for _, v := range w.viewers {
-		// first, as whatever comes next can remove the files of images
-		v.send_to_viewer(data)
-	}
-	if len(w.viewers) > 0 {
-		w.processes_changed()
-		defer w.check_if_viewers_are_behind()
-	}
 	a = w.attached
-	if a != nil && a.needs_image_data {
-		// before parsing, which removes the files
-		a.out.write(a.inliner.process(data))
-		w.processes_changed()
-		w.parse(data)
-		return
-	}
-	parse_first := !w.broken && w.parse_first(data)
-	if parse_first {
-		w.parse(data)
+	recipients := make([]*attachment, 0, 1+len(w.viewers))
+	for _, v := range w.viewers {
+		if !v.is_behind {
+			recipients = append(recipients, v)
+		}
 	}
 	if a != nil {
-		a.out.write(a.inliner.process(data))
+		recipients = append(recipients, a)
+	}
+	if len(w.viewers) > 0 {
+		defer w.check_if_viewers_are_behind()
+	}
+	var unsent []unsent_output
+	// The client removes the files and shared memory of images after reading
+	// them, so it must get a command after the screen has read them
+	unchanged := w.broken || w.has_no_graphics_commands(data) &&
+		!slices.ContainsFunc(recipients, func(x *attachment) bool { return len(x.inliner.pending) > 0 })
+	if unchanged {
+		for _, x := range recipients {
+			unsent = w.send_output(x, x.inliner.rewrite(data).finish(nil), unsent)
+		}
+		w.parse(data)
+	} else {
+		rewrites := make([]*output_rewrite, len(recipients))
+		for i, x := range recipients {
+			rewrites[i] = x.inliner.rewrite(data)
+		}
+		// data of files for a client is read before the screen takes it
+		w.parser.Observer = func(start, end int, command []byte) {
+			for _, r := range rewrites {
+				r.observe(start, end, command)
+			}
+		}
+		w.parse(data)
+		w.parser.Observer = nil
+		var p *vt.Parser
+		if !w.broken {
+			p = w.parser
+		}
+		for i, x := range recipients {
+			unsent = w.send_output(x, rewrites[i].finish(p), unsent)
+		}
+	}
+	if a != nil || len(w.viewers) > 0 {
 		w.processes_changed()
 	}
-	if !parse_first {
-		w.parse(data)
+	var accessed []vt.ImageAccess
+	if !w.broken {
+		accessed = w.screen.TakeImageAccesses()
+	}
+	for _, x := range unsent {
+		w.send_between_image_data(x.a, x.data, accessed)
 	}
 	return
-}
-
-// Must be called with the mutex held
-func (v *attachment) send_to_viewer(data []byte) {
-	if !v.is_behind {
-		v.out.write(v.inliner.process(data))
-	}
 }
 
 // Must be called with the mutex held, after parsing what was sent to the viewers
@@ -625,7 +670,9 @@ func (w *window) check_if_viewers_are_behind() {
 	for _, v := range w.viewers {
 		if !v.is_behind && v.out.num_pending() > v.state_size+max_pending_output {
 			v.is_behind = true
-			v.in_escape_code = !w.broken && !w.parser.InGroundState() && len(v.inliner.pending) == 0
+			// nothing partial is sent while there is data of images to send
+			v.in_escape_code = v.deferred == nil && !w.broken && !w.parser.InGroundState() && len(v.inliner.pending) == 0
+			v.deferred, v.held = nil, nil
 			go w.catch_up(v)
 		}
 	}
@@ -647,15 +694,28 @@ func (w *window) catch_up(v *attachment) {
 
 // Must be called with the mutex held
 func (w *window) send_state_to_viewer(v *attachment) {
-	v.inliner = w.new_inliner(true) // the state has what is pending in the old one
-	state := w.state(v, true)
-	v.state_size = len(state)
-	v.out.write(state)
+	v.inliner = w.new_inliner(true, v.inliner.token) // the state has what is pending in the old one
+	v.state_size = w.send_state(v, true)
+}
+
+// Send the state of the screen, followed by the data of its images as the socket
+// accepts it. Must be called with the mutex held. Returns the size of the state,
+// without that data.
+func (w *window) send_state(a *attachment, reset bool) int {
+	state := w.state(a, reset)
+	a.out.write(state)
+	if a.deferred != nil {
+		go w.feed_image_data(a, a.deferred)
+	}
+	return len(state)
 }
 
 func (w *window) parse(data []byte) {
 	if !w.broken {
 		w.use_screen(func() { w.parser.Parse(data) })
+		if !w.broken && (w.screen.HasImagesToCompress() || w.screen.HasFrameChangesToCompute()) {
+			w.d.compress_images_soon()
+		}
 	}
 }
 
@@ -760,58 +820,73 @@ func (w *window) resize(size WindowSize) {
 }
 
 // What a client that attaches has to parse to have the same state as the
-// screen. Must be called with the mutex held.
+// screen. The data of large images is left in a.deferred. Must be called with
+// the mutex held.
 func (w *window) state(a *attachment, reset bool) []byte {
 	var b bytes.Buffer
 	if reset {
 		b.WriteString(reset_screen)
 	}
 	screen_state := ""
+	var deferred *vt.DeferredImageData
+	a.deferred, a.held, a.output_since_image_data = nil, nil, 0
 	if !w.broken {
-		w.use_screen(func() { screen_state = w.screen.WriteState() })
+		var titles bytes.Buffer
+		w.host.write_titles(&titles)
+		w.use_screen(func() {
+			screen_state, deferred = w.screen.WriteStateDeferringImages(a.inliner.token, titles.Bytes())
+			w.screen.TakeImageAccesses() // the state has what those commands did
+		})
 	}
 	if w.broken {
 		b.WriteString("[The contents of this window could not be restored because of an error, see the log of the daemon]\r\n")
+		b.WriteString(state_end)
 		return b.Bytes()
 	}
 	b.WriteString(screen_state)
-	w.host.write_titles(&b)
 	// the start of a character or escape code whose end is yet to come
-	b.Write(a.inliner.process(w.parser.Unfinished()))
+	unfinished := a.inliner.hold(w.parser)
+	if deferred.IsEmpty() {
+		b.WriteString(state_end)
+		b.Write(unfinished)
+	} else {
+		a.deferred, a.held = deferred, bytes.Clone(unfinished)
+	}
 	return b.Bytes()
 }
 
 // Must be called with the mutex held and a client attached
 func (w *window) send_state_again() {
-	if !w.broken && !w.parser.InGroundState() {
+	if w.attached.deferred == nil && !w.broken && !w.parser.InGroundState() {
 		// end the escape code whose start was already sent, state() has all of it
 		w.attached.out.write([]byte(string_terminator))
 	}
-	w.attached.inliner = w.new_inliner(w.attached.needs_image_data) // state() has what is pending in the old one
-	w.attached.out.write(w.state(w.attached, true))
+	w.attached.inliner = w.new_inliner(w.attached.needs_image_data, w.attached.inliner.token) // state() has what is pending in the old one
+	w.send_state(w.attached, true)
 }
 
 // Must be called with the mutex held. Returns the size of the state that was sent.
 func (w *window) attach(a *attachment, args *AttachArgs) int {
 	w.host.set_terminal(&args.Terminal)
 	w.resize(args.Size)
-	state := w.state(a, args.Reset)
-	a.out.write(state)
+	size := w.send_state(a, args.Reset)
 	if w.ended {
+		w.send_all_image_data(a)
 		a.out.finish()
-		return len(state)
+		return size
 	}
 	w.attached = a
 	w.sent_process_info = nil
 	w.processes_changed()
 	go w.read_input(a)
-	return len(state)
+	return size
 }
 
 // Must be called with the mutex held. Returns the size of the state that was sent.
 func (w *window) attach_viewer(v *attachment) int {
 	w.send_state_to_viewer(v)
 	if w.ended {
+		w.send_all_image_data(v)
 		v.out.finish()
 		return v.state_size
 	}
@@ -860,11 +935,14 @@ func (w *window) detach_after_input() {
 }
 
 // Close the window, ending its program. The reader of the output then notices.
-func (w *window) kill() {
+func (w *window) kill(by *client) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.killed = true
 	if w.attached != nil {
+		if w.attached.client != by {
+			w.tell_when_killed = w.attached.client
+		}
 		// the reader can be waiting for the client
 		w.attached.out.close()
 	}

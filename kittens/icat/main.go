@@ -55,6 +55,12 @@ const (
 
 var transfer_by_file, transfer_by_memory transfer_mode
 
+// Whether the terminal supports zstd compression of image data
+var use_zstd bool
+
+// Whether to use t=F, t=T and t=S, as the terminal supports them or the user asked for them
+var use_verified_files, use_verified_temp_files, use_verified_memory bool
+
 var files_channel chan input_arg
 var output_channel chan *image_data
 var num_of_items int
@@ -283,24 +289,33 @@ func main(cmd *cli.Command, o *Options, args []string) (rc int, err error) {
 	}
 
 	if passthrough_mode == no_passthrough && (opts.TransferMode == "detect" || opts.DetectSupport) {
-		memory, files, direct, err := DetectSupport(time.Duration(opts.DetectionTimeout * float64(time.Second)))
+		support, err := DetectSupport(time.Duration(opts.DetectionTimeout * float64(time.Second)))
 		if err != nil {
 			return 1, err
 		}
-		if !direct {
+		if !support.direct {
 			keep_going.Store(false)
 			return 1, fmt.Errorf("This terminal does not support the graphics protocol use a terminal such as kitty, WezTerm or Konsole that does. If you are running inside a terminal multiplexer such as tmux or screen that might be interfering as well.")
 		}
-		if memory {
+		if support.memory || support.verified_memory {
 			transfer_by_memory = supported
 		} else {
 			transfer_by_memory = unsupported
 		}
-		if files {
+		use_verified_files, use_verified_temp_files = support.verified_files, support.verified_temp_files
+		use_verified_memory = support.verified_memory
+		use_zstd = support.zstd
+		if support.files || support.verified_temp_files {
 			transfer_by_file = supported
 		} else {
 			transfer_by_file = unsupported
 		}
+	}
+	switch opts.TransferMode {
+	case "verified-file":
+		use_verified_files, use_verified_temp_files = true, true
+	case "verified-memory":
+		use_verified_memory = true
 	}
 	if passthrough_mode != no_passthrough {
 		// tmux doesn't allow responses from the terminal so we can't detect if memory or file based transferring is supported
@@ -308,11 +323,14 @@ func main(cmd *cli.Command, o *Options, args []string) (rc int, err error) {
 		transfer_by_file = unsupported
 	}
 	if opts.DetectSupport {
-		if transfer_by_memory == supported {
-			print_error("memory")
-		} else if transfer_by_file == supported {
-			print_error("files")
-		} else {
+		// these are values of --transfer-mode
+		switch {
+		case transfer_by_memory == supported:
+			print_error("%s", utils.IfElse(use_verified_memory, "verified-memory", "memory"))
+		case transfer_by_file == supported:
+			// verified-file uses both t=F and t=T
+			print_error("%s", utils.IfElse(use_verified_files && use_verified_temp_files, "verified-file", "file"))
+		default:
 			print_error("stream")
 		}
 		return 0, nil

@@ -2153,7 +2153,9 @@ redraw-after-pause since kitty can distinguish between a pause and end of
 resizing. On such systems the first number is ignored and redraw is immediate
 after end of resize. On other systems only the first number is used so that kitty
 is "ready" quickly after the end of resizing, while not also continuously
-redrawing, to save energy.
+redrawing, to save energy. There, the first resize after a pause at least this
+long is applied immediately, as it could be the only one, for example, when a
+window manager resizes the OS window.
 """,
 )
 
@@ -2641,8 +2643,8 @@ use :code:`{sup.index}`. All data available is:
 :code:`active_session_name`
     The name of the kitty session file from which the active window in this tab was created, if any.
 :code:`domain`
-    The :doc:`domain </kittens/daemon>` the active window in this tab belongs to, if any. Either its name, from
-    the :opt:`domain` option or its address.
+    The :doc:`domain </kittens/daemon>` the active window in this tab belongs to, if any. Either its
+    :ref:`alias <domain_aliases>` or its address.
 :code:`num_windows`
     The number of windows in the tab.
 :code:`num_window_groups`
@@ -3236,21 +3238,39 @@ Changing this option by reloading the config is not supported.
 )
 
 opt(
-    '+domain',
-    '',
-    option_type='domain',
-    add_to_default=False,
+    'new_windows_inherit',
+    'none',
+    option_type='new_windows_inherit',
     long_text="""
-Give a name to a :doc:`domain </kittens/daemon>`, whose windows keep running when kitty
-quits. The name can be used anywhere the address of a domain can, such as
-:option:`launch --domain`. Can be specified multiple times to name multiple
-domains. For example::
+What new windows, tabs and OS windows take from the currently active window. A comma
+separated list of:
 
-    domain work local:work
-    domain shared unix:~/.shared-domain
-    domain server ssh://user@example.com -o Compression=yes
+:code:`session`
+    The :ref:`session <sessions>` of the active window.
+:code:`domain`
+    The :doc:`domain </kittens/daemon>` of the active window, so that the program in
+    the new window runs there.
 
-Names cannot contain colons or spaces.
+The default, :code:`none`, means neither. For example::
+
+    new_windows_inherit session,domain
+
+This applies to the windows you ask for with the :ac:`new_window`, :ac:`new_tab`
+and :ac:`new_os_window` actions, including when they run a command, the new tab
+button and double clicking in the tab bar, the macOS menus and opening folders in
+kitty. A folder is on this computer, so the window for it does not use a domain on
+another one. The actions such as :ac:`new_window_with_cwd`, that use the directory
+of the active window, always inherit both.
+
+It does not apply to :doc:`launch </launch>`, so you can use it to open a window
+that does not inherit anything::
+
+    map f1 launch --type=tab --domain=! --add-to-session=!
+    map f2 launch --type=os-window --domain=! --add-to-session=!
+
+A window in an existing tab belongs to the session of that tab, unless it was
+created in another one. To have :doc:`launch </launch>` inherit, use
+:code:`--domain=. --add-to-session=.` instead.
 """,
 )
 
@@ -4094,6 +4114,21 @@ For example::
 
     # This mode will have a 5 second timeout (overrides the global 2 second timeout)
     map --new-mode resize --timeout 5.0 kitty_mod+r
+""",
+)
+
+opt(
+    'multi_key_hint_delay',
+    '-1',
+    option_type='int',
+    long_text="""
+Show the possible next keys after pausing in a multi-key shortcut. Set the delay
+in milliseconds, for example :code:`600`. Negative values disable hints (the
+default) and zero shows them immediately. This delay is independent of
+:opt:`map_timeout`, which is in seconds.
+
+With hints enabled, an unbound :kbd:`Esc` cancels the sequence even before the
+hints appear. See :ref:`multi_key_hints` for how to pass it through instead.
 """,
 )
 

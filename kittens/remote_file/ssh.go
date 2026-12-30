@@ -8,12 +8,22 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/kovidgoyal/kitty/kittens/ssh"
+	"github.com/kovidgoyal/kitty/tools/cmd/domain"
 )
 
 // Must match kittens/remote_file/main.py is_ssh_kitten_sentinel
 const is_ssh_kitten_sentinel = `!#*&$#($ssh-kitten)(##$`
 
+// Must match kittens/remote_file/main.py is_domain_sentinel
+const is_domain_sentinel = `!#*&$#($domain)(##$`
+
 type SSHConnectionData struct {
+	// The address of a domain that is not reached using ssh, such as one in a container
+	Domain string
+	// The options for ssh of a domain that is reached using it
+	SSHOptions       []string
 	Binary           string
 	Hostname         string
 	Port             int
@@ -32,6 +42,19 @@ func parse_conn_data(raw string) (*SSHConnectionData, error) {
 	}
 	first, _ := items[0].(string)
 	ans := &SSHConnectionData{}
+	if first == is_domain_sentinel {
+		address, _ := items[1].(string)
+		if !strings.HasPrefix(address, "ssh:") {
+			ans.Domain = address
+			return ans, nil
+		}
+		var err error
+		ans.Binary = ssh.SSHExe()
+		if ans.Hostname, ans.SSHOptions, err = domain.SSHOptionsFor(address); err != nil {
+			return nil, err
+		}
+		return ans, nil
+	}
 	if first == is_ssh_kitten_sentinel {
 		// Python: SSHConnectionData(sentinel, cli_data[-1], -1, identity_file=json.dumps(cli_data[1:]))
 		// with the cmdline stripped of -t flags and its last two items.
@@ -66,6 +89,9 @@ func parse_conn_data(raw string) (*SSHConnectionData, error) {
 	return ans, nil
 }
 
+// Whether there is a connection that has to be created and closed
+func (c *SSHConnectionData) uses_control_master() bool { return !c.IsSSHKitten && c.Domain == "" }
+
 func (c *SSHConnectionData) cmd_prefix() []string {
 	if c.IsSSHKitten {
 		return append([]string{}, c.SSHKittenCmdline...)
@@ -73,6 +99,11 @@ func (c *SSHConnectionData) cmd_prefix() []string {
 	ans := []string{
 		c.Binary, "-o", fmt.Sprintf("ControlPath=~/.ssh/kitty-rf-%d-%%C", os.Getpid()),
 		"-o", "TCPKeepAlive=yes", "-o", "ControlPersist=yes",
+	}
+	if len(c.SSHOptions) > 0 {
+		// ssh uses the first value of an option, so these cannot override the
+		// above, or the ControlMaster needed to create the shared connection
+		ans = append(append(ans, "-o", "ControlMaster=auto"), c.SSHOptions...)
 	}
 	if c.Port > 0 {
 		ans = append(ans, "-p", fmt.Sprint(c.Port))

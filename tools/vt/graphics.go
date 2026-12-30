@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // The graphics manager, a port of kitty/graphics.c without the parts that
@@ -59,8 +60,21 @@ type image_ref struct {
 	cell_x_offset, cell_y_offset, num_cols, num_rows, effective_num_rows, effective_num_cols uint32
 	z_index                                                                                  int32
 	start_row, start_column                                                                  int32
-	client_id                                                                                uint32
-	src_rect                                                                                 image_rect
+	// The number of columns the image was moved left by, to be in view after the screen became narrower, see
+	// keep_images_in_view()
+	moved_left_by int32
+	// Set by resize() for keep_images_in_view()
+	keep_in_view bool
+	// The size of a cell when the image was placed and the offsets in a cell of that size. When the cell size
+	// changes the image is scaled so that it is in the same cells, see rescale()
+	placed struct {
+		cell               cell_pixel_size
+		x_offset, y_offset uint32
+	}
+	// The size to draw the image at relative to its size in pixels, when neither num_cols nor num_rows is set
+	scale     float32
+	client_id uint32
+	src_rect  image_rect
 	// The centers of the outermost pixels of the source rectangle the client asked for, see ImageRef in graphics.h
 	sample_rect   image_rect
 	sampling_mode uint8
@@ -111,6 +125,8 @@ type graphics_image struct {
 	// The id with which the scrollback pager refers to an image the client
 	// gave no id, see assign_pager_ids(), zero until it is given one
 	pager_id uint32
+	// With which private commands refer to the image, zero for none
+	handle uint64
 }
 
 // The data being loaded by a command, perhaps in several chunks, matches LoadData in graphics.h
@@ -123,13 +139,18 @@ type graphics_load_data struct {
 	// known to have no other users, unlike the data that comes from ImageFilePolicy.ReadData.
 	own_buf []byte
 	// The data of the image once it has been processed, which is the start of buf
-	data                                                        []byte
+	data []byte
+	// What data was decoded from, when it was, see cached_image_data
+	original                                                    []byte
+	encoding                                                    image_encoding
 	data_sz                                                     uint64
 	is_4byte_aligned, is_opaque, loading_completed_successfully bool
 	indexed_px_sz                                               uint8
 	width, height                                               uint32
 	start_command                                               GraphicsCommand
 	loading_for                                                 image_and_frame
+	// The id of a query, to reply to it when its last chunk arrives
+	query_id uint32
 }
 
 // The images of a screen and their placements, matches GraphicsManager in graphics.h
@@ -137,7 +158,11 @@ type graphics_manager struct {
 	// The most data of images to keep, the least recently used images are removed first
 	storage_limit     uint64
 	currently_loading graphics_load_data
-	image_id_counter  uint64
+	// That of private commands, so that they do not disturb the transmissions of programs
+	private_loading graphics_load_data
+	// The images whose data, or animation, commands have used, see TakeImageAccesses()
+	accessed         []uint64
+	image_id_counter uint64
 	// The last id given to an image for the scrollback pager, see assign_pager_ids()
 	pager_id_counter uint64
 	used_storage     uint64
@@ -146,8 +171,16 @@ type graphics_manager struct {
 	// delete_image_at() change it, and only new_image() and delete_image_at() change images.
 	images_by_client_id map[uint32]*graphics_image
 	// The data of the frames of the images, in place of the disk cache of kitty
-	cache      map[image_and_frame]cached_image_data
-	cache_size uint64
+	cache map[image_and_frame]cached_image_data
+	// When the data of the frames that could be compressed was added, see graphics_compress.go
+	uncompressed map[image_and_frame]time.Time
+	// The changes of frames, and when the images whose frames are to be compared
+	// last changed, see graphics_changes.go
+	changes        map[image_and_frame]*frame_change
+	changed_images map[uint64]time.Time
+	// Counts the data stored in the cache, see cached_image_data.version
+	version_counter uint64
+	cache_size      uint64
 	// The code and message of the error of the command being handled, empty if there is none
 	command_response string
 	// Counts the use of images
@@ -166,7 +199,7 @@ type graphics_manager struct {
 
 // A graphics manager that asks policy which files it may read
 func new_graphics_manager(policy *ImageFilePolicy) *graphics_manager {
-	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame]cached_image_data), images_by_client_id: make(map[uint32]*graphics_image), policy: policy}
+	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame]cached_image_data), uncompressed: make(map[image_and_frame]time.Time), changes: make(map[image_and_frame]*frame_change), changed_images: make(map[uint64]time.Time), images_by_client_id: make(map[uint32]*graphics_image), policy: policy}
 }
 
 // The images the manager has
@@ -188,39 +221,6 @@ func (self *graphics_manager) next_id(counter *uint64) uint64 {
 func (self *graphics_manager) tick() uint64 {
 	self.clock++
 	return self.clock
-}
-
-type cached_image_data struct {
-	data []byte
-	// Whether nothing else has a reference to data, so that its memory can be used for another image when it is removed
-	is_reusable bool
-}
-
-// Take ownership of data and store it for the frame x, replacing what was stored. Matches add_to_cache()
-func (self *graphics_manager) add_to_cache(x image_and_frame, data cached_image_data) {
-	self.remove_from_cache(x)
-	self.cache[x] = data
-	self.cache_size += uint64(len(data.data))
-}
-
-// Matches remove_from_cache()
-func (self *graphics_manager) remove_from_cache(x image_and_frame) {
-	if d, found := self.cache[x]; found {
-		self.cache_size -= uint64(len(d.data))
-		delete(self.cache, x)
-		if d.is_reusable {
-			release_image_buffer(d.data)
-		}
-	}
-}
-
-// A copy of the data stored for the frame x, which the caller can change. Matches read_from_cache()
-func (self *graphics_manager) read_from_cache(x image_and_frame) ([]byte, bool) {
-	d, found := self.cache[x]
-	if !found {
-		return nil, false
-	}
-	return slices.Clone(d.data), true
 }
 
 // The image with the internal id, or nil. Matches img_by_internal_id()
@@ -335,6 +335,7 @@ func (self *graphics_manager) delete_image_at(i int) {
 	img := self.images[i]
 	delete(self.images_by_client_id, img.client_id) // zero is never a key
 	self.free_image_resources(img)
+	delete(self.changed_images, img.internal_id) // there is nothing left to compare
 	self.images = slices.Delete(self.images, i, i+1)
 }
 

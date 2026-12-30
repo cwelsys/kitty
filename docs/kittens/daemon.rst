@@ -20,6 +20,8 @@ There is nothing to install or configure. Run:
     kitty +connect local:
     # On another computer, over SSH
     kitty +connect ssh://me@example.com
+    # In a container
+    kitty +connect podman://my-container
 
 A kitty window opens, with a shell in it. Run something, quit kitty, then run the
 same command again: everything is back and still running.
@@ -27,21 +29,35 @@ same command again: everything is back and still running.
 The programs are run in a *domain*, identified by its :ref:`address
 <domain_addresses>`. A small background process, the *daemon* of the domain, is
 started when it is needed and exits once all the programs in it have ended. For
-other computers, see :ref:`domain_ssh`.
+other computers, see :ref:`domain_ssh`, for containers, :ref:`domain_containers`.
 
-To give domains short names and have new windows/tabs open in the current
-domain, add the following to :file:`kitty.conf`:
+To give domains short names, add the following to :file:`domains.conf`, in the
+kitty config directory:
 
 .. code-block:: conf
 
-    domain work local:work
-    domain server ssh://me@example.com
+    alias work local:work
+    alias server ssh://me@example.com
+
+To connect to them and have new windows/tabs open in the current domain, add the
+following to :file:`kitty.conf`:
+
+.. code-block:: conf
+
     # Open the windows in a domain, or a shell if there are none
     map f1 connect_domain work
     map f2 connect_domain server
     # Open new windows and tabs in the same domain and directory as the current window
     map kitty_mod+enter new_window_with_cwd
     map kitty_mod+t new_tab_with_cwd
+
+Instead of re-binding the shortcuts, you can set :opt:`new_windows_inherit`. Then
+the default shortcuts, the new tab button, and so on, open windows in the current
+domain, though not in the current directory:
+
+.. code-block:: conf
+
+    new_windows_inherit domain
 
 The names work on the command line too, as in ``kitty +connect work``.
 
@@ -113,8 +129,13 @@ New windows that use the directory of the current window
     :ac:`new_os_window_with_cwd` do this, as does :option:`launch --cwd` with
     :code:`current` and similar. For a window that is not in a domain, they work
     as they always have. Use ``launch --cwd=current --domain=!`` to create a
-    window that does not belong to the domain, instead. The default shortcuts,
-    such as :sc:`new_window`, never use a domain.
+    window that does not belong to the domain, instead.
+
+Other new windows, tabs and OS windows
+    By default, the default shortcuts, such as :sc:`new_window`, do not use a
+    domain. To have them open windows in the domain of the current window, add
+    ``new_windows_inherit domain`` to :file:`kitty.conf`, see
+    :opt:`new_windows_inherit`.
 
 Session files
     See :ref:`domain_session_files`.
@@ -134,6 +155,21 @@ A domain is identified by its address, which is one of:
 :code:`ssh://[user@]host[:port][/name] [ssh options]`
     A domain on another computer, see :ref:`domain_ssh`.
 
+:code:`podman://[user@]container[/name] [podman options]`
+    A domain in a container, see :ref:`domain_containers`. Use ``docker://``,
+    ``distrobox://`` or ``toolbox://`` for containers managed by those.
+
+:code:`k8s://pod[/name] [kubectl options]`
+    A domain in a Kubernetes pod, see :ref:`domain_kubernetes`.
+
+:code:`incus://[user@][remote:]instance[/name] [incus options]`
+    A domain in an Incus instance, see :ref:`domain_incus`. Use ``lxd://`` for
+    LXD.
+
+:code:`exec:name command`
+    A domain in any other place in which the command can run programs, see
+    :ref:`domain_exec`.
+
 :code:`unix:/path/to/socket`
     A domain on this computer that uses a UNIX socket at the specified path.
     Useful if you want to control where the socket is.
@@ -142,13 +178,22 @@ A domain is identified by its address, which is one of:
     The same, using an abstract UNIX socket, which has no path. Only available
     on Linux.
 
-Use the :opt:`domain` option in :file:`kitty.conf` to give an address a short
-name, that you can then use instead of it everywhere, including on the command
-line:
+.. _domain_aliases:
+
+Aliases
+^^^^^^^^^^^^^
+
+An ``alias`` line in :ref:`domains.conf <domain_config>` gives an address a short
+name, that you can then use instead of it everywhere, such as in
+:option:`launch --domain` and on the command line. It is followed by the name,
+which cannot contain colons or spaces, and the address:
 
 .. code-block:: conf
 
-    domain work local:my-work-projects
+    alias work local:my-work-projects
+    alias shared unix:~/.shared-domain
+    alias server ssh://user@example.com -o Compression=yes
+    alias dev podman://my-container
 
 Domains with different addresses are entirely separate, each with its own
 daemon. Only programs run by your own user account can connect to your domains.
@@ -189,6 +234,13 @@ of a new window:
     # The group named mail in it
     kitty +connect work mail
 
+On macOS, if kitty was started with :code:`+connect`, clicking its Dock icon
+after all its OS windows have been closed connects again, to get back the windows.
+:code:`--take-control` is not repeated, so windows that another kitty is using by
+then are not taken from it, and :code:`--type=start-only` gets back the programs it
+started instead of starting more. This applies only to the command kitty was
+started with, not to ones run later using :option:`kitty --single-instance`.
+
 All the other :doc:`options of kitty </invocation>` can be used as well, before or
 after the name of the domain, except :option:`kitty --hold` and
 :option:`kitty --exit-code-from-first-window`. For example:
@@ -208,7 +260,7 @@ Without a name:
 * If there is a single :ref:`group <domain_groups>` to connect to, its windows
   are opened.
 * If there are more, or there are programs left running on :ref:`other computers
-  <domain_ssh>`, you choose from a list.
+  <domain_ssh>` or in :ref:`containers <domain_containers>`, you choose from a list.
 * If there are none, kitty starts normally. So you can always start kitty this
   way, for example, from your desktop.
 
@@ -243,8 +295,8 @@ With ``start-only`` it is always used.
 All the windows are in the domain, except those for which the file says
 otherwise, with the ``domain`` keyword or :option:`launch --domain`. Use
 ``launch --domain=!`` for a window on this computer. For domains on other
-computers, the programs and :option:`launch --cwd` are those of that computer
-and ``cd`` has no effect.
+computers or in containers, the programs and :option:`launch --cwd` are those
+of that computer or container and ``cd`` has no effect.
 
 Without the name of a domain, the session is used only when kitty starts
 normally, and is not run in a domain. The :opt:`startup_session` is likewise
@@ -294,6 +346,8 @@ What happens to a program when...
      - ends
    * - The computer it is running on is restarted
      - ends, use :ref:`session files <domain_session_files>` to run it again
+   * - The container it is running in is stopped
+     - ends
    * - You log out of the computer it is running on
      - depends on the system, see :ref:`below <domain_logout>`
 
@@ -330,7 +384,9 @@ to :program:`ssh`, for example:
 The host can also be an alias from :file:`~/.ssh/config`. All the settings there
 are used, as are those in :file:`ssh.conf`, see :doc:`the ssh kitten
 </kittens/ssh>`, except for ``forward_remote_control``, ``delegate``,
-``share_connections`` and those that change how the window looks.
+``share_connections`` and those that change how the window looks, for which see
+:ref:`domain_config`. Files are copied with ``copy`` only when you connect, not
+when kitty connects again on its own.
 
 The name after the host is that of the domain on the other computer, where it is
 :code:`local:name`. So when you are sitting at that computer, you can use the
@@ -357,7 +413,7 @@ What is needed on the other computer
 Environment and working directory
     Programs are run with the environment of the other computer, as when logging
     in to it. Only the variables set with :option:`launch --env` or ``env`` in
-    :file:`ssh.conf` are added to it. The directory to run them in,
+    :file:`ssh.conf` or :ref:`domains.conf <domain_config>` are added to it. The directory to run them in,
     :option:`launch --cwd`, is also one on the other computer.
 
 kitty remembers the domains in which it left programs running. They are in the
@@ -422,6 +478,353 @@ update.
        cd ~/.local/share/kitty-ssh-kitten/kitty/bin
        ./kitten update-self --fetch-version nightly
        ./kitten domain upgrade
+
+
+.. _domain_containers:
+
+Domains in containers
+------------------------
+
+Programs can be run in domains in Linux containers managed by :program:`podman`,
+:program:`docker`, :program:`distrobox` or `Toolbx <https://containertoolbx.org/>`__.
+They keep running for as long as the container does. For example:
+
+.. code-block:: conf
+
+    domain dev podman://my-container
+    domain web docker://www-data@web-server
+    domain box distrobox://fedora
+    domain tools toolbox://fedora-toolbox-43
+
+Everything after the first space in the address is passed as options to
+:program:`podman`, :program:`docker`, :program:`distrobox enter` or
+:program:`toolbox` (before its ``run`` command), for example:
+
+.. code-block:: conf
+
+    # A container managed by docker on another computer
+    domain web docker://web-server --context production
+
+As for :ref:`other computers <domain_ssh>`, the name after the container is that
+of the domain in it, programs use the environment and directories of the
+container, kitty remembers the containers in which it left programs running and
+connects again automatically if the connection is lost.
+
+Which user
+    Programs are run as the default user of the container, unless you specify
+    another one in the address. For :program:`distrobox` and :program:`toolbox` it
+    is always your own user and shells are login shells, as with
+    :program:`distrobox enter` and :program:`toolbox enter`. If your shell is
+    not installed in the container, :program:`bash` is used. In other
+    containers they are not, as login shells would discard the
+    :envvar:`PATH` of the image.
+
+Starting the container
+    A container that is not running is started when you connect to a domain in it
+    or open a window in it, but never when kitty connects again on its own.
+    Containers are never created. If the main program of a container ends
+    immediately when there is nothing to interact with, the container cannot be
+    used.
+
+What is needed in the container
+    Only a shell, :program:`sh`, with the usual utilities, such as those from
+    :program:`busybox`, and a directory from which programs can be run: the home
+    directory, :file:`/var/tmp` or :file:`/tmp`. There is no need for a network
+    or for :program:`kitten` in the image. kitty copies its own
+    :program:`kitten` into the container. If that does not work there, for example,
+    because the container uses a different C library, a statically linked one is
+    downloaded, once, to this computer and copied, instead.
+
+Containers that share your home directory
+    The domains in them are separate from those on this computer, even if they
+    have the same name.
+
+
+.. _domain_kubernetes:
+
+Domains in Kubernetes pods
+-------------------------------
+
+Programs can be run in domains in pods, using :program:`kubectl`. They keep
+running for as long as the container in the pod does. For example:
+
+.. code-block:: conf
+
+    domain web k8s://web-0
+    domain api k8s://api-7d4b9 --context production --namespace backend -c server
+
+Everything after the first space in the address is passed as options to
+:program:`kubectl exec`. Use ``-c`` to choose the container in a pod that has
+several, otherwise its default one is used. Programs run as the user of the container and no other can be specified.
+
+Only pods that are running can be used, they are never created. What is needed
+in the container is the same as for :ref:`other containers <domain_containers>`,
+which means that images without a shell cannot be used. The domain is gone when
+its pod is deleted or replaced, together with the programs in it.
+
+kitty remembers the pods in which it left programs running. It forgets one
+without options in its address when there is no longer a pod with that name, which
+is looked for in the current context and namespace of :program:`kubectl`. If you
+switch between those, specify ``--context`` and ``--namespace`` in the address.
+
+
+.. _domain_incus:
+
+Domains in Incus and LXD instances
+--------------------------------------
+
+Programs can be run in domains in instances managed by `Incus
+<https://linuxcontainers.org/incus/>`__ or `LXD <https://canonical.com/lxd>`__.
+For example:
+
+.. code-block:: conf
+
+    domain web incus://web
+    domain dev lxd://alice@dev
+    domain remote incus://me@my-server:build --project ci
+
+Everything after the first space in the address is passed as options to
+:program:`incus` or :program:`lxc`, before the ``exec`` command. The instance can
+be preceded by the name of the server it is on, as known to those programs.
+
+Programs are run as root, unless the name of another user is specified, in which
+case :program:`su` in the instance is used to switch to that user. Shells are
+login shells. An instance that is not running is started when you connect to it,
+as with :ref:`containers <domain_containers>`, and what is needed in it is the
+same. Instances are never created. Virtual machines take a while to boot, so
+connecting just after one was started can fail.
+
+kitty remembers the instances in which it left programs running. It forgets one
+without options or a server in its address when it is not running or there is no
+longer an instance with that name, which is looked for in the current server and
+project. If you switch between those, specify them in the address.
+
+
+.. _domain_exec:
+
+Anything else
+^^^^^^^^^^^^^^^^^^
+
+Use :code:`exec:` for anything that has a command to run programs in it, for example:
+
+.. code-block:: conf
+
+    domain root-dev exec:root-dev sudo podman exec -i dev
+    domain nsenter exec:ns sudo nsenter --target 1234 --all
+    domain remote-dev exec:remote-dev ssh me@example.com podman exec -i dev
+
+The name comes first, followed by the command. kitty adds :code:`sh` to the end
+of the command and runs it, without using a shell. The command must connect its
+STDIN and STDOUT to that :code:`sh` without changing the data, so do not use
+options that allocate a terminal, such as :code:`-t`. If it asks
+for a password using its terminal, as :program:`sudo` and :program:`ssh` do, that
+is shown in the window that is connecting. The requirements are the same as for
+containers, except that nothing is started for you.
+
+
+.. _domain_config:
+
+Settings for domains
+-----------------------------------
+
+Settings for domains, such as the files to copy to them and the colors of their
+windows, are specified in :file:`domains.conf`, in the kitty config directory.
+For example:
+
+.. code-block:: conf
+
+    alias server ssh://me@prod.example.com
+
+    domain server ssh://*@*.corp.example.com
+    color_scheme Red Alert
+    copy .vimrc .config/nvim
+
+    domain dev podman://*
+    shell_integration no-cursor
+    login_shell zsh
+    env EDITOR=vim
+    cwd ~/project
+    color_scheme_dark Solarized Dark
+    color_scheme_light Solarized Light
+    copy --dest .bashrc dotfiles/container-bashrc
+
+A ``domain`` line starts the settings for the domains that match it. It is
+followed by one or more patterns, in which ``*`` matches anything and ``?`` any
+single character. They are matched against the :ref:`aliases <domain_aliases>` of
+the domain and its address, with and without what
+follows the first space in it. An address without a user, such as
+``ssh://prod.example.com``, does not match ``ssh://*@prod.*``, as no user is
+filled in. Note that ``*`` matches dots as well, so ``ssh://*@prod.*`` also
+matches ``ssh://me@prod.attacker.net``. As with :file:`ssh.conf`, only the last block
+that matches is used, and the settings before the first ``domain`` line are for
+domains that match none. ``alias`` lines can be anywhere, they are not part of
+any block. :ref:`include <include>` can be used. After changing
+the file, :sc:`reload the config <reload_config_file>`.
+
+``allow_remote_control``
+    Set to ``yes`` to allow all windows in the domain to use remote control, see
+    :ref:`domain_allow_remote_control`. The default is ``no``.
+
+``copy``
+    Copy files to the computer or container of the domain, with the same syntax
+    as :opt:`copy of the ssh kitten <kitten-ssh.copy>`. Files are copied when
+    you connect to the domain, not when kitty connects again on its own, after
+    losing the connection, nor when you open more windows in a domain that is
+    already connected. They replace the files that are there. This has no effect
+    for ``local:`` and ``unix:`` domains. For ssh domains, the files from
+    :file:`ssh.conf` are copied as well. In containers, :program:`tar` is needed.
+    Nothing is copied into a home directory that a container shares with this
+    computer, as :program:`distrobox` does by default and :program:`toolbox`
+    always does, since that would change
+    your files here. To find out if it is shared, a temporary file is created in
+    your home directory. In :program:`distrobox` containers, nothing is copied
+    into your home directory, :file:`/tmp`, :file:`/run/host`,
+    :file:`/run/user`, :file:`/dev` and the directories for mounts either, even when the container has a home of its own.
+    The same applies to :program:`toolbox` containers, which also share some
+    directories in :file:`/run` and :file:`/var` with this computer, into which
+    nothing is copied either.
+    Other directories of this computer that are mounted in a container are not
+    detected, so do not copy into them. What cannot be copied is skipped and you
+    are notified.
+
+The following settings are about the programs run in the domain. They have no
+effect for ``local:`` and ``unix:`` domains. Changes apply to the windows
+opened after reloading the config, programs that are already running are not
+affected. For ssh domains, the ``shell_integration``, ``login_shell``, ``env``
+and ``cwd`` settings in :file:`ssh.conf` work the same way, with those in
+:file:`domains.conf` taking precedence.
+
+``shell_integration``
+    The :ref:`shell integration <shell_integration>` of shells, with the same
+    values as :opt:`shell_integration`. The default is ``inherited``, which
+    means use the value from :file:`ssh.conf`, for ssh domains, and otherwise
+    that from :file:`kitty.conf`.
+
+``login_shell``
+    The shell to run. By default, it is the login shell of the user. ``$NAME``
+    and ``${NAME}`` are replaced by the values of environment variables in the
+    domain.
+
+``env``
+    Set an environment variable, with the same syntax as :opt:`env of the ssh
+    kitten <kitten-ssh.env>`. It can be specified multiple times. Variables set
+    with :option:`launch --env` take precedence. They are set for the programs
+    in windows, not for the daemon.
+
+``cwd``
+    The directory to run programs in, when none is specified, for example, with
+    :option:`launch --cwd`. Environment variables in it are expanded and
+    relative paths are relative to the home directory. It is ignored if there is
+    no such directory.
+
+``color_scheme``, ``color_scheme_dark``, ``color_scheme_light``, ``color_scheme_no_preference``
+    The colors of the windows in the domain, with the same syntax as
+    :opt:`color_scheme of the ssh kitten <kitten-ssh.color_scheme>`. They apply
+    to every kind of domain. They take precedence over the colors from
+    :file:`kitty.conf`, themes and :code:`kitten @ set-colors --configured`, while
+    colors from :option:`launch --color`, the ssh kitten, ``set-colors`` without
+    ``--configured`` and those set by programs take precedence over them.
+    Overlays show the colors of the window they are over, when they copy its
+    colors. Otherwise, :option:`launch --copy-colors` does not copy them into
+    windows that are not in the domain. The
+    ``color_scheme`` settings in :file:`ssh.conf` are not used for domains.
+
+
+.. _domain_files:
+
+Opening files
+^^^^^^^^^^^^^^^^^^
+
+Clicking on a link to a file, such as the ones output by ``ls --hyperlink=auto``,
+or on a ``file://`` URL, in a domain that is in a container or on another
+computer, opens the :doc:`remote file kitten </kittens/remote_file>` to edit,
+open or save the file. For domains that use ssh, it connects with the options in
+the address of the domain. The same is true for the history of such windows, and
+for paths chosen with the :doc:`hints kitten </kittens/hints>`, where relative
+paths need :ref:`shell integration <shell_integration>` to know the current
+directory.
+
+.. _domain_remote_control:
+
+Remote control
+-----------------
+
+Programs in a domain can use :doc:`remote control </remote-control>`, wherever
+the domain is. :envvar:`KITTY_LISTEN_ON` is set to a socket of the domain, which
+passes on the commands to whichever kitty is using the window at the time, over
+the existing connection. So it works even for programs that have no access to the
+terminal, such as editor plugins, and it does not matter if kitty itself is
+listening on a socket. When no kitty is using the window, commands fail with an
+error.
+
+It is kitty that decides which commands to allow, the domain has no say in it:
+
+* Commands are treated as if they had been sent via the terminal of the window, even
+  when the socket is used. So they need :opt:`allow_remote_control`, a
+  :opt:`remote_control_password` or a window created with
+  :option:`launch --allow-remote-control`.
+* For domains on this computer, commands sent using the socket are also allowed
+  if they would be on the socket kitty listens on, see :opt:`listen_on`, as programs could
+  use that as well.
+* Windows created using :option:`launch --allow-remote-control`, and its
+  passwords, can still use remote control when kitty, on the same computer,
+  connects to them again. This lasts until the window is closed or its program
+  ends. ``kitten domain ls`` shows which windows can do this and ``kitten domain
+  forget`` removes the permission, for all windows in a domain, once kitty next connects to them.
+* Remote control passwords work with whichever kitty is using the window, no
+  matter which one started the program, as :envvar:`KITTY_PUBLIC_KEY` is that of
+  its group in the domain. This includes programs run inside :doc:`the ssh kitten
+  </kittens/ssh>`, in a container or as another user.
+* Read-only windows cannot control the kitty they are in.
+
+The socket is removed when the window is closed. Programs that keep running in the
+background after that cannot use it. It is in the cache directory of kitty. On Linux, if the path to that is too
+long for a socket, an abstract socket is used instead, which :opt:`cannot be forwarded
+<kitten-ssh.forward_remote_control>` by the ssh kitten.
+
+.. _domain_allow_remote_control:
+
+Allowing it for all windows in a domain
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+To allow all windows in a domain to use remote control, no matter what
+:opt:`allow_remote_control` is, set ``allow_remote_control`` in
+:ref:`domains.conf <domain_config>`:
+
+.. code-block:: conf
+
+    alias server ssh://me@example.com
+
+    domain server
+    allow_remote_control yes
+
+It is as if every window in the domain had been created with :option:`launch
+--allow-remote-control`, except that nothing is remembered: after changing it and
+:sc:`reloading the config <reload_config_file>` it applies to, or no longer
+applies to, existing windows as well. Windows created with
+:option:`launch --remote-control-password` keep their restrictions. When kitty does not
+know their passwords, for example, because the window was created by a kitty on another
+computer, it is as if the window had no permission of its own and was not in such a domain.
+
+Which domains it applies to is decided by the patterns of the ``domain`` line,
+like the other settings, so also when you connect using the address of a domain
+that the pattern names by its alias. As only the last matching block is used, a later
+block that matches the domain, for example, to set its colors, has to set
+``allow_remote_control`` as well. As patterns are also matched against addresses
+without their options, a pattern that is an address allows it with any options,
+including ones that make :program:`ssh` connect to a different computer. For
+``exec:`` domains it similarly allows any command with that name. To allow only one
+exact address, give it an alias and use only the alias in patterns.
+
+.. warning::
+
+   Remote control can be used to run any program on the computer kitty is running
+   on. If you use this, everything running as the same user in the domain can do so,
+   as can the administrator of that computer and all programs you run in the windows,
+   including on other computers you connect to from them with :program:`ssh`. A
+   container is then no longer isolated from this computer. Prefer
+   :option:`launch --allow-remote-control`, for single windows, or
+   :opt:`remote_control_password`.
 
 
 .. _domain_read_only:
@@ -625,6 +1028,12 @@ Logging out
     run ``loginctl enable-linger``, once. For domains on other computers, run it
     there.
 
+Scrollback
+    The domain keeps as much scrollback for a window as the kitty that created it
+    was configured to, see :opt:`scrollback_lines` and
+    :opt:`scrollback_pager_history_size`. It is what you get back when you
+    connect to the window again.
+
 Environment variables
     :envvar:`KITTY_PID` and :envvar:`KITTY_WINDOW_ID` are not set for programs
     run in a domain, since they can outlive the kitty instance that started
@@ -634,11 +1043,7 @@ Environment variables
 
 Remote control
     :doc:`Remote control </remote-control>` and :doc:`the ssh kitten
-    </kittens/ssh>` work in domains. When kitty is listening on a socket,
-    :envvar:`KITTY_LISTEN_ON` is set to a socket of the domain, that connects to
-    whichever kitty is using the domain at the time. This is not available in
-    domains on other computers. Remote control passwords work only with the
-    kitty instance that started the program.
+    </kittens/ssh>` work in domains, see :ref:`domain_remote_control`.
 
 Problems
     Errors are logged in files whose names end with :file:`.log`, in the

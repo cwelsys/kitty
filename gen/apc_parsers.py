@@ -452,6 +452,7 @@ def generate_go(
     field_sep: str = ',',
     post_init: str = '',
     ignore_unknown_keys: bool = False,
+    extra_fields: tuple[str, ...] = (),
 ) -> str:
     # The Go version of generate(), the result is formatted by gofmt
     fields, key_cases, flag_cases, int_cases, uint_cases = [], [], [], [], []
@@ -491,7 +492,7 @@ def generate_go(
     for k, v in {
         'CLASS': command_class,
         'SCRATCH': scratch_field,
-        'FIELDS': '\n'.join(fields),
+        'FIELDS': '\n'.join((*fields, *extra_fields)),
         'FUNC': function_name,
         'POST_INIT': post_init,
         'INITIAL_KEY': initial_key,
@@ -546,8 +547,8 @@ def parsers(go_only: bool = False) -> str:
     keymap: KeymapType = {
         'a': ('action', flag('tTqpdfacr')),
         'd': ('delete_action', flag('aAiIcCfFnNpPqQrRxXyYzZ')),
-        't': ('transmission_type', flag('dfts')),
-        'o': ('compressed', flag('z')),
+        't': ('transmission_type', flag('dfFtTsS')),
+        'o': ('compressed', flag('zsp')),
         'f': ('format', 'uint'),
         'm': ('more', 'uint'),
         'i': ('id', 'uint'),
@@ -578,10 +579,33 @@ def parsers(go_only: bool = False) -> str:
         # any letter is accepted so that queries for unknown actions get a reply
         'e': ('report_supported', flag(string.ascii_letters)),
     }
-    text = generate('parse_graphics_code', 'screen_handle_graphics_command', 'graphics_command', keymap, 'GraphicsCommand')
+    text = generate(
+        'parse_graphics_code',
+        'screen_handle_graphics_command',
+        'graphics_command',
+        keymap,
+        'GraphicsCommand',
+        # set for the private commands that are in DCS codes, see parse_kitty_image_dcs()
+        post_init='g.handle_verb = self->handle_verb;\n    g.image_handle = self->image_handle;',
+    )
     if not go_only:
         write_header(text, 'kitty/parse-graphics-command.h')
-    go_text.append(generate_go('parse_graphics_code', 'HandleGraphicsCommand', keymap, 'GraphicsCommand', 'graphics', payload_is_base64=True))
+    go_text.append(
+        generate_go(
+            'parse_graphics_code',
+            'HandleGraphicsCommand',
+            keymap,
+            'GraphicsCommand',
+            'graphics',
+            payload_is_base64=True,
+            post_init='g.Handle_verb, g.Image_handle = self.handle_verb, self.image_handle',
+            extra_fields=(
+                '// Set for the private commands that are in DCS codes, see parse_kitty_image_dcs()',
+                'Handle_verb byte',
+                'Image_handle uint64',
+            ),
+        )
+    )
 
     keymap = {
         'w': ('width', 'uint'),

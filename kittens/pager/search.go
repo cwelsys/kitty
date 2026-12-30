@@ -99,12 +99,21 @@ func has_upper_case_text(query string, regex bool) bool {
 	return false
 }
 
-// The non-empty matches of the regular expression in the text of a line, at
-// most the first most of them if most is not negative. Empty matches count
-// towards most, so only use it with expressions that cannot match empty text.
+// Whether an empty match of the expression in a line without text is one to
+// find, as for ^$. It is not if the expression also matches no text in a line
+// that has some, as x* and ^ do, which would find every blank line. The line
+// it is tried on is a char from a private use area, which queries do not have.
+func finds_blank_lines(re *regexp.Regexp) bool {
+	return !slices.ContainsFunc(re.FindAllStringIndex("\ue000", -1), func(m []int) bool { return m[0] == m[1] })
+}
+
+// The matches of the regular expression in the text of a line, at most the
+// first most of them if most is not negative. Matches are not empty, except
+// in a line without text, see finds_blank_lines(). Empty matches count towards
+// most, so only use it with expressions that cannot match empty text.
 func find_in_line(re *regexp.Regexp, line int, text []byte, ans []Match, most int) []Match {
 	for _, m := range re.FindAllIndex(text, most) {
-		if m[1] > m[0] {
+		if m[1] > m[0] || len(text) == 0 && finds_blank_lines(re) {
 			ans = append(ans, Match{line, m[0], m[1]})
 		}
 	}
@@ -446,9 +455,12 @@ func (self *Search) run(input_done func() bool, changed func()) {
 	// whether the lines are the last ones, once the input ended
 	last := false
 	add_matches := func(line int, text []byte) bool {
+		if last && line == sc.w.last_line() && len(text) == 0 {
+			// not a line, there is nothing after the last newline
+			return !too_many()
+		}
 		if self.Invert {
-			// not a line, if there is nothing after the last newline
-			if !self.re.Match(text) && !(last && line == sc.w.last_line() && len(text) == 0) {
+			if !self.re.Match(text) {
 				found = append(found, Match{line, 0, 0})
 			}
 			return !too_many()

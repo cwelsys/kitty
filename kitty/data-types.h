@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <poll.h>
+#include <sys/uio.h>
 #include <pthread.h>
 #include <locale.h>
 #include "glfw-wrapper.h"
@@ -344,8 +345,8 @@ typedef struct MarkColors {
 } MarkColors;
 
 // A layer of colors. The configured colors of a window are the global layer
-// (kitty.conf and the automatic color theme) with the window layer (launch
-// --color, --copy-colors) on top and the session layer (color schemes from
+// (kitty.conf and the automatic color theme) with the domain layer (domains.conf),
+// the window layer (launch --color) on top of that and the session layer (color schemes from
 // the ssh kitten) on top of that. Colors set by the program running in the
 // window (escape codes or set-colors without --configured) are on top of all.
 typedef struct ColorLayer {
@@ -379,10 +380,10 @@ typedef struct {
         MarkColors mark_colors;
     } *color_stack;
     unsigned int color_stack_idx, color_stack_sz;
-    // configured is the global, window and session layers combined. overridden
+    // configured is the global, domain, window and session layers combined. overridden
     // has entries of type COLOR_NOT_SET for colors not set by the program.
     DynamicColors configured, overridden;
-    ColorLayer global_layer, window_layer, session_layer;
+    ColorLayer global_layer, domain_layer, window_layer, session_layer;
     // The mark colors set by the program, entries of type COLOR_NOT_SET for colors not set by the program
     MarkColors overridden_mark_colors;
     // The current mark colors resolved from the layers and overridden_mark_colors, in
@@ -444,6 +445,7 @@ PyObject *cm_stdin_stream_start(PyObject *self, PyObject *args);
 PyObject *cm_stdin_stream_write(PyObject *self, PyObject *args);
 PyObject *cm_stdin_stream_close(PyObject *self, PyObject *capsule);
 bool schedule_write_to_child(id_type id, unsigned int num, ...);
+bool schedule_reply_to_child(id_type id, const struct iovec *parts, size_t num);
 bool schedule_write_to_child_python(id_type id, const char *prefix, PyObject *tuple_of_str_or_bytes, const char *suffix);
 void schedule_write_to_child_if_possible(id_type id, const char *data, size_t sz, bool *found, bool *too_much_data, size_t keep_space);
 bool set_iutf8(int, bool);

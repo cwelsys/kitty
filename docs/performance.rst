@@ -38,10 +38,86 @@ Keyboard to screen latency, and throughput (processing large amounts of data).
 Keyboard to screen latency
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-This is measured either with dedicated hardware, or software such as `Typometer
-<https://pavelfatin.com/typometer/>`__. Third party measurements comparing
-kitty with other terminal emulators on various systems show kitty has best in
-class keyboard to screen latency.
+This is the time from pressing a key to its effect being shown on the screen.
+kitty has best in class keyboard to screen latency, both when idle and while
+programs are producing output.
+
+It can be measured with the :repo_file:`perf/latency.py` script in the kitty source
+code, which runs in all installed terminals from a fixed set, on macOS and on
+Linux. It sends key presses to the terminal and captures the screen to find when
+their effect is shown, without needing any changes to the terminals.
+
+macOS
+""""""""
+
+On macOS, key presses are sent via the window server, so the script measures
+everything except for the delays in the keyboard and the monitor. The
+measurements below were taken on an Apple M5 running macOS 27.0, with
+the built-in 60 Hz display and a window size of 80x25 cells. The numbers are
+milliseconds, the median followed by the 95th percentile, lower is better. Each is
+from 400 key presses in eight separate runs.
+
+.. _latency_table:
+
+=================  =======  =======  =======
+Terminal           Idle     Redraw   Flood
+=================  =======  =======  =======
+kitty 1.0.0        28 / 35  39 / 48  38 / 45
+alacritty 0.17.0   29 / 36  41 / 49  38 / 48
+Terminal.app 2.15  45 / 52  49 / 65  49 / 63
+iTerm2 3.7.9       42 / 54  49 / 65  55 / 81
+ghostty 1.4.0      45 / 53  60 / 66  58 / 66
+wezterm 20240203   59 / 67  49 / 66  72 / 86
+=================  =======  =======  =======
+
+In the Idle column, the program running in the terminal only responds to key
+presses. In the Redraw column, it also redraws the full screen sixty times
+a second and in the Flood column, it does so as fast as it can.
+
+.. note::
+
+   A refresh of a 60 Hz monitor takes 16.7 ms and keys are pressed at random
+   times during it, so a part of the latency is just waiting for the monitor.
+   kitty, alacritty, ghostty and wezterm were run with their default settings,
+   except for the font and window size. Terminal.app and iTerm2 were run with
+   the settings of the user, as they cannot be told to ignore them.
+
+Linux
+""""""""
+
+On Linux, every run happens in a new headless `sway <https://swaywm.org/>`__.
+There is no physical monitor, so the numbers do not include any monitor time,
+which shows the latency added by the terminal (together with the compositor)
+even more clearly. The measurements below were taken with sway 1.12 running
+Linux 7.3 on an ``AMD Ryzen AI 7 PRO 360``, with everything pinned to its fast
+cores, a headless output refreshing at 60 Hz, Noto Sans Mono 11pt and a window
+size of 80x25 cells. As for macOS, the numbers are milliseconds, the median
+followed by the 95th percentile, from 400 key presses in eight separate runs,
+and lower is better. All terminals were run with their default settings, except
+for the font and window size.
+
+.. _latency_table_linux:
+
+=================  =======  =======  =======
+Terminal           Idle     Redraw   Flood
+=================  =======  =======  =======
+kitty 1.0.0        2 / 3    23 / 32  24 / 31
+foot 1.29.0        3 / 3    23 / 32  19 / 28
+alacritty 0.17.0   2 / 3    23 / 32  24 / 31
+ghostty 1.4.0      19 / 27  22 / 31  24 / 32
+wezterm 20260716   18 / 19  25 / 33  46 / 62
+=================  =======  =======  =======
+
+The Idle column shows the difference between terminals most directly. kitty,
+alacritty and foot show the effect of a key press within a few milliseconds,
+while ghostty and wezterm take longer than the 16.7 ms between two refreshes of
+the output. When the program is also producing output, redraws are still paced by
+the refresh rate of the headless output, so these numbers include some waiting
+for the next refresh. These numbers should not be compared with the macOS ones,
+as the hardware, the display system and the method of measurement all differ.
+
+Tuning for latency
+""""""""""""""""""""
 
 Note that to minimize latency at the expense of more energy usage, use the
 following settings in kitty.conf::
@@ -60,13 +136,12 @@ syncing to the monitor, for example, to about 30 frames a second, with::
 
     render_interval monitor 33
 
-`Hardware based measurement on macOS
-<https://thume.ca/2020/05/20/making-a-latency-tester/>`__ show that kitty and
-Apple's Terminal.app share the crown for best latency. These
-measurements were done with the now removed ``input_delay`` option at its
-default value of ``3 ms`` which means kitty's actual numbers would be even lower.
+There are also older, third party measurements. `Hardware based measurements on
+macOS <https://thume.ca/2020/05/20/making-a-latency-tester/>`__ from 2020 show
+that kitty and Apple's Terminal.app share the crown for best latency. These were
+done with the now removed ``input_delay`` option at its default value of ``3 ms``.
 
-`Typometer based measurements on Linux
+`Typometer <https://pavelfatin.com/typometer/>`__ `based measurements on Linux
 <https://github.com/kovidgoyal/kitty/issues/2701#issuecomment-911089374>`__
 show that kitty has far and away the best latency of the terminals tested.
 
@@ -80,7 +155,7 @@ amounts of data of different types into the tty device and measuring how fast
 the terminal parses and responds to it. To run the tests yourself, run
 ``kitten __benchmark__`` in the terminal emulator you want to test, where the
 kitten binary is part of the kitty install. To compare multiple terminals, use
-the :repo_file:`comparative_benchmark.py` script in the kitty source code, which
+the :repo_file:`perf/throughput.py` script in the kitty source code, which
 runs the benchmark in all installed terminals from the set below, on a
 Linux+Wayland system.
 

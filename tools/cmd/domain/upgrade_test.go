@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -82,8 +83,16 @@ func TestDomainUpgradeFailure(t *testing.T) {
 	orig := exec_with_fds
 	defer func() { exec_with_fds = orig }()
 	var fds []int
+	rc_client := d.connect()
+	_, rc_path, _ := rc_client.run_with_rc()
+	program := rc_dial(t, rc_path)
+	write(t, program, rc_frame("{}"))
+	rc_client.next_rc_event()
 	exec_with_fds = func(exe string, argv []string, f []int) error {
 		fds = f
+		if got, err := io.ReadAll(program); err != nil || !strings.Contains(string(got), rc_error_kitty_disappeared) {
+			t.Errorf("The program was not told that there is no response: %#v %v", string(got), err)
+		}
 		return errors.New("no exec")
 	}
 	good := write_script(t, fmt.Sprintf(`echo "$@" > '%s'`, args))
@@ -98,7 +107,7 @@ func TestDomainUpgradeFailure(t *testing.T) {
 	}
 
 	c = d.connect()
-	if len(fds) != 6 { // socket, lock, two ptys, a pipe and the state
+	if len(fds) != 10 { // socket, lock, three ptys, three remote control sockets, a pipe and the state
 		t.Fatalf("Unexpected file descriptors: %v", fds)
 	}
 	conn, _ = c.attach(attached)
@@ -124,6 +133,8 @@ func TestDomainRestore(t *testing.T) {
 	args := func(a *NewWindowArgs) {
 		a.Terminal = TerminalInfo{DA1: "?1c", Colors: map[string]*uint32{"1": &red, "2": &red, "cursor": nil}, Protocols: []string{"x"}}
 		a.UnmodifiedArgv = []string{"orig"}
+		// so that lines are moved into the pager history
+		a.Scrollback, a.PagerHistorySize = 10, 4096
 	}
 	// ends in the middle of an escape code
 	running, conn := c.run(`i=0; while [ $i -lt 20 ]; do i=$((i+1)); echo "line $i"; done; printf '\033]2;one\a\033[22t\033]2;two\a\033[31mred\033[4'; read x`, args)
@@ -134,7 +145,9 @@ func TestDomainRestore(t *testing.T) {
 	if err := c.Request("resize", ResizeArgs{Uid: running, Size: WindowSize{Columns: 30, Lines: 7}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	ended, econn := c.run("echo final; read x; exit 7", args)
+	// The unfinished upload of a frame to the screen that is not in use can
+	// only be restored with private commands
+	ended, econn := c.run(`printf '\033_Ga=t,f=24,s=1,v=1,i=1,q=2;AAAA\033\\\033_Ga=f,i=1,f=24,s=1,v=1,m=1,q=2;AA\033\\\033[?1049h'; echo final; read x; exit 7`, args)
 	read_until(t, econn, "final")
 	if err := c.Request("detach", WindowArgs{ended}, nil); err != nil {
 		t.Fatal(err)
@@ -170,11 +183,18 @@ func TestDomainRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored := new_daemon(d.address, nil)
+	// the screens are used here without locking them
+	restored.compressor.delay = time.Hour
 	if err = restored.restore(state); err != nil {
 		t.Fatal(err)
 	}
 	s := restored.groups["s"]
-	if !reflect.DeepEqual(s.layouts, x.groups["s"].layouts) || len(s.windows) != 2 {
+	// the daemon is still running, and removes its windows when the test ends
+	x.mu.Lock()
+	same_layouts := reflect.DeepEqual(s.layouts, x.groups["s"].layouts)
+	public_key := x.groups["s"].rc_keys.public
+	x.mu.Unlock()
+	if !same_layouts || len(s.windows) != 2 {
 		t.Errorf("Unexpected group: %+v", s)
 	}
 	if q := slices.Collect(maps.Keys(restored.children)); len(q) != 1 || q[0] != d.find_window(running).pid {
@@ -190,8 +210,23 @@ func TestDomainRestore(t *testing.T) {
 		if q := utils.IfElse(uid == ended, []string{"x"}, nil); !slices.Equal(b.host.terminal.Protocols, q) {
 			t.Errorf("Unexpected protocols: %v", b.host.terminal.Protocols)
 		}
-		if x, y := a.screen.WriteState(), b.screen.WriteState(); x != y {
+		if (uid == running) != (a.rc_socket != nil) {
+			t.Errorf("Unexpected socket for remote control: %v", a.rc_socket)
+		}
+		x, y := a.screen.WriteState(test_token), b.screen.WriteState(test_token)
+		// the handles are random
+		if x, y = without_handles(x), without_handles(y); x != y {
 			t.Errorf("The screen changed from: %#v to: %#v", x, y)
+		}
+		if uid == ended && !strings.Contains(x, private_command_start+test_token+"|c|") {
+			t.Errorf("There is no private command in the state: %#v", x)
+		}
+		// only the line endings differ for a screen that was resized
+		text := func(w *window) string {
+			return strings.ReplaceAll(string(w.screen.ScrollbackPagerHistory(false)), "\r", "")
+		}
+		if x, y := text(a), text(b); x != y || (uid == running && x == "") {
+			t.Errorf("The pager history changed from: %#v to: %#v", x, y)
 		}
 		if x, y := string(a.parser.Unfinished()), string(b.parser.Unfinished()); x != y {
 			t.Errorf("The unfinished escape code changed from: %#v to: %#v", x, y)
@@ -203,12 +238,21 @@ func TestDomainRestore(t *testing.T) {
 			a.current_exit_status() != b.current_exit_status() || !reflect.DeepEqual(a.args, b.args) {
 			t.Errorf("The window changed from: %+v to: %+v", a.args, b.args)
 		}
+		// after restoring, the output of programs cannot use private commands.
+		// CAN ends the unfinished escape code.
+		b.parse([]byte("\x18" + private_command_start + restore_image_command_token + "|b0000000000000000|s=1,v=1,i=7,f=24" + string_terminator))
+		if strings.Contains(b.screen.WriteState(test_token), "i=7") {
+			t.Error("The token used for restoring is still accepted")
+		}
 		a.mu.Unlock()
 	}
 	if w := d.find_window(running); w.host.title != "two" || string(w.parser.Unfinished()) != "\x1b[4" || *w.host.terminal.Colors["2"] != blue || *w.host.terminal.Colors["1"] != red {
 		t.Errorf("Unexpected window: %+v", w.host)
 	}
-	if len(state.Fds) != 3 { // socket, lock and pty
+	if s.rc_keys.public != public_key || state.Groups[0].Windows[0].RemoteControl == nil || !state.Groups[0].Windows[0].RemoteControl.Exists {
+		t.Errorf("Remote control was not restored: %+v", state.Groups[0].Windows[0].RemoteControl)
+	}
+	if len(state.Fds) != 4 { // socket, lock, pty and the socket for remote control
 		t.Errorf("Unexpected file descriptors: %v", state.Fds)
 	}
 	state.Format++
@@ -264,7 +308,7 @@ func TestDomainStateCompatibility(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if w.pid != 12345 || !strings.Contains(w.screen.WriteState(), "hello") || string(w.unwritten) != "x" || w.group.name != "default" || len(w.group.layouts) != 1 ||
+		if w.pid != 12345 || !strings.Contains(w.screen.WriteState(test_token), "hello") || string(w.unwritten) != "x" || w.group.name != "default" || len(w.group.layouts) != 1 ||
 			*w.host.terminal.Colors["1"] != 255 || w.args.Argv[0] != "sh" || w.has_ended() {
 			t.Fatalf("Unexpected window: %+v", w)
 		}

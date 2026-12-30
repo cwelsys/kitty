@@ -28,13 +28,15 @@ from .domains import (
     display_name_of_domain,
     is_remote_domain,
 )
-from .fast_data_types import focus_os_window, get_options
+from .fast_data_types import add_timer, focus_os_window, get_options, remove_timer
 from .os_window_size import WindowSize, WindowSizes
 from .session import Session
 from .tabs import Tab, TabManager
 from .typing_compat import BossType
 from .utils import log_error
 from .window import Window
+
+MAX_WINDOWS_TO_OPEN = 256  # from another computer, which must not be able to cause all memory to be used
 
 
 # These must match those in protocol.go and list.go
@@ -126,7 +128,7 @@ def choose_target(
     in_use = {d['address'] for d in domains if d['groups'] or d.get('is_remembered')}
     for a in other_addresses:
         if a not in in_use:
-            what = _('connect using ssh') if is_remote_domain(a) else _('nothing running, start a shell')
+            what = _('connect using {}').format(a.partition(':')[0]) if is_remote_domain(a) else _('nothing running, start a shell')
             entries.append((Target(a), f'{printable(display_name_of_domain(a))} — {what}'))
 
     def chosen(ans: Target | str | None) -> None:
@@ -177,22 +179,34 @@ class Listing:
             return [], f'The running domains could not be listed in {timeout} seconds'
         return self.read()
 
-    def when_finished(self, boss: BossType, callback: Callable[[list[DomainInfo], str], None]) -> None:
+    def when_finished(self, boss: BossType, callback: Callable[[list[DomainInfo], str], None], timeout: float = 0) -> None:
+        """A non-zero timeout is how long to wait before giving up, as a daemon can be unresponsive"""
+        timer = 0
+
+        def give_up(timer_id: int | None) -> None:
+            nonlocal timer
+            timer = 0
+            self.process.kill()
+
         def finished(wait_status: int, err: Exception | None) -> None:
+            if timer:
+                remove_timer(timer)
             self.process.returncode = os.waitstatus_to_exitcode(wait_status)  # it is already reaped
             callback(*self.read())
 
         boss.monitor_pid(self.process.pid, finished)
+        if timeout:
+            timer = add_timer(give_up, timeout, False)
 
 
 def choose_domain(boss: BossType, take_control: bool, read_only: bool) -> None:
-    """Show all domains on this computer that have windows, the remembered ones and those from kitty.conf"""
+    """Show all domains on this computer that have windows, the remembered ones and those with aliases"""
 
     def listed(domains: list[DomainInfo], error: str) -> None:
         if error:
             boss.show_error(_('Failed to list domains'), error)
             return
-        others = tuple(dict.fromkeys((*get_options().domain.values(), address_of_domain(''))))
+        others = tuple(dict.fromkeys((*get_options().domains_conf.aliases.values(), address_of_domain(''))))
         choose_target(boss, domains, lambda t: Connector(boss, t, take_control, read_only).start(), others)
 
     try:
@@ -245,7 +259,7 @@ class Connector:
     def failed(self, err: DomainError) -> None:
         if err.code == NEEDS_USER:
             return  # the user chose not to log in
-        self.boss.show_error(_('Failed to connect to the domain: {}').format(display_name_of_domain(self.address)), str(err))
+        self.boss.show_error(_('Failed to connect to the domain: {}').format(display_name_of_domain(self.address)), printable(str(err)))
 
     def cancelled(self) -> None:
         """The user does not want to connect after all"""
@@ -346,6 +360,7 @@ class Connector:
 
     def start_shell(self, group_name: str) -> int:
         """Returns the id of the OS window that was created"""
+        self.boss.ensure_room_for_child()
         tm = self.new_os_window()
         cwd = None if is_remote_domain(self.address) else self.cwd or None
         tm.new_tab(empty_tab=True).new_window(domain=self.address, domain_window=DomainWindow(group_name), cwd=cwd)
@@ -369,6 +384,15 @@ class Connector:
                 self.boss.set_active_window(w, switch_os_window_if_needed=True, activation_token=self.activation_token)
                 return [w.os_window_id]
             return []
+
+        max_num = self.boss.num_of_free_window_slots
+        if self.domain.is_remote:
+            max_num = min(max_num, MAX_WINDOWS_TO_OPEN)
+        if (num_not_opened := len(infos) - max_num) > 0:
+            infos = dict(tuple(infos.items())[:max_num])
+            if not infos:
+                log_error(f'Not opening any windows of the domain {self.address} as there are too many windows')
+                return []
 
         def child_for(uid: str) -> DomainChild:
             info = infos[uid]
@@ -408,6 +432,9 @@ class Connector:
                 self.boss.mark_os_window_for_close(tm.os_window_id)
         if self.activation_token and is_wayland():
             focus_os_window(created[-1].os_window_id, True, self.activation_token)
+        if num_not_opened > 0:
+            msg = _('There are too many windows in the domain, {} of them were not opened. Connect to it again to open more.').format(num_not_opened)
+            self.boss.show_error(_('Some windows were not opened'), msg)
         return [tm.os_window_id for tm in created]
 
     # }}}

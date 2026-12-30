@@ -292,6 +292,7 @@ typedef struct {
 
         unsigned int columns,
         lines, margin_top, margin_bottom, scrolled_by, pixel_scroll_offset_y;
+    double pixel_scroll_remainder_y;
     CellPixelSize cell_size;
     OverlayLine overlay_line;
     id_type window_id;
@@ -345,6 +346,8 @@ typedef struct {
 
     uint8_t *write_buf;
     size_t write_buf_sz, write_buf_used, write_buf_start;
+    // Data before this offset in write_buf does not count against its size limit, see schedule_reply_to_child()
+    size_t write_buf_unlimited_end;
     pthread_mutex_t write_buf_lock;
 
     CursorRenderInfo cursor_render_info;
@@ -469,6 +472,9 @@ typedef struct {
     uint64_t bidi_layout_generation; // bumped where rows move or the inputs of their layout change, which reused maps would miss
     bool bidi_records_writes;        // see screen_bidi_records_writes_changed()
     bool bidi_history_bits_stale;    // see bidi_note_line_from_history()
+    // Private commands must have it, see parse_kitty_image_dcs(). Empty to
+    // reject them all.
+    char image_command_token[65];
 } Screen;
 
 // Text is drawn by the recording loop while bidi mode is on or the active buffer has a stamp, so that one load picks the loop
@@ -541,6 +547,7 @@ void screen_reset_tab_stops(Screen *self);
 void screen_set_mode(Screen *self, unsigned int mode);
 void screen_reset_mode(Screen *self, unsigned int mode);
 void screen_decsace(Screen *self, unsigned int);
+void screen_mark_tab_cells(Screen *self, unsigned int count, unsigned int tab);
 void screen_xtversion(Screen *self, unsigned int);
 void screen_insert_characters(Screen *self, unsigned int count);
 void screen_cursor_up(Screen *self, unsigned int count /*=1*/, bool do_carriage_return /*=false*/, int move_direction /*=-1*/);

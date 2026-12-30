@@ -8,10 +8,12 @@ import tempfile
 import time
 import unittest
 import zlib
+from base64 import standard_b64encode
 from contextlib import suppress
 from dataclasses import dataclass
 from io import BytesIO
 from typing import cast
+from unittest.mock import patch
 
 from kitty.fast_data_types import base64_decode, base64_encode, load_png_data, shm_unlink, shm_write
 
@@ -588,6 +590,33 @@ class TestGraphics(BaseTest):
         self.assertTrue(g.disk_cache.wait_for_write())
         self.assertGreater(g.disk_cache.end_of_data_offset(), 0)
 
+    def test_blank_images_are_not_written_to_disk(self):
+        s = self.create_screen()
+        dc = s.grman.disk_cache
+        size = 100 * 100 * 4
+
+        def private(verb, keys, payload=b''):
+            data = f'\x1bP@kitty-image|tk|{verb}{1:016x}|{keys}'.encode()
+            if payload:
+                data += b';' + standard_b64encode(payload)
+            parse_bytes(s, data + b'\x1b\\')
+            self.assertTrue(dc.wait_for_write())
+
+        private('b', 's=100,v=100,i=1,f=32')
+        self.ae((dc.total_size, dc.end_of_data_offset()), (size, 0))
+        private('n', 'i=1')
+        private('s', 'a=f,r=1,s=1,v=1,f=32', b'abcd')  # too small to be the first frame
+        self.ae(dc.end_of_data_offset(), 0)
+        private('s', 'a=f,r=1,s=100,v=100,f=32', b'x' * size)
+        self.ae((dc.total_size, dc.end_of_data_offset()), (size, size))
+        self.ae(s.grman.image_for_client_id(1)['data'], b'x' * size)
+
+        # a screen without a token accepts none
+        s.set_image_command_token('')
+        for token in ('', 'tk|'):
+            parse_bytes(s, f'\x1bP@kitty-image|{token}b{0:016x}|s=1,v=1,i=2,f=24\x1b\\'.encode())
+        self.assertIsNone(s.grman.image_for_client_id(2))
+
     def test_load_images_from_file_and_shm(self):
         s, g, pl, sl = load_helpers(self)
         random_data = byte_block(32 * 1024)
@@ -608,9 +637,55 @@ class TestGraphics(BaseTest):
         self.assertFalse(os.path.exists(f.name), f'Temp file at {f.name} was not deleted')
         with suppress(FileNotFoundError):
             f.close()
-        f = load_temp('')
-        self.assertTrue(os.path.exists(f.name), f'Temp file at {f.name} was deleted')
-        f.close()
+        # Files that are not temporary files of the protocol are not read with t=t
+        generic_error = 'EBADF:Failed to read image file'
+        with tempfile.TemporaryDirectory() as tdir:
+            other = os.path.join(tdir, 'other')
+            with open(other, 'wb') as of:
+                of.write(random_data)
+            # a link in a temporary directory to a file that is not in one
+            link = os.path.join(tdir, 'tty-graphics-protocol-link')
+            os.symlink('/etc/hosts', link)
+            for path in (other, link):
+                self.ae(pl(path, s=1, v=1, t='t'), generic_error, path)
+                self.assertTrue(os.path.lexists(path), f'{path} was deleted')
+
+        # The payload that the Python kittens use for t=F
+        from kittens.tui.images import verified_file_payload
+
+        with tempfile.NamedTemporaryFile() as vf:
+            vf.write(random_data), vf.flush()
+            sl(verified_file_payload(vf.name).decode(), s=1024, v=8, t='F', expecting_data=random_data)
+
+        # The system id, the same cases are used to test the Go version
+        from kitty.machine_id import system_id, system_id_for
+
+        mid, boot_id = '0123456789abcdef0123456789abcdef', '11111111-2222-3333-4444-555555555555'
+        self.ae(system_id_for(mid, boot_id), '110bdfcc00c3d3f5d29fea619c6cacf7e75f4ae3a3d99dd1ef2474e205ebf029')
+        self.ae(system_id_for(mid, None), '93b415e6bef2d88185abf43372a07e91d172e10d783b501ffba9a622513e3f19')
+        for x in ((mid, ''), ('', boot_id), ('', None), ('uninitialized', boot_id)):
+            self.ae(system_id_for(*x), '', x)
+        self.ae(len(system_id()), 64)
+
+        # The path of a temporary file can be changed after it is resolved, so
+        # no symlinks are followed when opening or removing it
+        from kitty.utils import delete_temp_image_file, open_temp_image_file
+
+        with tempfile.TemporaryDirectory() as tdir:
+            link = os.path.join(tdir, 'tty-graphics-protocol-link')
+            os.symlink('/etc/hosts', link)
+            real_dir = os.path.join(tdir, 'real')
+            os.mkdir(real_dir)
+            victim = os.path.join(real_dir, 'tty-graphics-protocol-victim')
+            open(victim, 'wb').close()
+            dir_link = os.path.join(tdir, 'dir-link')
+            os.symlink(real_dir, dir_link)
+            with patch('os.path.realpath', lambda path, **kw: os.fspath(path)):
+                self.ae(open_temp_image_file(link), -1)
+                delete_temp_image_file(os.path.join(dir_link, os.path.basename(victim)))
+                self.assertTrue(os.path.exists(victim), 'A file was removed via a symlink')
+            delete_temp_image_file(victim)
+            self.assertFalse(os.path.exists(victim))
 
         # Test loading from POSIX SHM
         name = '/kitty-test-shm'

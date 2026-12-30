@@ -43,12 +43,14 @@ func serve(address Address, logger *log.Logger, started func(*daemon)) error {
 func serve_on(l *listener, address Address, logger *log.Logger, started func(*daemon)) error {
 	d := new_daemon(address, logger)
 	d.listener = l
+	remove_abandoned_rc_sockets(address)
 	return d.run(started)
 }
 
 func (d *daemon) run(started func(*daemon)) error {
 	l := d.listener
 	defer l.close()
+	defer d.close_rc_sockets()
 	defer close_shared_ssh_connections()
 	go func() {
 		for {
@@ -57,7 +59,7 @@ func (d *daemon) run(started func(*daemon)) error {
 				return
 			}
 			if err = check_peer(conn); err != nil {
-				d.log("Refused a connection: %s", err)
+				d.log_refused_connection(err)
 				_ = conn.Close()
 			} else if !d.add_client(conn) {
 				// the client starts a new daemon
@@ -243,7 +245,7 @@ func EntryPoint(root *cli.Command) {
 		Name:             "ls",
 		Usage:            "[options] [domain ...]",
 		ShortDescription: "List the running domains and their windows",
-		HelpText:         "List the specified domains and the windows in them. Domains are either names from :file:`kitty.conf` or addresses. By default, all the domains running on this computer are listed, along with those on other computers in which kitty left programs running. The latter are not connected to, unless specified.",
+		HelpText:         "List the specified domains and the windows in them. Domains are either aliases from :file:`domains.conf` or addresses. By default, all the domains running on this computer are listed, along with those on other computers or in containers in which kitty left programs running. The latter are not connected to, unless specified.",
 		Run: func(cmd *cli.Command, args []string) (int, error) {
 			opts := &ls_options{}
 			if err := cmd.GetOptionValues(opts); err != nil {
@@ -268,7 +270,7 @@ func EntryPoint(root *cli.Command) {
 		Name:             "kill",
 		Usage:            "[options] domain",
 		ShortDescription: "End the programs in a domain",
-		HelpText:         "End all the programs in the specified domain and close their windows, even if they are being used by kitty. The domain is either a name from :file:`kitty.conf` or an address. The daemon of the domain exits when it has no windows left and kitty is not connected to it.",
+		HelpText:         "End all the programs in the specified domain and close their windows, even if they are being used by kitty. The domain is either an alias from :file:`domains.conf` or an address. The daemon of the domain exits when it has no windows left and kitty is not connected to it.",
 		Run: func(cmd *cli.Command, args []string) (int, error) {
 			opts := &kill_options{}
 			if err := cmd.GetOptionValues(opts); err != nil {
@@ -292,8 +294,8 @@ func EntryPoint(root *cli.Command) {
 	parent.AddSubCommand(&cli.Command{
 		Name:             "forget",
 		Usage:            "domain",
-		ShortDescription: "Forget a domain on another computer",
-		HelpText:         "Domains on other computers in which kitty left programs running are remembered, so that they can be offered when connecting to domains. This makes kitty forget such a domain, for example, because the computer no longer exists. The programs in the domain are not affected. The domain is either a name from :file:`kitty.conf` or an address.",
+		ShortDescription: "Forget a domain on another computer or in a container",
+		HelpText:         "Domains on other computers or in containers in which kitty left programs running are remembered, so that they can be offered when connecting to domains. This makes kitty forget such a domain, for example, because the computer no longer exists. The programs in the domain are not affected, except that windows created using :option:`launch --allow-remote-control` can no longer use remote control, once kitty connects to them again. This also works for domains on this computer that have such windows. The domain is either an alias from :file:`domains.conf` or an address.",
 		Run:              func(cmd *cli.Command, args []string) (int, error) { return run_forget(args) },
 	})
 	sc := parent.AddSubCommand(&cli.Command{
@@ -334,8 +336,8 @@ func EntryPoint(root *cli.Command) {
 	cc := parent.AddSubCommand(&cli.Command{
 		Name:             "connector",
 		Usage:            "address",
-		ShortDescription: "Used by kitty to connect to domains on other computers",
-		HelpText:         "Connect kitty to the :code:`kitten domain bridge` that is run on the other computer using ssh.",
+		ShortDescription: "Used by kitty to connect to domains on other computers or in containers",
+		HelpText:         "Connect kitty to the :code:`kitten domain bridge` that is run on the other computer, using ssh, or in the container.",
 		Hidden:           true,
 		Run: func(cmd *cli.Command, args []string) (int, error) {
 			opts := &connector_options{}
@@ -362,12 +364,64 @@ func EntryPoint(root *cli.Command) {
 		Type: "bool-set",
 		Help: "Whether the user can be asked for passwords and the like. If not, and ssh asks for them, the connection fails.",
 	})
-	parent.AddSubCommand(&cli.Command{
+	domain_name_option := cli.OptionSpec{
+		Name: "--domain-name",
+		Type: "list",
+		Help: "An alias of the domain, for matching in :file:`domains.conf`.",
+	}
+	cc.Add(domain_name_option)
+	colors := parent.AddSubCommand(&cli.Command{
+		Name:             "colors",
+		Usage:            "address",
+		ShortDescription: "Used by kitty to get the colors of a domain from domains.conf",
+		HelpText:         "Output the colors of the domain with the specified address, as JSON.",
+		Hidden:           true,
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			opts := &colors_options{}
+			if err := cmd.GetOptionValues(opts); err != nil {
+				return 1, err
+			}
+			return run_colors_command(args, opts.DomainName)
+		},
+	})
+	colors.Add(domain_name_option)
+	settings := parent.AddSubCommand(&cli.Command{
+		Name:             "settings",
+		Usage:            "address",
+		ShortDescription: "Used by kitty to get the settings for programs from domains.conf",
+		HelpText:         "Output the settings for programs in the domain with the specified address, as JSON.",
+		Hidden:           true,
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			opts := &colors_options{}
+			if err := cmd.GetOptionValues(opts); err != nil {
+				return 1, err
+			}
+			return run_settings_command(args, opts.DomainName)
+		},
+	})
+	settings.Add(domain_name_option)
+	bridge := parent.AddSubCommand(&cli.Command{
 		Name:             "bridge",
 		Usage:            "[address]",
 		ShortDescription: "Used by kitty to connect to domains on this computer from other computers",
 		HelpText:         "Connect the :code:`kitten domain connector` at the other end of STDIN and STDOUT to a domain on this computer.",
 		Hidden:           true,
-		Run:              func(cmd *cli.Command, args []string) (int, error) { return run_bridge_command(args) },
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			opts := &struct{ CheckKitten string }{}
+			if err := cmd.GetOptionValues(opts); err != nil {
+				return 1, err
+			}
+			if opts.CheckKitten != "" {
+				if err := check_kitten(opts.CheckKitten); err != nil {
+					return 1, err
+				}
+				return 0, nil
+			}
+			return run_bridge_command(args)
+		},
+	})
+	bridge.Add(cli.OptionSpec{
+		Name: "--check-kitten",
+		Help: "Only check that the kitten at the specified path, which must be the one that is running, can be used in a container.",
 	})
 }

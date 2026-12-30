@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kovidgoyal/kitty/kittens/ssh"
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/kovidgoyal/kitty/tools/utils"
 )
 
 var _ = fmt.Print
@@ -103,7 +107,48 @@ const (
 	event_control_lost = "control-lost"
 	// The processes in an attached window changed, the data is a process_info_event
 	event_process_info = "process-info"
+	// A program in a window the client is attached to sent a remote control
+	// command, the data is a remote_control_event. Every one must be answered using
+	// the remote-control-response command, in the order they were sent.
+	event_remote_control = "remote-control"
+	// The program will not send any more commands or read their responses, the data is a remote_control_closed_event
+	event_remote_control_closed = "remote-control-closed"
 )
+
+type remote_control_event struct {
+	// Identifies the connection of the program, which can send several commands
+	Connection uint64 `json:"connection"`
+	// The window the program is running in
+	Uid string `json:"uid"`
+	// As in the escape code used for remote control
+	Command string `json:"command"`
+}
+
+type remote_control_closed_event struct {
+	Connection uint64 `json:"connection"`
+}
+
+type RemoteControlResponseArgs struct {
+	Connection uint64 `json:"connection"`
+	// What to send to the program, if anything
+	Data string `json:"data,omitempty"`
+	// Set when this is for the oldest command that has not been handled yet,
+	// otherwise it is for one that was pending
+	Handled bool `json:"handled,omitempty"`
+	// There will be another response for the command, later
+	Pending bool `json:"pending,omitempty"`
+}
+
+// What a client that controls a window needs to decrypt what programs send it
+type RemoteControlInfo struct {
+	// That for KITTY_PUBLIC_KEY, which is the same for all programs in the group. Other
+	// groups have others, as different clients can control them and neither knows
+	// what was already used with the other one.
+	PrivateKey []byte `json:"private_key"`
+	// The time since when the client controls the group, in nanoseconds since the epoch. Anything encrypted
+	// before that was meant for another client, so using it now could be a replay attack.
+	ControlledSince int64 `json:"controlled_since"`
+}
 
 type exited_event struct {
 	Uid        string `json:"uid"`
@@ -134,8 +179,6 @@ type HelloArgs struct {
 	Version int `json:"version"`
 	// The pid of the client, to tell the user what controls a group
 	Pid int `json:"pid"`
-	// The address on which the client listens for remote control, if any
-	ListenOn string `json:"listen_on,omitempty"`
 	// The client is on another computer, so send it the data of images that
 	// programs transmit using files and shared memory
 	InlineImages bool `json:"inline_images,omitempty"`
@@ -208,13 +251,15 @@ type NewWindowArgs struct {
 	// Before the client changed it to integrate with shells and the like. The
 	// daemon does not use it, it is for clients that attach later.
 	UnmodifiedArgv []string `json:"unmodified_argv,omitempty"`
-	// The full environment of the program, as KEY=VALUE. If KITTY_LISTEN_ON is
-	// present, it is replaced by a socket that forwards to the client that
-	// controls the group at the time.
-	Env               []string     `json:"env"`
-	Cwd               string       `json:"cwd"`
-	Size              WindowSize   `json:"size"`
-	Scrollback        uint         `json:"scrollback"`
+	// The full environment of the program, as KEY=VALUE. The daemon sets the
+	// variables that are for communicating with kitty, see remote_control.go.
+	Env        []string   `json:"env"`
+	Cwd        string     `json:"cwd"`
+	Size       WindowSize `json:"size"`
+	Scrollback uint       `json:"scrollback"`
+	// The maximum size in bytes of the history of lines that no longer fit in
+	// the scrollback, zero for none. See scrollback_pager_history_size in kitty.conf.
+	PagerHistorySize  uint         `json:"pager_history_size,omitempty"`
 	CloseOnChildDeath bool         `json:"close_on_child_death"`
 	Terminal          TerminalInfo `json:"terminal"`
 	TakeControl       bool         `json:"take_control"`
@@ -224,14 +269,27 @@ type NewWindowArgs struct {
 	Stdin []byte `json:"stdin,omitempty"`
 	// Set when the client is on another computer and so does not know what can be run here
 	Remote *RemoteArgs `json:"remote,omitempty"`
+	// Set when remote control by the program is limited by passwords only this
+	// client knows. It is told to clients that attach later, so that they do not
+	// allow more because of not knowing that. The daemon does not use it.
+	RemoteControlRestricted bool `json:"remote_control_restricted,omitempty"`
+	// Put in the private commands sent to the client, which rejects those
+	// without it, so that programs cannot use them. Up to 64 letters and digits.
+	ImageCommandToken string `json:"image_command_token,omitempty"`
 }
 
 // Makes the other arguments relative to the environment of the daemon. Env has
 // only the changes to it, those without an = remove the variable. When Argv is
 // empty the login shell of the user is run. An empty Cwd is the home directory.
 type RemoteArgs struct {
-	// The value of the shell_integration option of the client, for shells
+	// The value of the shell_integration option of the client or of its settings for the domain, for shells
 	ShellIntegration string `json:"shell_integration"`
+	// The shell to use instead of the login shell of the user
+	LoginShell string `json:"login_shell,omitempty"`
+	// Changes to the environment of the daemon, those in NewWindowArgs.Env take precedence
+	DomainEnv []ssh.DomainEnvVar `json:"domain_env,omitempty"`
+	// The directory to use when Cwd is empty, ignored if it is not a directory
+	DefaultCwd string `json:"default_cwd,omitempty"`
 	// Run a shell in the window once the program ends
 	Hold bool `json:"hold"`
 	// A command for the login shell to run when it starts
@@ -245,8 +303,9 @@ type CwdFrom struct {
 }
 
 type NewWindowResult struct {
-	Uid string `json:"uid"`
-	Pid int    `json:"pid"`
+	Uid           string             `json:"uid"`
+	Pid           int                `json:"pid"`
+	RemoteControl *RemoteControlInfo `json:"remote_control,omitempty"`
 }
 
 // Needs the socket for the window as ancillary data. The first thing sent on it
@@ -266,6 +325,15 @@ type AttachArgs struct {
 	// describe the client are ignored, the window keeps the size it has. When that changes the
 	// daemon closes the socket, the client then has to attach again.
 	ReadOnly bool `json:"read_only,omitempty"`
+	// As in NewWindowArgs, also used when ReadOnly
+	ImageCommandToken string `json:"image_command_token,omitempty"`
+}
+
+// Whether token can be put in an escape code
+func is_valid_image_command_token(token string) bool {
+	return len(token) <= 64 && strings.IndexFunc(token, func(r rune) bool {
+		return !('0' <= r && r <= '9' || 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z')
+	}) < 0
 }
 
 type AttachResult struct {
@@ -282,6 +350,10 @@ type AttachResult struct {
 	StateSize int `json:"state_size"`
 	// The size the state is for, only when attaching with ReadOnly
 	Size *WindowSize `json:"size,omitempty"`
+	// Not present when attaching with ReadOnly
+	RemoteControl *RemoteControlInfo `json:"remote_control,omitempty"`
+	// As in NewWindowArgs
+	RemoteControlRestricted bool `json:"remote_control_restricted,omitempty"`
 }
 
 type ResizeArgs struct {
@@ -377,6 +449,10 @@ type WindowInfo struct {
 	Viewers    int        `json:"viewers,omitempty"`
 	Size       WindowSize `json:"size"`
 	ExitStatus *int       `json:"exit_status,omitempty"`
+	// Only present in the output of kitten domain ls, never sent by the daemon.
+	// Whether kitty on this computer allows it to use remote control, see
+	// launch --allow-remote-control.
+	AllowsRemoteControl bool `json:"allows_remote_control,omitempty"`
 }
 
 func encode_message(v any) ([]byte, error) {
@@ -483,18 +559,9 @@ func (r *fd_reader) close_fds() {
 // Whether the process at the other end of the socket is run by this user. Both
 // the daemon and its clients check, as anyone can listen on an abstract socket.
 func check_peer(conn *net.UnixConn) error {
-	rc, err := conn.SyscallConn()
+	uid, err := utils.UidOfPeer(conn)
 	if err != nil {
 		return err
-	}
-	uid := -1
-	var uerr error
-	// not File(), which would make the socket blocking
-	if err = rc.Control(func(fd uintptr) { uid, uerr = peer_uid(int(fd)) }); err != nil {
-		return err
-	}
-	if uerr != nil {
-		return uerr
 	}
 	if uid != os.Geteuid() {
 		return fmt.Errorf("The process at the other end of the socket is run by another user, with the uid: %d", uid)

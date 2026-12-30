@@ -254,6 +254,9 @@ typedef struct PS {
     PyObject *dump_callback;
     Screen *screen;
     monotonic_t now;
+    // Of the private command being parsed, see parse_kitty_image_dcs()
+    unsigned char handle_verb;
+    uint64_t image_handle;
     pthread_mutex_t lock;
 
     // The buffer
@@ -464,12 +467,26 @@ continue_osc_52(PS *self) {
 }
 
 
+// A code longer than MAX_ESCAPE_CODE_LENGTH is ignored. Only the first
+// MAX_ESCAPE_CODE_LENGTH + 1 bytes of it are part of it, what follows is parsed
+// as if outside it. This must not depend on where the input is split, as other
+// parsers of the same output, such as that of tools/vt, must agree on where
+// every code ends.
+static void
+drop_long_esc_code(PS *self) {
+    REPORT_ERROR("%s escape code too long (%zu bytes), ignoring it", vte_state_name(self->vte_state), (size_t)MAX_ESCAPE_CODE_LENGTH + 1);
+    self->read.pos = self->read.consumed + MAX_ESCAPE_CODE_LENGTH + 1;
+}
+
 static bool
 accumulate_st_terminated_esc_code(PS *self, void(dispatch)(PS *, uint8_t *, size_t, bool)) {
     size_t pos;
     if (find_st_terminator(self, &pos)) {
-        // technically we should check MAX_ESCAPE_CODE_LENGTH here but lets be generous in what we accept since  we
-        // have a full escape code
+        // OSC 52 can be any length, as it is sent in parts
+        if (UNLIKELY(pos - self->read.consumed > MAX_ESCAPE_CODE_LENGTH && !(self->vte_state == VTE_OSC && is_osc_52(self)))) {
+            drop_long_esc_code(self);
+            return true;
+        }
         uint8_t *buf = self->buf + self->read.consumed;
         size_t sz = pos - self->read.consumed;
         buf[sz] = 0; // ensure null termination, this is anyway an ST termination char
@@ -494,7 +511,7 @@ accumulate_st_terminated_esc_code(PS *self, void(dispatch)(PS *, uint8_t *, size
             continue_osc_52(self);
             return accumulate_st_terminated_esc_code(self, dispatch);
         }
-        REPORT_ERROR("%s escape code too long (%zu bytes), ignoring it", vte_state_name(self->vte_state), pos);
+        drop_long_esc_code(self);
         return true;
     }
     return false;
@@ -734,6 +751,46 @@ startswith(const uint8_t *string, ssize_t sz, const char *prefix, ssize_t l) {
     return true;
 }
 
+static inline void parse_graphics_code(PS *self, uint8_t *parser_buf, const size_t parser_buf_pos);
+
+// DCS @kitty-image|<token>|<verb><handle>|<graphics command>, the handle being 16
+// hex digits, see grman_handle_private_command(). The token is that of the
+// screen, which only the daemon of its domain is told, so that programs cannot
+// use these commands.
+static void
+parse_kitty_image_dcs(PS *self, uint8_t *buf, size_t bufsz) {
+    static const size_t prefix_sz = 1 + 16;
+    uint64_t handle = 0;
+    const char *token = self->screen->image_command_token;
+    const size_t token_sz = strlen(token);
+    if (!token_sz || bufsz <= token_sz || buf[token_sz] != '|' || memcmp(buf, token, token_sz) != 0) {
+        REPORT_ERROR("Invalid token in image command");
+        return;
+    }
+    buf += token_sz + 1;
+    bufsz -= token_sz + 1;
+    if (bufsz <= prefix_sz || buf[prefix_sz] != '|') {
+        REPORT_ERROR("Invalid image command");
+        return;
+    }
+    for (size_t i = 1; i < prefix_sz; i++) {
+        const uint8_t ch = buf[i];
+        if ('0' <= ch && ch <= '9') handle = handle << 4 | (ch - '0');
+        else if ('a' <= ch && ch <= 'f') handle = handle << 4 | (ch - 'a' + 10);
+        else {
+            REPORT_ERROR("Invalid handle in image command");
+            return;
+        }
+    }
+    self->handle_verb = buf[0];
+    self->image_handle = handle;
+    REPORT_VA_COMMAND("K s C K", self->window_id, "image_handle", (int)self->handle_verb, (unsigned long long)handle);
+    // parsed as a graphics command, whose first byte is skipped
+    parse_graphics_code(self, buf + prefix_sz, bufsz - prefix_sz);
+    self->handle_verb = 0;
+    self->image_handle = 0;
+}
+
 static bool
 parse_kitty_dcs(PS *self, uint8_t *buf, size_t bufsz) {
 #define starts_with(x) startswith(buf, bufsz, x, literal_strlen(x))
@@ -758,13 +815,19 @@ parse_kitty_dcs(PS *self, uint8_t *buf, size_t bufsz) {
     if (!starts_with("kitty-")) return false;
     inc("kitty-");
 
+    if (starts_with("image|")) {
+        inc("image|");
+        parse_kitty_image_dcs(self, buf, bufsz);
+        return true;
+    }
     dispatch("cmd{", handle_remote_cmd, 1);
     dispatch("overlay-ready|", handle_overlay_ready, 0) dispatch("kitten-result|", handle_kitten_result, 0) dispatch("print|", handle_remote_print, 0)
         dispatch("echo|", handle_remote_echo, 0) dispatch("ssh|", handle_remote_ssh, 0) dispatch("ask|", handle_remote_askpass, 0)
-            dispatch("clone|", handle_remote_clone, 0) dispatch("edit|", handle_remote_edit, 0) dispatch("color-scheme|", handle_remote_color_scheme, 0)
-                dispatch("restore-cursor-appearance|", handle_restore_cursor_appearance, 0)
+            dispatch("clone|", handle_remote_clone, 0) dispatch("edit|", handle_remote_edit, 0) dispatch("edit2|", handle_remote_edit2, 0)
+                dispatch("color-scheme|", handle_remote_color_scheme, 0) dispatch("restore-cursor-appearance|", handle_restore_cursor_appearance, 0)
+                    dispatch("domain|", handle_domain_event, 0)
 
-                    return false;
+                        return false;
 #undef dispatch
 #undef starts_with
 #undef inc
@@ -900,7 +963,9 @@ consume_csi_digit_run(ParsedCSI *csi, const uint8_t *buf, size_t *pos, const siz
 }
 
 static bool
-csi_parse_loop(PS *self, ParsedCSI *csi, const uint8_t *buf, size_t *pos, const size_t sz, const size_t start) {
+csi_parse_loop(PS *self, ParsedCSI *csi, const uint8_t *buf, size_t *pos, const size_t available, const size_t start) {
+    // parse no more than the byte that makes the code too long, see drop_long_esc_code()
+    const size_t sz = MIN(available, start + MAX_ESCAPE_CODE_LENGTH + 1);
     while (*pos < sz) {
         const uint8_t ch = buf[*pos];
         *pos += 1;
@@ -1516,6 +1581,10 @@ dispatch_csi(PS *self) {
             }
             REPORT_ERROR("Unknown CSI r sequence with start and end modifiers: '%c' '%c' and %u parameters", start_modifier, end_modifier, num_params);
             break;
+        case 'w':
+            if (start_modifier == '=' && !end_modifier) { CALL_CSI_HANDLER2(screen_mark_tab_cells, 0, 0); }
+            REPORT_ERROR("Unknown CSI w sequence with start and end modifiers: '%c' '%c'", start_modifier, end_modifier);
+            break;
         case 'x':
             if (!start_modifier && end_modifier == '*') { CALL_CSI_HANDLER1(screen_decsace, 0); }
             REPORT_ERROR("Unknown CSI x sequence with start and end modifiers: '%c' '%c'", start_modifier, end_modifier);
@@ -1752,6 +1821,7 @@ run_worker(void *p, ParseData *pd, bool flush) {
                 // writer thread only modifies write.pending and buffer space
                 // beyond read.sz + write.pending
                 do { consume_input(self, pd->dump_callback, screen->window_id); } while (self->read.pos < self->read.sz);
+                if (pd->input_parsed) pd->input_parsed();
                 with_lock;
                 parsed += self->read.pos - start;
                 self->read.sz += self->write.pending;
@@ -1770,6 +1840,12 @@ run_worker(void *p, ParseData *pd, bool flush) {
 }
 
 #ifndef DUMP_COMMANDS
+
+size_t
+vt_parser_unparsed_size(const Parser *p) {
+    const PS *self = (const PS *)p->state;
+    return self->read.sz - self->read.pos;
+}
 
 static uint8_t *
 create_write_buffer(Parser *p, size_t *sz) {

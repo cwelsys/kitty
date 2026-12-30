@@ -8,6 +8,7 @@
 
 #include "history.h"
 #include "line-buf.h"
+#include "unicode-data.h"
 
 static inline bool
 set_named_attribute_on_line(CellStyleTable *t, CPUCell *cells, RenderCell *render_cells, const char *which, uint16_t val, index_type xnum) {
@@ -64,6 +65,80 @@ xlimit_for_line(const Line *line) {
     index_type xlimit = line->xnum;
     while (xlimit > 0 && !line->cpu_cells[xlimit - 1].ch_and_idx) xlimit--;
     return xlimit;
+}
+
+static inline bool
+cell_is_tab_filler(const CPUCell *c) {
+    // Whether c is a space written by a tab, rather than one that is part of the
+    // text. They are marked with natural_width, which only multicell chars use.
+    return !c->is_multicell && c->natural_width && cell_is_char(c, ' ');
+}
+
+static inline bool
+blanks_are_text(index_type num_blanks, const CPUCell *next_line, index_type xnum) {
+    // Whether the blanks at the end of a line that continues on next_line are part of
+    // the text, for example, the cursor was moved over them to indent the text after
+    // them. Otherwise, they are there only because the next char was too wide to fit
+    // in them, see keep_padding_before_wide_char() in resize.c.
+    if (next_line[0].is_multicell) return !next_line[0].y && mcd_x_limit(next_line) <= num_blanks;
+    if (next_line[xnum - 1].next_char_was_wrapped) return true;
+    index_type x = 0;
+    while (x < xnum && !next_line[x].ch_and_idx) x++;
+    return x < xnum;
+}
+
+static inline index_type
+limit_of_wrapped_line(const Line *line, index_type limit, const CPUCell *next_line) {
+    // The limit from xlimit_for_line() with the blanks at the end of the line that are text. next_line can be NULL.
+    if (limit >= line->xnum || !line->cpu_cells[line->xnum - 1].next_char_was_wrapped || !next_line) return limit;
+    // the space next to multiline chars is always treated as left by them
+    if (limit && line->cpu_cells[limit - 1].is_multicell && line->cpu_cells[limit - 1].scale > 1) return limit;
+    return blanks_are_text(line->xnum - limit, next_line, line->xnum) ? line->xnum : limit;
+}
+
+// The part of an image a cell with a Unicode placeholder shows. The row, column
+// and most significant byte of the image id start from one, zero is unknown.
+typedef struct ImagePlaceholder {
+    uint32_t image_id_lower24, image_id_higher8, placement_id, row, col;
+    bool present;
+} ImagePlaceholder;
+
+// Reads the placeholder in a cell, p must be that of the cell to the left of it
+// and is replaced. Returns whether it continues the one to the left, whose values
+// are used for those that it does not have.
+static inline bool
+next_image_placeholder(const CPUCell *c, const TextCache *tc, ListOfChars *lc, ImagePlaceholder *p) {
+    if (cell_first_char(c, tc) != IMAGE_PLACEHOLDER_CHAR) {
+        *p = (ImagePlaceholder){0};
+        return false;
+    }
+    // The lower 24 bits of the image id are encoded in the foreground color,
+    // and the placement id is (optionally) in the underline color. Just take the
+    // 24 most significant bits of the color. This works both for 24-bit and 8-bit colors.
+    const CellStyle *st = style_table_get(tc_style_table(tc), c->style_idx);
+    ImagePlaceholder cur = {.image_id_lower24 = (st->fg >> 8) & 0xffffff, .placement_id = (st->decoration_fg >> 8) & 0xffffff, .present = true};
+    text_in_cell(c, tc, lc);
+    // If the char has diacritics, use them as row and column indices.
+    if (lc->count > 1 && lc->chars[1]) cur.row = diacritic_to_num(lc->chars[1]);
+    if (lc->count > 2 && lc->chars[2]) cur.col = diacritic_to_num(lc->chars[2]);
+    // The third diacritic is used to encode the higher 8 bits of the image id (optional).
+    if (lc->count > 3 && lc->chars[3]) cur.image_id_higher8 = diacritic_to_num(lc->chars[3]);
+    // The placeholder to the left is continued if the lower 24 bits of the image id and
+    // the placement id are the same as in it and everything else is unknown or compatible with it.
+    const bool continues = p->present && cur.image_id_lower24 == p->image_id_lower24 && cur.placement_id == p->placement_id &&
+                           (!cur.row || cur.row == p->row) && (!cur.col || cur.col == p->col + 1) &&
+                           (!cur.image_id_higher8 || cur.image_id_higher8 == p->image_id_higher8);
+    if (continues) {
+        cur.row = p->row;
+        cur.col = p->col + 1;
+        cur.image_id_higher8 = p->image_id_higher8;
+    } else {
+        cur.row = MAX(cur.row, 1u);
+        cur.col = MAX(cur.col, 1u);
+        cur.image_id_higher8 = MAX(cur.image_id_higher8, 1u);
+    }
+    *p = cur;
+    return continues;
 }
 
 static inline void
@@ -164,6 +239,8 @@ bool line_as_ansi(Line *self, ANSILineState *s, index_type start_at, index_type 
 unsigned int line_length(Line *self);
 size_t cell_as_unicode_for_fallback(const ListOfChars *lc, Py_UCS4 *buf, size_t sz);
 size_t cell_as_utf8_for_fallback(const ListOfChars *lc, char *buf, size_t sz);
+typedef bool(neighbour_row_func)(void *ctx, int dy, const CPUCell **cells);
+index_type cells_of_tab_from_lines_above(const Line *self, neighbour_row_func *neighbour_row, void *neighbour_row_ctx, int *dy, index_type *tab_x);
 bool unicode_in_range(
     const Line *self,
     const index_type start,
@@ -177,14 +254,6 @@ bool unicode_in_range(
     void *neighbour_row_ctx,
     ANSIBuf *);
 PyObject *line_as_unicode(Line *, bool, ANSIBuf *);
-// As line_as_unicode() with the rows around the line, as for ANSILineState, see unicode_in_range()
-PyObject *line_as_unicode_with_rows(
-    Line *self,
-    bool skip_zero_cells,
-    bool skip_multiline_non_zero_lines,
-    bool (*neighbour_row)(void *ctx, int dy, const CPUCell **cells),
-    void *neighbour_row_ctx,
-    ANSIBuf *buf);
 
 void linebuf_init_line(LineBuf *, index_type);
 void linebuf_init_line_at(LineBuf *, index_type, Line *);
@@ -211,12 +280,14 @@ void historybuf_add_line(HistoryBuf *self, const Line *line, ANSIBuf *);
 bool cells_have_multiline_chars(const CPUCell *cells, index_type count);
 bool historybuf_pop_line(HistoryBuf *, Line *);
 void historybuf_init_line(HistoryBuf *self, index_type num, Line *l);
+void historybuf_clear_marks(HistoryBuf *self);
 bool historybuf_init_line_for_render(HistoryBuf *self, index_type lnum, Line *l, index_type num_rows);
 bool history_buf_endswith_wrap(HistoryBuf *self);
 CPUCell *historybuf_cpu_cells(HistoryBuf *self, index_type num);
 bool historybuf_row_cells(HistoryBuf *self, int64_t lnum, const CPUCell **cells);
 LineAttrs *historybuf_attrs(HistoryBuf *self, index_type num);
 void historybuf_mark_line_clean(HistoryBuf *self, index_type y);
+CPUCell *historybuf_pagerhist_last_line(HistoryBuf *self, index_type *num);
 void historybuf_mark_line_dirty(HistoryBuf *self, index_type y);
 void historybuf_set_line_has_image_placeholders(HistoryBuf *self, index_type y, bool val);
 void historybuf_refresh_sprite_positions(HistoryBuf *self);

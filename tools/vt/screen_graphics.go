@@ -68,15 +68,34 @@ func (self *Screen) scroll_past_image(count uint) {
 // Handle a graphics command, writing the reply, if any, to Output. Matches screen_handle_graphics_command()
 func (self *Screen) HandleGraphicsCommand(cmd *GraphicsCommand, payload []byte) {
 	x, y := self.Cursor.X, self.Cursor.Y
-	response, is_dirty := self.grman.handle_command(cmd, payload, &self.Cursor, self.cell_pixel_size())
+	grman := self.grman
+	if cmd.Handle_verb == 'f' || cmd.Handle_verb == 'F' {
+		if cmd.Transmission_type != 0 && cmd.Transmission_type != 'd' {
+			return
+		}
+	} else if cmd.Handle_verb != 0 {
+		// the image of a handle can be on the screen that is not in use
+		if cmd.Handle_verb != 'n' && cmd.Handle_verb != 'u' && cmd.Handle_verb != 'b' && grman.img_by_handle(cmd.Image_handle) == nil {
+			if grman == self.main_grman {
+				grman = self.alt_grman
+			} else {
+				grman = self.main_grman
+			}
+		}
+		if grman.handle_private_command(cmd, payload) {
+			self.IsDirty = true
+		}
+		return
+	}
+	response, is_dirty := grman.handle_command(cmd, payload, &self.Cursor, self.cell_pixel_size())
 	if is_dirty {
 		self.IsDirty = true
 	}
 	if response != "" {
 		self.write_escape_code("\x1b_" + response + "\x1b\\")
 	}
-	if data := self.grman.read_reply; data != "" {
-		self.grman.read_reply = ""
+	if data := grman.read_reply; data != "" {
+		grman.read_reply = ""
 		self.write_escape_code(data)
 	}
 	if x != self.Cursor.X || y != self.Cursor.Y {
@@ -85,7 +104,8 @@ func (self *Screen) HandleGraphicsCommand(cmd *GraphicsCommand, payload []byte) 
 			self.Cursor.X = 0
 			self.Cursor.Y++
 		}
-		if self.Cursor.Y > self.margin_bottom {
+		// As for line feeds, nothing is scrolled when starting below the scroll region
+		if y <= self.margin_bottom && self.Cursor.Y > self.margin_bottom {
 			self.scroll_past_image(self.Cursor.Y - self.margin_bottom)
 		}
 		self.ensure_bounds(false, in_margins)

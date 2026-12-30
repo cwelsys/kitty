@@ -5,12 +5,16 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
+import time
+import unittest
 from contextlib import suppress
 from functools import partial
 from glob import glob
+from types import SimpleNamespace
 
-from kitty.constants import kitty_exe
+from kitty.constants import kitty_exe, read_kitty_resource
 
 from .base import BaseTest
 
@@ -45,6 +49,8 @@ class Window(SimpleNamespace):
     num_title_updates = 0
     resolved_cwd = RealWindow.resolved_cwd
     trusted_reported_cwd = RealWindow.trusted_reported_cwd
+    allow_remote_control = False
+    remote_control_passwords = None
 
     def __init__(self, child, lines=10, columns=80, scrollback=0, **kw):
         new_window.counter += 1
@@ -103,12 +109,12 @@ class Kitty:
     def __init__(self):
         self.domain = boss.domains.by_address[address] = domains.Domain(address)
 
-    def new_window(self, script, group=domains.DEFAULT_GROUP, runs_default_shell=False, **kw):
+    def new_window(self, script, group=domains.DEFAULT_GROUP, runs_default_shell=False, window_attrs=None, **kw):
         child = DomainChild(['/bin/sh', '-c', script], '/', **kw)
         child.runs_default_shell = runs_default_shell
         child.domain, child.domain_group = self.domain, group
         child.fork()
-        w = Window(child)
+        w = Window(child, **(window_attrs or {}))
         child.notify_on_exit(lambda status, err: w.exits.append((status, err and err.code)))
         boss.window_id_map[w.id] = w
         child.add_to_monitor(boss.child_monitor, w.id, w.screen)
@@ -306,11 +312,13 @@ def remembered(): return bool(glob(os.path.join(tdir, 'cache/domains/*.ssh')))
 flag = os.path.join(tdir, 'login')
 open(flag, 'w').close()
 image = sys.argv[1] + '-image'
+# compressible, so that it is sent compressed, by the daemon reading the file and with the state of the screen
+image_data = bytes((x + y + c) & 255 for y in range(32) for x in range(33) for c in range(3))
 with open(image, 'wb') as f:
-    f.write(b'abc' * 16)
+    f.write(image_data)
 name = standard_b64encode(image.encode()).decode()
 os.environ['LOCAL_VAR'] = 'x'
-w = new_window(f"echo $HOME:$KITTY_DOMAIN:$LOCAL_VAR:$TERM; printf '\\033_Ga=T,f=24,s=4,v=4,t=f,i=7;{name}\\033\\\\'; read x; echo got; read y; exit 3")
+w = new_window(f"echo $HOME:$KITTY_DOMAIN:$LOCAL_VAR:$TERM; printf '\\033_Ga=T,f=24,s=33,v=32,t=f,i=7;{name}\\033\\\\'; read x; echo got; read y; exit 3")
 flood = new_window('exec yes')
 wait_for(lambda: login is not None and 'Password:' in text(login), 'the password prompt')
 assert 'Connecting to' in text(w) and login.title.startswith('Log in to'), text(w)
@@ -323,7 +331,7 @@ with open(os.path.join(tdir, 'ssh-args')) as f:
     args = f.read()
 assert '-o Compression=yes' in args and args.endswith(' -T -l me -p 23 host.test\\n'), args
 assert remembered()
-assert w.screen.grman.image_for_client_id(7)['data'] == b'abc' * 16
+assert w.screen.grman.image_for_client_id(7)['data'] == image_data
 write(w, b'\\n')
 wait_for(lambda: 'got' in text(w), 'input')
 pid = w.child.root_pid
@@ -347,6 +355,7 @@ def wait_for_reconnect():
     wait_for(is_connected, 'reconnection')
     wait_for(lambda: 'got' in text(w) and 'onnected' not in text(w), 'the screen to be restored')
     assert w.child.root_pid == pid and w.screen.grman.image_count == 1 and w.child.connection_error is None
+    assert w.screen.grman.image_for_client_id(7)['data'] == image_data
 
 # the user is not interrupted
 lose_connection()
@@ -394,6 +403,118 @@ with open(os.path.join(tdir, 'ssh-pids')) as f:
     ssh_pids = tuple(map(int, f.read().split()))
 wait_for(lambda: not any(map(alive, ssh_pids)) and not boss.callbacks, 'ssh to exit')
 wait_for(lambda: not glob(os.path.join(tdir, 'cache/domains/*.lock')), 'the daemon to exit')
+print('ok', flush=True)
+os._exit(0)
+"""
+
+# Uses a stand-in for podman that runs the command on this computer
+CONTAINER = """
+from glob import glob
+tdir = os.path.dirname(sys.argv[1])
+podman = os.path.join(tdir, 'bin', 'podman')
+os.makedirs(os.path.dirname(podman))
+with open(podman, 'w') as f:
+    f.write('''#!/bin/sh
+[ "$1 $2" = "--log-level error" ] || { echo "bad options: $*" >&2; exit 125; }
+shift 2
+echo "$*" >> "$TDIR/commands"
+[ -z "$KITTY_PID$KITTY_CACHE_DIRECTORY$TERMINFO" ] || { echo "leaked environment" >&2; exit 125; }
+state=$(cat "$TDIR/state")
+case "$1" in
+    inspect) [ "$state" = missing ] && { echo "Error: no such container" >&2; exit 125; }; echo "$state";;
+    start) echo running > "$TDIR/state";;
+    exec)
+        [ "$state" = running ] || { echo "Error: container state improper" >&2; exit 255; }
+        [ "$2 $3 $4" = "-i --user=me box" ] || { echo "bad args: $*" >&2; exit 125; }
+        shift 4
+        echo "$$" > "$TDIR/exec-pid"
+        export KITTY_DOMAIN_IDLE_TIMEOUT=100ms HOME="$TDIR/home" PATH="/from/image:/usr/bin:/bin" IMAGE_VAR=y
+        mkdir -p "$HOME"; cd "$HOME"
+        exec "$@";;
+esac
+''')
+os.chmod(podman, 0o700)
+os.environ.update({'TDIR': tdir, 'KITTY_PID': '1', 'PATH': os.path.dirname(podman) + os.pathsep + os.environ['PATH']})
+# a file to copy into the container
+os.environ['KITTY_CONFIG_DIRECTORY'] = domains.config_dir = tdir
+source, copied = os.path.join(tdir, 'source'), os.path.join(tdir, 'home/sub/copied')
+with open(source, 'w') as f:
+    f.write('contents')
+with open(os.path.join(tdir, 'domains.conf'), 'w') as f:
+    f.write(f'domain podman://*\\ncopy --dest sub/copied {source}\\ncopy /does/not/exist\\nenv FROM_CONF=$IMAGE_VAR-z\\n')
+notifications = []
+domains.log_error = lambda *a: None  # the problems are also logged
+boss.notification_manager = SimpleNamespace(send_domain_problem_notification=lambda *a: notifications.append(a))
+
+def set_state(x):
+    with open(os.path.join(tdir, 'state'), 'w') as f:
+        f.write(x)
+def commands():
+    with open(os.path.join(tdir, 'commands')) as f:
+        ans = [x.split()[0] for x in f.read().splitlines()]
+    os.unlink(f.name)
+    return ans
+def message(w): return text(w).replace('\\n', '')  # without line wrapping
+
+class Tab: pass
+boss.active_window = None
+address = 'podman://me@box/a%20b --log-level error'
+kitty = Kitty()
+
+# it is started when the user connects
+set_state('exited')
+w = kitty.new_window('echo "<$IMAGE_VAR|$KITTY_DOMAIN|$PATH>[$FROM_CONF]"; exec sleep 100', runs_default_shell=False)
+w.tabref = Tab
+wait_for_start(w, '>')  # after starting the container
+assert message(w).startswith('<y|local:a b|/from/image:/usr/bin:/bin'), text(w)
+assert '[y-z]' in message(w), text(w)  # env from domains.conf
+assert commands() == ['exec', 'inspect', 'start', 'exec']
+assert glob(os.path.join(tdir, 'home/.local/share/kitty-domain/own/kitten'))
+pid = w.child.root_pid
+with open(copied) as f:
+    assert f.read() == 'contents'
+assert len(notifications) == 1 and '/does/not/exist' in notifications[0][2], notifications
+
+def exec_pid():
+    with open(os.path.join(tdir, 'exec-pid')) as f:
+        return int(f.read() or 0)
+def lose_connection():
+    os.kill(exec_pid(), 9)
+
+# files are not copied when connecting again without the user
+os.unlink(copied)
+previous = exec_pid()
+lose_connection()
+wait_for(lambda: exec_pid() not in (0, previous) and w.child.state is State.attached and not w.child.is_disconnected, 'automatic reconnection')
+assert not os.path.exists(copied)
+commands()
+def failed_to_connect(reason):
+    e = w.child.connection_error
+    return e is not None and e.code == domains.NEEDS_USER and reason in str(e)
+
+# but not otherwise
+set_state('exited')
+lose_connection()
+wait_for(lambda: failed_to_connect('is not running'), 'the failure to connect')
+assert 'start' not in commands() and 'Press Enter to connect' in message(w), text(w)
+set_state('missing')
+press_enter(w)
+wait_for(lambda: failed_to_connect('There is no container named box'), 'the container to be missing')
+assert 'start' not in commands()
+set_state('exited')
+press_enter(w)
+wait_for(lambda: w.child.state is State.attached and not w.child.is_disconnected and '<y|' in text(w), 'reconnection')
+assert w.child.root_pid == pid and 'start' in commands()
+assert os.path.exists(copied)  # as the user asked to connect
+
+# shells are not login shells
+shell = kitty.new_window('', runs_default_shell=True)
+wait_for(lambda: shell.child.process_info and shell.child.cmdline, 'the shell')
+assert '-l' not in shell.child.cmdline, shell.child.cmdline
+for x in (w, shell):
+    boss.mark_window_for_close(x.id)
+wait_for(lambda: not kitty.domain.peer_id, 'disconnection')
+wait_for(lambda: not glob(os.path.join(tdir, 'home/.cache/kitty/domains/*.lock')), 'the daemon to exit')
 print('ok', flush=True)
 os._exit(0)
 """
@@ -530,6 +651,11 @@ stale.users.add('test')
 stale.request('list', {})
 wait_for(lambda: stale.peer_id and not stale.waiting, 'the list')
 assert stale.peer_id
+# another client ends the program
+victim = new_window('echo victim; exec sleep 100')
+wait_for_start(victim, 'victim')
+stale.request('kill', {'uid': victim.child.uid})
+wait_for(lambda: victim.id in boss.closed, 'the window whose program was ended to close')
 stale.users.clear()
 stale.disconnect_if_unused()
 assert not stale.peer_id
@@ -563,7 +689,8 @@ os._exit(0)
 
 
 UPGRADE = """
-import json, shutil, subprocess
+import glob, json, shutil, socket, subprocess
+from contextlib import suppress
 tdir = os.path.dirname(sys.argv[1])
 new_kitten = os.path.join(tdir, 'new-kitten')
 try:
@@ -608,6 +735,23 @@ touch('gone')
 wait_for_end(gone.child.uid, 8)
 
 pid = kitty.domain.connection.daemon_pid
+key = kitty.domain.encryption_keys[a.child.domain_group].key.public
+boss._handle_remote_command = lambda cmd, w, peer_id: {'ok': True, 'data': f'{bytes(cmd).decode()} for {w.id}'}
+
+def remote_control(w, cmd):
+    prefix = os.path.join(os.environ['KITTY_CACHE_DIRECTORY'], 'domains', '')
+    responses = []
+    for path in glob.glob(prefix + '???????-????????'):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(path)
+            s.setblocking(False)
+            s.sendall(f'\\x1bP@kitty-cmd{cmd}\\x1b\\\\'.encode())
+            def received():
+                with suppress(BlockingIOError):
+                    responses.append(s.recv(1024).decode())
+                    return True
+            wait_for(received, 'a response')
+    return [x for x in responses if f'{cmd} for {w.id}' in x]
 
 def upgrade(exe):
     p = subprocess.run([exe, 'domain', 'upgrade', address], capture_output=True, text=True, timeout=20)
@@ -632,6 +776,9 @@ for i, exe in enumerate((new_kitten, domains.kitten_exe())):
     write(a, f'typed {i}\\n'.encode())
     wait_for(lambda: f'got typed {i}' in text(a), 'input to work')
     assert [w.child.root_pid for w in windows] == pids
+    # programs can continue to use remote control
+    assert kitty.domain.encryption_keys[a.child.domain_group].key.public == key
+    assert len(remote_control(a, f'command {i}')) == 1
 
 # exit statuses are still known
 touch('end')
@@ -714,6 +861,281 @@ os._exit(0)
 """
 
 
+REMOTE_CONTROL = """
+from kitty.domains import grant_remote_control, remote_control_grant_for, windows_granted_remote_control
+boss.os_window_map = {}
+def launch(name, passwords=None, allowed=True):
+    w = kitty.new_window(f'echo {name}; exec sleep 100', window_attrs={'allow_remote_control': allowed, 'remote_control_passwords': passwords})
+    wait_for_start(w, name)
+    return w
+def granted(): return windows_granted_remote_control(address)
+def attach(domain, uid, take_control=True, read_only=False):
+    child = DomainChild.for_running_program(domain, domains.DEFAULT_GROUP, uid, ['/bin/sh'], '/', 1, take_control, read_only=read_only)
+    w = Window(child)
+    boss.window_id_map[w.id] = w
+    child.add_to_monitor(boss.child_monitor, w.id, w.screen)
+    child.resize(boss.child_monitor, w.id, (10, 80, 800, 200))
+    child.mark_terminal_ready()
+    wait_for(lambda: child.state is (State.viewing if read_only else State.attached), 'attaching')
+    return w
+
+a, b, c, d = launch('one'), launch('two'), launch('three', {'pw': ['ls', 'x*'], '\\u00e9': ()}), launch('four', allowed=False)
+assert granted() == {a.child.uid, b.child.uid, c.child.uid}
+# of windows that are gone, in another domain, and not for this window
+grant_remote_control(address, 'GONE')
+grant_remote_control('ssh://other', d.child.uid)
+grant_remote_control(address, '../../x')
+assert '../../x' in granted() and 'x' not in os.listdir(os.path.dirname(sys.argv[1]))
+boss.domains.detach(kitty.domain)
+wait_for(lambda: not kitty.domain.children and not kitty.domain.peer_id, 'detaching')
+assert granted() >= {a.child.uid, b.child.uid}
+
+# another kitty
+other, watching = (boss.domains.by_address.setdefault(x, domains.Domain(address)) for x in ('other', 'watching'))
+viewer = attach(watching, a.child.uid, take_control=False, read_only=True)
+assert not viewer.allow_remote_control
+a2, b2, c2, d2 = (attach(other, w.child.uid) for w in (a, b, c, d))
+assert [w.allow_remote_control for w in (a2, b2, c2, d2)] == [True, True, True, False]
+assert [w.remote_control_passwords for w in (a2, b2, c2)] == [None, None, {'pw': ('ls', 'x*'), '\\u00e9': ()}]
+wait_for(lambda: granted() == {a.child.uid, b.child.uid, c.child.uid}, 'the records of windows that are gone to be removed')
+assert windows_granted_remote_control('ssh://other') == {d.child.uid}
+# an older record must not remove the restrictions
+grant_remote_control(address, c.child.uid)
+c2.child.update_remote_control(is_new=False)
+assert remote_control_grant_for(address, c.child.uid).passwords == c2.remote_control_passwords
+# a permission that was removed stays removed, but the restrictions are kept
+for w in (c2, b2):
+    domains.revoke_remote_control(address, w.child.uid)
+    w.child.update_remote_control(is_new=False)
+    assert not w.allow_remote_control and w.child.uid not in granted()
+assert c2.remote_control_passwords and not b2.remote_control_passwords
+for w in (c2, b2):  # not recorded, for example, because the disk was full
+    w.allow_remote_control = True
+    w.child.update_remote_control(is_new=False)
+    assert w.allow_remote_control and w.child.uid in granted()
+# another kitty that does not have the record knows that there are restrictions
+assert [w.child.is_remote_control_restricted for w in (a2, b2, c2, d2)] == [False, False, True, False]
+for grant in (False, True):  # a record without passwords is not that of the window
+    domains.revoke_remote_control(address, c.child.uid)
+    if grant:
+        grant_remote_control(address, c.child.uid)
+    c2.allow_remote_control, c2.remote_control_passwords = False, None
+    c2.child.update_remote_control(is_new=False)
+    assert not c2.allow_remote_control and c2.remote_control_passwords == {'!': ()}
+c2.allow_remote_control, c2.remote_control_passwords = True, c.remote_control_passwords
+c2.child.update_remote_control(is_new=False)
+# nor allow a new window
+grant_remote_control(address, d.child.uid)
+d2.child.update_remote_control(is_new=True)
+assert d.child.uid not in granted() and not d2.allow_remote_control
+
+boss.mark_window_for_close(viewer.id)
+wait_for(lambda: viewer.id in boss.closed, 'the read-only window to close')
+assert a.child.uid in granted()
+boss.mark_window_for_close(a2.id)
+wait_for(lambda: a2.id in boss.closed, 'the window to close')
+assert granted() == {b.child.uid, c.child.uid}
+os.kill(windows_in_domain()[b.child.uid]['pid'], 9)
+wait_for(lambda: b2.id in boss.closed, 'the program to end')
+assert granted() == {c.child.uid}
+for w in (c2, d2):
+    boss.mark_window_for_close(w.id)
+wait_for(lambda: not other.children, 'the windows to close')
+assert not granted()
+print('ok', flush=True)
+os._exit(0)
+"""
+
+# the path for the socket is too long
+ABSTRACT_SOCKET = """
+import subprocess
+from kitty.constants import kitten_exe
+boss._handle_remote_command = lambda cmd, w, peer_id: {'ok': True, 'data': f'response for {w.id}'}
+w = new_window(f'echo "<$KITTY_LISTEN_ON>"; read x; {kitten_exe()} @ ls 2>&1; exec sleep 100')
+wait_for_start(w, '>')
+to = text(w).partition('<')[2].partition('>')[0]
+assert to.startswith('unix:@kitty-rc-'), to
+old_peer_id = kitty.domain.peer_id
+p = subprocess.run([kitten_exe(), 'domain', 'upgrade', address], capture_output=True, text=True, timeout=20)
+assert p.returncode == 0, p.stderr
+wait_for(lambda: kitty.domain.peer_id not in (0, old_peer_id) and w.child.state is State.attached and 'onnected' not in text(w), 'connecting again')
+boss.child_monitor.needs_write(w.id, b'\\r')
+wait_for(lambda: f'response for {w.id}' in text(w), 'the response')
+name = to.partition(':')[2]
+def is_listening():
+    with open('/proc/net/unix') as f:
+        return name in f.read()
+assert is_listening()
+boss.mark_window_for_close(w.id)
+wait_for(lambda: not is_listening(), 'the socket to be closed')
+print('ok', flush=True)
+os._exit(0)
+"""
+
+REMOTE_CONTROL_COMMANDS = """
+from kitty.boss import Boss as RealBoss
+from kitty.constants import kitten_exe
+from kitty.domains_conf import parse_domains_conf
+from kitty.fast_data_types import get_options
+from kitty.types import AsyncResponse
+from kitty.fast_data_types import EllipticCurveKey
+BaseTest().set_options({'shell_integration': frozenset({'disabled'}), 'remote_control_password': {'pw': ('ls',)}})
+received = []
+def execute(pcmd, window, peer_id, self_window):
+    assert window is self_window and peer_id < 0
+    received.append((pcmd['cmd'], window.id, peer_id))
+    if respond == 'late':
+        return AsyncResponse()
+    if respond == 'early':
+        boss.domains.send_remote_control_response(peer_id, {'ok': True, 'data': 'early response'})
+        return AsyncResponse()
+    return {'ok': True, 'data': respond}
+respond = 'a response'
+boss.encryption_key, boss.peer_data_map, boss.allow_remote_control = EllipticCurveKey(), {}, 'n'
+boss._execute_remote_command = execute
+boss._handle_remote_command = lambda *a: RealBoss._handle_remote_command(boss, *a)
+Window.remote_control_allowed = lambda self, pcmd, extra_data: RealWindow.remote_control_allowed(self, pcmd, extra_data)
+from kitty.window import Window as RealWindow
+
+def run(args, expected, **kw):
+    w = new_window(f'read x; {kitten_exe()} @ {args} 2>&1; echo done; exec sleep 100')
+    vars(w).update(kw)
+    wait_for(lambda: w.child.state is State.attached, 'the program to start')
+    enter(w)
+    wait_for(lambda: expected in text(w), expected)
+    return w
+def enter(w): boss.child_monitor.needs_write(w.id, b'\\r')
+
+run('ls', 'Remote control is disabled')
+assert not received
+# allowed for all windows in the domain, unless the window has restrictions of its own
+def allow_in_domain(*lines):
+    BaseTest().set_options({'shell_integration': frozenset({'disabled'}), 'remote_control_password': {'pw': ('ls',)}})
+    get_options().domains_conf = parse_domains_conf(lines)
+allow_in_domain(f'domain {address}x', 'allow_remote_control yes')
+run('ls', 'Remote control is disabled')
+allow_in_domain(f'domain {address}', f'domain {address}', 'allow_remote_control yes')
+w = run('ls', 'a response')
+run('ls', 'Remote control disallowed by window specific password', allow_remote_control=True, remote_control_passwords={'other': ('ls',), '!': ()})
+run('ls', 'Remote control is disabled', remote_control_passwords={'other': ('ls',)})
+assert boss.domains.allow_remote_control(w) and not boss.domains.allow_remote_control(None)
+w.child.is_viewer = True
+assert not boss.domains.allow_remote_control(w)
+w.child.is_viewer = False
+allow_in_domain()
+run('ls', 'Remote control is disabled')
+run('ls', 'a response', allow_remote_control=True)
+run('ls', 'Remote control disallowed by window specific password', allow_remote_control=True, remote_control_passwords={'other': ('ls',), '!': ()})
+boss.allow_remote_control = 'socket-only'
+run('ls', 'over a socket only')
+boss.listening_on = 'unix:x'
+w = run('ls', 'a response')
+assert received[-1][:2] == ('ls', w.id)
+num = len(received)
+run('ls', 'Remote control disallowed by window specific password', allow_remote_control=True, remote_control_passwords={'other': ('ls',), '!': ()})
+assert len(received) == num
+boss.allow_remote_control, boss.listening_on = 'password', ''
+password = '--password=pw --use-password=always'
+run(f'{password} ls', 'a response')
+run(f'{password} close-tab', 'rejected this password')
+for respond, expected in {'early': 'early response', 'late': 'late response'}.items():
+    if respond == 'early':
+        w = run(f'{password} ls', expected)
+        continue
+    num = len(received)
+    w = run(f'{password} ls', '')
+    wait_for(lambda: len(received) > num, 'the command')
+    boss.domains.send_remote_control_response(-12345, None)
+    boss.domains.send_remote_control_response(received[-1][-1], {'ok': True, 'data': expected})
+    wait_for(lambda: expected in text(w), expected)
+wait_for(lambda: not kitty.domain.remote_control_peers, 'the programs to be forgotten')
+
+# another kitty, with the same program
+respond = 'from the other'
+w = new_window(f'read x; {kitten_exe()} @ {password} ls; exec sleep 100')
+wait_for(lambda: w.child.state is State.attached, 'the program to start')
+key = boss.domains.decryption_key_for(w)
+assert key.key is not boss.encryption_key and abs(time.time_ns() - key.not_before) < 60 * 10**9
+assert boss.domains.decryption_key_for(None) == (boss.encryption_key, 0)
+other = boss.domains.by_address['other'] = domains.Domain(address)
+child = DomainChild.for_running_program(other, domains.DEFAULT_GROUP, w.child.uid, ['/bin/sh'], '/', 1, take_control=True)
+w2 = Window(child)
+boss.window_id_map[w2.id] = w2
+child.add_to_monitor(boss.child_monitor, w2.id, w2.screen)
+child.resize(boss.child_monitor, w2.id, (10, 80, 800, 200))
+child.mark_terminal_ready()
+wait_for(lambda: child.state is State.attached, 'attaching')
+key2 = boss.domains.decryption_key_for(w2)
+assert key2.key.public == key.key.public and key2.not_before > key.not_before
+in_group = kitty.new_window('exec sleep 100', group='another')
+wait_for(lambda: in_group.child.state is State.attached, 'the program to start')
+assert boss.domains.decryption_key_for(in_group).key.public != key.key.public
+enter(w2)
+wait_for(lambda: respond in text(w2), 'the response')
+assert received[-1][1] == w2.id
+
+# the connection is closed once there are no more responses, for commands sent in parts and ones that are cancelled
+import json, socket
+boss._execute_remote_command = lambda *a: RealBoss._execute_remote_command(boss, *a)
+boss.allow_remote_control, on_run = 'y', []
+boss.run_background_process = lambda cmdline, notify_on_death, **kw: on_run.append(notify_on_death)
+w = new_window('echo "<$KITTY_LISTEN_ON>"; exec sleep 100')
+wait_for_start(w, '>')
+path = text(w).replace('\\n', '').partition('<unix:')[2].partition('>')[0]
+def send(*commands):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(path)
+    for x in commands:
+        x = json.dumps({'cmd': 'run', 'version': [0, 26, 0], **x}) if isinstance(x, dict) else x
+        s.sendall(f'\\x1bP@kitty-cmd{x}\\x1b\\\\'.encode())
+    s.shutdown(socket.SHUT_WR)
+    s.setblocking(False)
+    return s
+def response_to(s):
+    ans = []
+    def is_finished():
+        try:
+            ans.append(s.recv(65536))
+        except BlockingIOError:
+            return False
+        return not ans[-1]
+    wait_for(is_finished, 'the connection to be closed')
+    s.close()
+    return b''.join(ans).decode()
+def parts(name):
+    chunks = ('eA==', {'stream': True}), ('eA==', {}), ('eA==', {}), ('', {})
+    return [{'async': name, 'stream_id': name, 'payload': {'cmdline': ['x'], 'data': x}, **kw} for x, kw in chunks]
+s = send(*parts('one'))
+wait_for(lambda: on_run, 'the command')
+on_run.pop()(0, None)
+r = response_to(s)
+assert r.count('"ok"') == 2 and '"exit_code"' in r, r
+s = send(*parts('two'))
+wait_for(lambda: on_run, 'the command')
+assert len(boss.domains.by_address[address].remote_control_peers) == 1
+assert response_to(send({'async': 'two', 'cancel_async': True, 'no_response': True})) == ''
+r = response_to(s)
+assert r.count('"ok"') == 1, r
+on_run.pop()(0, None)
+s = send(*parts('three')[:2])
+assert response_to(s).count('"ok"') == 1  # incomplete
+from kitty.remote_control import active_streams
+wait_for(lambda: not active_streams, 'the stream to be aborted')
+import kitty.remote_control as rc
+rc.log_error = lambda *a: None
+assert 'is invalid' in response_to(send('{}'))
+# closing the window with a command outstanding
+s = send(*parts('four'))
+wait_for(lambda: on_run, 'the command')
+boss.mark_window_for_close(w.id)
+r = response_to(s)
+# the daemon can notice that the program has ended before it gets the response from kitty
+assert 'The window was closed' in r or 'No kitty' in r, r
+wait_for(lambda: not kitty.domain.remote_control_peers, 'the programs to be forgotten')
+print('ok', flush=True)
+os._exit(0)
+"""
+
 SESSION_FILE = """
 marker = sys.argv[1] + '-marker'
 runs = 0
@@ -792,8 +1214,15 @@ assert 'exit code: 6' in t and 'Press R' in t, t
 os.remove(marker)
 press(g, ord('r'), mods=4)
 assert g.child.state is State.finished
+sent = []
+def record(cmd, args, *a, request=g.child.domain.request):
+    sent.append((cmd, args))
+    request(cmd, args, *a)
+g.child.domain.request = record
 press(g, 0x43a, alternate_key=ord('r'))
+del g.child.domain.request
 assert g.child.state is State.attaching
+assert [a['image_command_token'] for cmd, a in sent if cmd == 'run-again'] == [g.child.image_command_token], sent
 wait_for_start(g, 'run')
 wait_for(lambda: 'exit code' not in text(g) and 'run' in text(g), 'the screen to be reset')
 assert g.child.uid == uid and g.child.root_pid != pid and g.child.uid_in_domain == uid
@@ -833,12 +1262,12 @@ os._exit(0)
 
 
 class TestDomains(BaseTest):
-    def run_script(self, script, **extra_env):
+    def run_script(self, script, cache_subdirs=(), **extra_env):
         # The daemon can still be removing its files when the script ends
         with tempfile.TemporaryDirectory(prefix='kd', ignore_cleanup_errors=True) as tdir:
             # see TestTalkThread.run_script()
             code = f'exec(compile({PRELUDE + script!r}, "domains-test", "exec", optimize=0), {{}})'
-            env = dict(os.environ, KITTY_CACHE_DIRECTORY=os.path.join(tdir, 'cache'), **extra_env)
+            env = {**os.environ, 'KITTY_CACHE_DIRECTORY': os.path.join(tdir, 'cache', *cache_subdirs), **extra_env}
             try:
                 p = subprocess.run(
                     [kitty_exe(), '+runpy', code, os.path.join(tdir, 's')], capture_output=True, text=True, timeout=90, env=env, start_new_session=True
@@ -858,11 +1287,38 @@ class TestDomains(BaseTest):
     def test_domain_connector(self):
         self.run_script(CONNECTOR, KITTY_DOMAIN_IDLE_TIMEOUT='100ms')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Domains in containers need Linux in the container')
+    def test_domain_in_container(self):
+        self.run_script(CONTAINER)
+
     def test_domain_upgrade(self):
         self.run_script(UPGRADE, KITTY_DOMAIN_IDLE_TIMEOUT='100ms')
 
     def test_domain_detach(self):
         self.run_script(DETACH)
+
+    def test_domain_remote_control_grants(self):
+        self.run_script(REMOTE_CONTROL)
+
+    def test_domain_remote_control_commands(self):
+        self.run_script(REMOTE_CONTROL_COMMANDS)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'abstract sockets exist only on Linux')
+    def test_domain_abstract_remote_control_socket(self):
+        self.run_script(ABSTRACT_SOCKET, cache_subdirs=('x' * 100,))
+
+    def test_domain_invalid_remote_control_grants(self):
+        from kitty.domains import parse_remote_control_grant
+
+        valid = {'address': 'a', 'uid': 'b', 'passwords': {'p': ['ls']}}
+        self.ae(parse_remote_control_grant(json.dumps(valid).encode()), ('a', 'b', {'p': ('ls',)}))
+        # the restrictions must not be lost
+        for changes in ({'passwords': None}, {'passwords': {'p': None}}, {'passwords': {'p': [1]}}, {'passwords': {'p': 'ls'}}, {'uid': 1}):
+            with self.assertRaises(ValueError):
+                parse_remote_control_grant(json.dumps(valid | changes).encode())
+        for raw in (b'', b'[]', b'{"address": "a", "uid": "b"}', b'\xff'):
+            with self.assertRaises(ValueError):
+                parse_remote_control_grant(raw)
 
     def test_domain_session_file(self):
         self.run_script(SESSION_FILE)
@@ -1031,27 +1487,34 @@ class TestDomains(BaseTest):
 
     def test_domain_on_other_computer_is_not_trusted(self):
         from types import SimpleNamespace
-        from unittest.mock import patch
+        from unittest.mock import Mock, patch
 
-        from kitty.domains import MAX_SCREEN_SIZE, DomainChild, ssh_cmdline_for_domain, wait_status_from
+        from kitty.domains import (
+            MAX_READ_ONLY_CELLS,
+            MAX_SCREEN_SIZE,
+            MAX_UNANSWERED_REQUESTS,
+            Domain,
+            limited_screen_size,
+            wait_status_from,
+        )
         from kitty.launch import get_env, parse_launch_args, remote_domain_for_launch
+        from kitty.utils import get_hostname
         from kitty.window import SaveAsSessionOptions, Window
 
         save_options = SaveAsSessionOptions()
         save_options.use_foreground_process = True
-        for address, expected in {
-            'ssh://h': ['ssh', '--', 'h'],
-            'ssh://a%40b@h:22/x%20y -J "a b"': ['ssh', '-J', 'a b', '-p', '22', '--', 'a@b@h'],
-            'ssh://u@[::1]:2/x': ['ssh', '-p', '2', '--', 'u@::1'],
-            'ssh://[::1]': ['ssh', '--', '::1'],
-        }.items():
-            self.ae(ssh_cmdline_for_domain(address), expected)
-
         self.ae([wait_status_from(x) for x in (3, -1, 2**40, 'x')], [3 << 8, 0, 255 << 8, 0])
-        fixed = partial(DomainChild.fixed_screen_size, None)
-        self.ae(fixed({}), None)
-        self.ae(fixed({'size': {'lines': 24, 'columns': 80}}), (24, 80))
-        self.ae(fixed({'size': {'lines': 0, 'columns': 2**31}}), (1, MAX_SCREEN_SIZE))
+        d = Domain('ssh://flood')
+        answers: list[str] = []
+        for i in range(MAX_UNANSWERED_REQUESTS + 1):
+            d.waiting[i] = lambda result, err: answers.append(err.code)
+        d.on_message(b'{"event": "process-info", "result": {}}')
+        self.ae((len(d.waiting), len(answers)), (0, MAX_UNANSWERED_REQUESTS + 1))
+        self.ae(limited_screen_size(None), None)
+        self.ae(limited_screen_size({'lines': 24, 'columns': 80}), (24, 80))
+        self.ae(limited_screen_size({'lines': 0, 'columns': 2**31}), (1, MAX_SCREEN_SIZE))
+        self.ae(limited_screen_size({'lines': 2**31, 'columns': 2**31}), None)
+        self.ae(limited_screen_size({'lines': 24, 'columns': 80}, MAX_READ_ONLY_CELLS), None)
 
         def processes(*cmdlines):
             return [{'pid': 100 + i, 'cmdline': c, 'cwd': '/remote'} for i, c in enumerate(cmdlines)]
@@ -1082,8 +1545,72 @@ class TestDomains(BaseTest):
             self.assertNotIn('BASH_ENV', kw['env'])
         with patch('kitty.window.get_boss') as boss:
             Window.handle_remote_file(window, 'h', '/file')
-            args = boss().run_kitten.call_args.args
-            self.ae(json.loads(args[-1])[:3], ['ssh', 'me@h', 23])
+            self.ae(json.loads(boss().run_kitten.call_args.args[-1])[1:], ['ssh://me@h:23'])
+            child.remote_domain = 'podman://c'
+            Window.handle_remote_file(window, 'h', '/file')
+            self.ae(json.loads(boss().run_kitten.call_args.args[-1])[1:], ['podman://c'])
+            # containers can have the same hostname as this computer
+            window.open_url_handler, window.handle_remote_file = None, Mock()
+            window.handle_remote_file_url = partial(Window.handle_remote_file_url, window)
+            window.text_source_window_id, window.text_source_domain = 0, ''
+            window.window_for_files = partial(Window.window_for_files, window)
+            # hyperlinks and URLs in the text
+            for hyperlink_id in (1, 0):
+                for netloc in ('', 'localhost', get_hostname()):
+                    window.handle_remote_file.reset_mock()
+                    Window.open_url(window, f'FILE://{netloc}/a%20b', hyperlink_id)
+                    self.ae(window.handle_remote_file.call_args.args[1], '/a b')
+            boss().open_url.assert_not_called()
+            # text that does not say it is a file is not treated as one
+            window.handle_remote_file.reset_mock()
+            for url in ('/a/b:12', 'https://h/a'):
+                Window.open_url(window, url, 0)
+                self.ae(boss().open_url.call_args.args[0], url)
+            window.handle_remote_file.assert_not_called()
+            boss().open_url.reset_mock()
+
+            # A window on this computer showing the text of a window in a domain, such as a history pager
+            def fake_window(wid, domain):
+                ans = SimpleNamespace(
+                    id=wid, child=SimpleNamespace(remote_domain=domain), text_source_window_id=0, text_source_domain='',
+                    screen=SimpleNamespace(last_reported_cwd=b''), handle_remote_file=Mock(), open_url_handler=None,
+                )  # fmt: skip
+                for name in ('set_text_source', 'window_for_files', 'handle_remote_file_url', 'handle_remote_path'):
+                    setattr(ans, name, partial(getattr(Window, name), ans))
+                return ans
+
+            source, pager, second_pager = fake_window(1, 'podman://c'), fake_window(2, ''), fake_window(3, '')
+            pager.set_text_source(source)
+            second_pager.set_text_source(pager)
+            boss().window_id_map = {1: source, 2: pager, 3: second_pager}
+            for hyperlink_id, w in ((1, pager), (0, pager), (1, second_pager)):
+                source.handle_remote_file.reset_mock()
+                Window.open_url(w, 'file:///a', hyperlink_id, is_remote=False)
+                source.handle_remote_file.assert_called_once_with('', '/a')
+
+            def path_opens(path, expected):
+                source.handle_remote_file.reset_mock()
+                self.assertTrue(pager.handle_remote_path(path))
+                self.ae([c.args[1] for c in source.handle_remote_file.call_args_list], expected)
+
+            path_opens('/a/b', ['/a/b'])
+            path_opens('b', [])  # the directory is not known
+            source.screen.last_reported_cwd = b'file://h/x/y'
+            path_opens('b', ['/x/y/b'])
+            path_opens('~/b', [])
+            # once the window in the domain is closed, nothing is opened
+            del boss().window_id_map[1]
+            source.handle_remote_file.reset_mock()
+            Window.open_url(pager, 'file:///a', 1)
+            self.assertTrue(pager.handle_remote_path('/a'))
+            boss().open_url.assert_not_called()
+            pager.handle_remote_file.assert_not_called()
+            # text from a window on this computer
+            local = fake_window(4, '')
+            pager.set_text_source(local)
+            boss().window_id_map[4] = local
+            self.assertFalse(pager.handle_remote_path('/a'))
+            self.assertFalse(pager.handle_remote_file_url('file:///a'))
             boss().run_kitten.reset_mock()
             child.foreground_processes = processes(['ssh', 'x'])
             Window.handle_remote_file(window, 'x', '/file')
@@ -1120,6 +1647,8 @@ class TestDomains(BaseTest):
             self.ae(glob(pattern), [])
 
     def test_domain_terminal_info(self):
+        from unittest.mock import patch
+
         from kitty.domains import terminal_info
         from kitty.terminfo import get_capabilities, queryable_capability_values
 
@@ -1133,10 +1662,155 @@ class TestDomains(BaseTest):
             q = name.encode().hex()
             expected = f'1+r{q}' + (f'={val.encode().hex()}' if val else '')
             self.ae(tuple(get_capabilities(q, opts)), (expected,), name)
+        # the colors of the domain, for its default background
+        with patch('kitty.domains.glfw_get_system_color_theme', return_value='no_preference'):
+            t = terminal_info({'no_preference': {'background': 0xEEEEEE}})
+        self.ae((t['colors']['background'], t['color_scheme']), (0xEEEEEE, '?997;2n'))
+
+    def test_domain_colors_from_config(self):
+        from unittest.mock import patch
+
+        from kitty.domains import Domains
+        from kitty.fast_data_types import set_boss
+
+        self.set_options()
+        applied, pids, problems = [], [], []
+        window = SimpleNamespace(color_domain='local:x', apply_domain_colors=lambda: applied.append(domains.color_schemes['local:x']))
+        boss = SimpleNamespace(
+            all_windows=(window,),
+            monitor_pid=lambda pid, callback: pids.append((pid, callback)),
+            notification_manager=SimpleNamespace(send_domain_problem_notification=lambda *a: problems.append(a)),
+        )
+        domains = boss.domains = Domains()
+        set_boss(boss)
+        self.addCleanup(set_boss, None)
+
+        def wait():
+            pid, callback = pids.pop()
+            end = time.monotonic() + 20
+            while (r := os.waitpid(pid, os.WNOHANG))[0] == 0:
+                if time.monotonic() > end:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    self.fail('Reading the colors timed out')
+                time.sleep(0.005)
+            callback(r[1], None)
+
+        with tempfile.TemporaryDirectory() as tdir, patch('kitty.domains.config_dir', tdir), patch.dict(os.environ, KITTY_CONFIG_DIRECTORY=tdir):
+
+            def write(name, text):
+                with open(os.path.join(tdir, name), 'w') as f:
+                    f.write(text)
+                return f.name
+
+            conf = write('domains.conf', f'color_scheme {write("t.conf", "background #010203")}\n')
+            self.ae(domains.colors_for('local:x'), {})
+            wait()
+            self.ae(applied.pop()['dark']['background'], 0x010203)
+            # as when reloading the config
+            write('t.conf', 'background #040506')
+            domains.on_config_reload()
+            wait()
+            self.ae(applied.pop()['light']['background'], 0x040506)
+            os.remove(conf)
+            domains.on_config_reload()
+            self.ae((applied.pop(), pids), ({}, []))
+            write('domains.conf', 'color_scheme /does/not/exist.conf\n')
+            with patch('kitty.domains.log_error'):
+                domains.on_config_reload()
+                wait()
+            self.ae((applied, len(problems)), ([], 1))
+            # more output than fits in a pipe, which is only read after the kitten exits
+            fake = write('kitten', '#!/bin/sh\nprintf "%2000000s" ""\nprintf \'{"dark": {"background": 7}}\'\n')
+            os.chmod(fake, 0o700)
+            with patch('kitty.domains.kitten_exe', return_value=fake):
+                domains.on_config_reload()
+                wait()
+            self.ae(applied.pop()['dark']['background'], 7)
+            # settings for programs are read once, then cached until the config is reloaded
+            got = []
+            write('domains.conf', 'cwd /a\n')
+            domains.with_program_settings('ssh://h', got.append)
+            domains.with_program_settings('ssh://h', got.append)
+            self.ae(got, [])
+            wait()
+            domains.with_program_settings('ssh://h', got.append)
+            self.ae(got, [{'cwd': '/a'}] * 3)
+            del got[:]
+            write('domains.conf', 'cwd /b\n')
+            domains.color_schemes.clear()
+            domains.on_config_reload()
+            domains.with_program_settings('ssh://h', got.append)
+            wait()
+            self.ae(got, [{'cwd': '/b'}])
+            # ssh domains also have settings from ssh.conf
+            os.remove(os.path.join(tdir, 'domains.conf'))
+            write('ssh.conf', 'cwd /c\n')
+            del got[:]
+            domains.on_config_reload()
+            domains.with_program_settings('ssh://h', got.append)
+            wait()
+            self.ae(got, [{'cwd': '/c'}])
+
+    def test_domain_copy_problems(self):
+        from unittest.mock import patch
+
+        from kitty.fast_data_types import set_boss
+
+        shown = []
+        set_boss(SimpleNamespace(notification_manager=SimpleNamespace(send_domain_problem_notification=lambda *a: shown.append(a))))
+        self.addCleanup(set_boss, None)
+        d, connections, results, request, respond = self.fake_domain()
+        request('list')
+        connection = connections[-1]
+        d.on_connection_opened(connection)
+
+        def problems(*messages):
+            d.on_message(json.dumps({'event': 'copy-problems', 'result': {'messages': messages}}).encode())
+
+        with patch('kitty.domains.log_error'):
+            problems('a\x1b]b', 'x' * 1000, *'cdefg')
+            problems('again')
+        self.ae(len(shown), 1)
+        self.ae(shown[0][2].split('\n'), ['a]b', 'x' * 300, 'c', 'd', 'e', 'and 2 more'])
+        # the daemon cannot cause them once connected
+        connection.has_shown_problems = False
+        respond(connection, 'hello')
+        problems('spoofed')
+        self.ae(len(shown), 1)
+
+    def test_domains_conf(self):
+        # must match TestDomainsConf
+        from kitty.domains_conf import parse_domains_conf
+        from kitty.options.utils import parse_domain_address
+
+        tc = json.loads(read_kitty_resource('domains_conf.json', __name__.rpartition('.')[0]))
+        bad_lines = []
+        conf = parse_domains_conf(tc['conf'], bad_lines)
+        self.ae(dict(conf.aliases), tc['aliases'])
+        self.ae([x.number for x in bad_lines], tc['bad_lines'])
+        for spec, allowed in tc['allowed'].items():
+            self.ae(conf.block_for(parse_domain_address(spec)).allow_remote_control, allowed, spec)
+
+    def test_loading_domains_conf(self):
+        from unittest.mock import patch
+
+        from kitty.config import load_config
+
+        with tempfile.TemporaryDirectory() as tdir, patch('kitty.constants.config_dir', tdir):
+            for name, text in {'domains.conf': 'include a.conf\nalias bad x\n', 'a.conf': 'alias work local:w\n'}.items():
+                with open(os.path.join(tdir, name), 'w') as f:
+                    f.write(text)
+            bad_lines = []
+            opts = load_config(accumulate_bad_lines=bad_lines)
+            self.ae(dict(opts.domains_conf.aliases), {'work': 'local:w'})
+            self.ae([(x.number, x.file) for x in bad_lines], [(2, os.path.join(tdir, 'domains.conf'))])
 
     def test_domain_address(self):
         from kitty.domains import address_of_domain, names_of_domain
-        from kitty.options.utils import domain, parse_domain_address
+        from kitty.domains_conf import parse_domains_conf
+        from kitty.fast_data_types import get_options
+        from kitty.options.utils import parse_domain_address
 
         # must match TestDomainAddress
         home = os.path.expanduser('~')
@@ -1155,18 +1829,31 @@ class TestDomains(BaseTest):
             'ssh://u@d@h': 'ssh://u%40d@h',
             'ssh://[::1]:22/x': 'ssh://[::1]:22/x',
             'ssh://h/~é   -J "a b"  ': 'ssh://h/~%C3%A9 -J "a b"',
+            'podman://c': 'podman://c',
+            'docker://u%3ag@a.b-c_1/a%20b/  --context x ': 'docker://u%3Ag@a.b-c_1/a%20b --context x',
+            'distrobox://c/x --root': 'distrobox://c/x --root',
+            'toolbox://c/x -v': 'toolbox://c/x -v',
+            'k8s://web-0/x -n y': 'k8s://web-0/x -n y',
+            'incus://u@s:c/x -q': 'incus://u@s:c/x -q',
+            'lxd://c': 'lxd://c',
+            'exec:a%20b  sudo x "a b" ': 'exec:a%20b sudo x "a b"',
+            'exec: x': 'exec: x',
         }.items():
             self.ae(parse_domain_address(spec), expected)
         bad_ssh = (
             'ssh:h', 'ssh://', 'ssh:///x', 'ssh://@h', 'ssh://u@', 'ssh://-h', 'ssh://h:', 'ssh://h:0', 'ssh://h:65536', 'ssh://h:x', 'ssh://::1',
             'ssh://[::1', 'ssh://[::1]x', 'ssh://h/%zz', 'ssh://h/%0a', 'ssh://h/%ff', 'ssh://h -J "a',
         )  # fmt: skip
-        for spec in ('local', 'x:y', 'unix:', 'unix:rel', 'local:a\nb', 'unix:@', 'tcp://h:1', *bad_ssh):
+        bad_containers = (
+            'podman:c', 'podman://', 'podman://-c', 'podman://c:1', 'podman://@c', 'podman://c d\x01', 'docker://a@b@', 'distrobox://u@c',
+            'toolbox://u@c', 'k8s://u@p', 'incus://-u@c',
+            'incus://a:b:c', 'lxd://s:', 'podman://s:c', 'docker://c "a',
+            'exec:', 'exec:x', 'exec:x ""', 'exec:x "a', 'exec:%zz x', 'exec:%0a x',
+        )  # fmt: skip
+        for spec in ('local', 'x:y', 'unix:', 'unix:rel', 'local:a\nb', 'unix:@', 'tcp://h:1', *bad_ssh, *bad_containers):
             self.assertRaises(ValueError, parse_domain_address, spec)
-        self.ae(tuple(domain('work  local:my work', ())), (('work', 'local:my work'),))
-        for spec in ('work', 'a:b local:', '. local:', 'work rel'):
-            self.assertRaises(ValueError, lambda: tuple(domain(spec, ())))
-        self.set_options({'domain': {'work': 'local:w'}})
+        self.set_options()
+        get_options().domains_conf = parse_domains_conf(('alias work local:w',))
         self.ae(address_of_domain('work'), 'local:w')
         self.ae(address_of_domain('local:x'), 'local:x')
         self.ae(names_of_domain('local:w'), ('work',))

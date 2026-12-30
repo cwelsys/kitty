@@ -11,6 +11,8 @@ parse_graphics_code(PS *self, uint8_t *parser_buf, const size_t parser_buf_pos) 
     enum PARSER_STATES { KEY, EQUAL, UINT, INT, FLAG, AFTER_VALUE , PAYLOAD };
     enum PARSER_STATES state = KEY, value_state = FLAG;
     GraphicsCommand g = {0};
+    g.handle_verb = self->handle_verb;
+    g.image_handle = self->image_handle;
     unsigned int i, code;
     uint64_t lcode;
     bool is_negative; (void)is_negative;
@@ -131,7 +133,7 @@ case report_supported: value_state = FLAG; break;
 
             case transmission_type: {
                 g.transmission_type = parser_buf[pos++];
-                if (g.transmission_type != 'd' && g.transmission_type != 'f' && g.transmission_type != 's' && g.transmission_type != 't') {
+                if (g.transmission_type != 'F' && g.transmission_type != 'S' && g.transmission_type != 'T' && g.transmission_type != 'd' && g.transmission_type != 'f' && g.transmission_type != 's' && g.transmission_type != 't') {
                     REPORT_ERROR("Malformed GraphicsCommand control block, unknown flag value for transmission_type: 0x%x", (unsigned char)g.transmission_type);
                     return;
                 };
@@ -141,7 +143,7 @@ case report_supported: value_state = FLAG; break;
 
             case compressed: {
                 g.compressed = parser_buf[pos++];
-                if (g.compressed != 'z') {
+                if (g.compressed != 'p' && g.compressed != 's' && g.compressed != 'z') {
                     REPORT_ERROR("Malformed GraphicsCommand control block, unknown flag value for compressed: 0x%x", (unsigned char)g.compressed);
                     return;
                 };
