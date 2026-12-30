@@ -338,6 +338,10 @@ func dependencies(args []string) {
 			if strings.HasPrefix(name, "libfontconfig.so") {
 				os.Remove(path)
 			}
+			// too old for the fontconfig in /usr/lib, which needs expat >= 2.9.0
+			if runtime.GOOS == "linux" && strings.HasPrefix(name, "libexpat.so") {
+				os.Remove(path)
+			}
 			if runtime.GOOS == "darwin" {
 				if ext == ".so" || ext == ".dylib" {
 					fix_dependencies_in_lib(path)
